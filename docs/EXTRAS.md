@@ -119,7 +119,7 @@ car's hotspot (`uap0`), `root` has a publicly known stock password, and the ship
    # ha_mmi end
    ```
 
-   and every older active line of those three options commented out with a `#ha_mmi# ` prefix.
+   and every existing active line of those three options commented out with a `#ha_mmi# ` prefix.
 4. Validates the new file with `sshd -t -f`; only if it passes: keeps `sshd_config.orig` on the
    unit, writes the file in place (read-write `/mnt/app`), verifies it.
 

@@ -42,7 +42,8 @@ In the examples, `https://ha.example.com` stands for your Home Assistant's publi
   `startup`). `kind` ∈ `sensor | binary_sensor`. Optional keys: `state_class`, `icon`,
   `entity_category` (`diagnostic`), `options` (for enums), `precision` (integer 0–6: decimals
   shown for a numeric sensor; without it the integration uses 0 for km/m/mi/kPa and 1 for
-  km/h, mph, km/L, L/100km, mpg, °C/°F, bar, psi, else Home Assistant's default). Unknown ids
+  km/h, mph, m/s, km/L, L/100km, mpg, kWh/100km, °C/°F, bar, psi, else Home Assistant's
+  default). Unknown ids
   in `sensors` without a schema become plain sensors named after the id. The id `ignition`
   gets no entity of its own: the built-in `binary_sensor.<car>_ignition` (from the
   `ignition` field) already shows it. A startup push that no longer lists an id removes its
@@ -51,7 +52,8 @@ In the examples, `https://ha.example.com` stands for your Home Assistant's publi
   (it is only sent by the car on change).
 - `sensors`: only changed values (full set on `startup` and `ignition_off`). Values: number,
   string, bool or `null` (= not available → entity state `unknown`).
-- `location`: optional; omitted until GPS is wired.
+- `location`: optional. The daemon sends it only when its map feeds the `_gps_*` ids; the
+  default map has no GPS source, so it is omitted.
 - `ack`/`results`: command ids the daemon has received/executed since the last push.
 - `seq` increases per request within a boot; `boot` increases per daemon start (persisted if
   possible, else random). The integration ignores requests with an older (boot, seq), except a
@@ -65,8 +67,8 @@ In the examples, `https://ha.example.com` stands for your Home Assistant's publi
 ```
 - `interval_s`: suggested push interval while the ignition is on (the daemon clamps 10–300).
 - `commands`: pending, not yet acknowledged, not expired. v1 command types:
-  - `message` {text, ttl_s}: show/log a message on the MMI (v1: the daemon writes it to a
-    local file and its log; on-screen display comes later).
+  - `message` {text, ttl_s}: a message for the car. The daemon writes it to `messages.log`
+    and its log; it is not shown on the MMI screen.
   - `noop`: for testing the round trip.
   - `tunnel_open`, `tunnel_close`: see the tunnel section (v1.1).
   Unknown types → the daemon acks with `results.ok=false, msg="unsupported"`.
@@ -117,7 +119,8 @@ without opening router ports. Everything rides on the existing HTTPS endpoint.
    a restart).
 2. While the switch is on, every push response includes the command
    `{"id": "...", "type": "tunnel_open", "ttl_s": 120}` (re-issued, with a fresh id, until the
-   tunnel is up).
+   tunnel is up). After the car refuses it (`results.ok=false`), Home Assistant waits 60 s
+   before offering it again.
 3. The daemon (only if the ignition is not definitely off and `tunnel_allowed=1` in
    settings.conf) opens a WebSocket:
    `GET wss://ha.example.com/api/ha_mmi/tunnel` with `Authorization: Bearer <car_token>`

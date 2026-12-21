@@ -31,7 +31,7 @@ The interface list is **verified on car**; the roles come from firmware scripts 
 - `ecm0` gets its address by **DHCP** (`dhcp.client -i ecm0`). On the test car it came up about
   **45 s after boot** (the log line `DHCP: ecm0 up with IP=... GATEWAY=... DNS1=... DNS2=...` at
   00:00:48 uptime; a first attempt went down at 00:00:32). **verified on car**
-- The **default route** pointed at the DHCP gateway on `ecm0`. **verified on car**. The firmware also
+- The **default route** points at the DHCP gateway on `ecm0`. **verified on car**. The firmware also
   has a fixed-route variant (`/eso/telephone/setDefaultRoute.sh`: `route add default 10.64.64.64` on
   `ecm0`, and `10.65.65.65` for the Wi-Fi path on `ecm1`). **from firmware**
 - The link only exists while the head unit is on and mobile data is allowed in the MMI menu.
@@ -56,7 +56,7 @@ The interface list is **verified on car**; the roles come from firmware scripts 
 
 The firmware uses per-interface pf rule sets: `/etc/pf.conf` plus `/etc/pf.ecm0.conf`,
 `pf.ppp0.conf`, `pf.mlan0.conf`, chosen by which uplink is active. **from firmware**. The live rule
-set on the test car had 139 rules. **verified on car**
+set on the test car has 139 rules (with the M.I.B. SSH rules). **verified on car**
 
 Rules for `ecm0` (LTE) on the test car, summarised (**verified on car**, `pfctl -s rules`):
 
@@ -88,9 +88,9 @@ over HTTPS on the test car this way. **verified on car**
   login. Set `PATH` explicitly in scripts:
   `/proc/boot:/bin:/usr/bin:/usr/sbin:/sbin:/mnt/app/armle/bin:/mnt/app/armle/usr/bin:/mnt/app/armle/sbin:/mnt/app/armle/usr/sbin`.
 - **Missing** in an SSH session: `wc`, `tr`, `date`, `tar`, `which`, `curl`, `wget`, `nc`,
-  `openssl`, `reboot`, `od`, `hexdump`, `perl`, `python`, `lua` (and `busybox`). The probe that
-  searched all the directories above found no `curl`, `wget`, `nc`, `openssl`, `busybox`, `date`,
-  `tr`, `od`, `hexdump`, `perl`, `python` or `lua` at all. Note: the firmware file list does contain
+  `openssl`, `reboot`, `od`, `hexdump`, `perl`, `python`, `lua` (and `busybox`). A search of all
+  the directories above finds no `curl`, `wget`, `nc`, `openssl`, `busybox`, `date`, `tr`, `od`,
+  `hexdump`, `perl`, `python` or `lua` at all. Note: the firmware file list does contain
   `wc` and `tar` under `/mnt/app/armle/usr/bin` (**from firmware**), so with the extended `PATH` those
   two may work; do not rely on them in a login shell.
 - Present: `dd`, `sleep`, `ksh`, `ping`, `netstat`, `pidin`, `sloginfo`, `pfctl`, `ifconfig`.

@@ -23,7 +23,7 @@ What gets changed on the head unit (all of it is undone by `uninstall`):
 |---|---|---|
 | `/mnt/ota/app/hamib/` | new folder: `hamib` (daemon), `start.sh`, `ha_sensors.map`, `hamib.conf` (mode 600) | (new files) |
 | `/mnt/app/eso/hmi/lsd/dsitracer_activated` | new empty file: switches Audi's built-in DSITracer on | (new file) |
-| `/mnt/app/eso/hmi/lsd/traceConfig.properties` | patched in place: `use.appender=telnet` (was `client`) and 13 `...=full` lines uncommented | `traceConfig.properties.orig` |
+| `/mnt/app/eso/hmi/lsd/traceConfig.properties` | patched in place: `use.appender=telnet` (stock value: `client`) and 13 `...=full` lines uncommented | `traceConfig.properties.orig` |
 | `/mnt/app/eso/hmi/lsd/lsd.sh` | one line added near the top: starts `/mnt/ota/app/hamib/start.sh` in the background at every HMI start | `lsd.sh.pre_hamib` |
 
 How it all works: [HOW_IT_WORKS.md](HOW_IT_WORKS.md). Security notes: [SECURITY.md](SECURITY.md).
@@ -149,10 +149,10 @@ card (the unit keeps its own copy); keep it if you want to re-run `install` late
 4. Watch the console. A normal first install prints:
 
    ```
-   ha_mmi 0.1.0: install (log: ha_mmi/log.txt)
+   ha_mmi 0.1.1: install (log: ha_mmi/log.txt)
    1/4 checking unit and card
    2/4 daemon files -> /mnt/ota/app/hamib
-      hamib 0.3.2
+      hamib 0.3.3
    3/4 DSITracer (traceConfig.properties, patched in place)
       created dsitracer_activated
       backup: traceConfig.properties.orig
@@ -210,7 +210,7 @@ to `ha_mmi/check.txt`. Then see [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
   the script, restart the MMI. Only changed files are replaced.
 - **Switch it off without uninstalling:**
   - `disable` action: stops the daemon and creates `/mnt/ota/app/hamib/off`, so it does not
-    start any more; `enable` removes that file again;
+    start with the MMI; `enable` removes that file again;
   - or put an empty file named `hamib_off` in the root of an SD card or USB stick: while it is
     inserted at MMI start, the daemon does not start (handy for a quick test);
   - in Home Assistant you can also disable the integration entry: the car then gets 403 and

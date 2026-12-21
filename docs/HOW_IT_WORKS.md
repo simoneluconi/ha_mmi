@@ -72,10 +72,10 @@ What it does:
   every 60 s so Home Assistant can deliver commands;
 - keeps the HTTPS connection open while the ignition is on (one TLS handshake per drive instead
   of per push);
-- resolves DNS itself (the unit's resolver configuration lives in QNX's `confstr`, invisible to
-  the resolver of a static binary; hamib keeps its own client in the dynamic build too);
-- executes commands from the response: `message` (stored in `messages.log`, display on the MMI
-  is future work), `noop`, `tunnel_open` / `tunnel_close` (on-demand SSH tunnel);
+- resolves DNS with its own small client, which reads the unit's resolver configuration from
+  QNX's `confstr(_CS_RESOLVE)` (see [research/network.md](research/network.md#dns));
+- executes commands from the response: `message` (stored in `messages.log` and the log; it is
+  not shown on the MMI screen), `noop`, `tunnel_open` / `tunnel_close` (on-demand SSH tunnel);
 - writes a status file `/tmp/hamib_status` and a log `/tmp/hamib.log` (256 KB cap), and keeps
   the last values in `state.dat` so nothing is lost across a power cut.
 
@@ -141,7 +141,7 @@ The optional SSH tunnel uses what your SSH session uses, plus a WebSocket ping e
 | `/mnt/ota/app/hamib/hamib.conf` | configuration with the car token (mode 600) |
 | `/mnt/ota/app/hamib/ha_sensors.map` | sensor map |
 | `/mnt/ota/app/hamib/start.sh` | boot starter (checks the off switches) |
-| `/mnt/ota/app/hamib/settings.conf` | runtime settings (`hamib enable|disable`, future HMI page) |
+| `/mnt/ota/app/hamib/settings.conf` | runtime settings (written by `hamib enable|disable`) |
 | `/mnt/ota/app/hamib/state.dat`, `messages.log` | last values, messages from Home Assistant |
 | `/mnt/ota/app/hamib/install.state` | written by the SD installer (what to undo) |
 | `/mnt/ota/app/hamib/off` | off switch (created by the `disable` action) |

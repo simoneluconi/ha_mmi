@@ -43,7 +43,7 @@ system log):
   long silence as "car asleep" and keep the last values, not publish them as unavailable.
 
 Consequence: **no data while the car is parked**. The last state reaches Home Assistant with the
-ignition-off push. The "parked" values in HA are the last snapshot, and the integration should show
+ignition-off push. The "parked" values in HA are the last snapshot; `sensor.<car>_last_seen` shows
 when it was taken.
 
 ### What the unit logs about power
@@ -70,11 +70,12 @@ when it was taken.
   the charging current and still counts the battery as draining. **inferred** (standard VAG battery
   monitoring layout), consistent with the popups seen with a charger on the negative post.
 
-## Timed wake-up / ULP study (why periodic wake was not pursued)
+## Timed wake-up (ULP): findings, and why hamib has none
 
 The question: can the head unit wake itself up every few hours with the car parked, send a
-snapshot over LTE, and sleep again? Summary of a read-only study of the K3346 firmware (strings,
-file names, class names, configuration; no disassembly) plus a few read-only checks on the unit.
+snapshot over LTE, and sleep again? The findings below come from a read-only study of the K3346
+firmware (strings, file names, class names, configuration; no disassembly) plus a few read-only
+checks on the unit.
 
 ### What exists
 
@@ -111,7 +112,7 @@ file names, class names, configuration; no disassembly) plus a few read-only che
   wakes, the cost is moderate; if the bus wakes, other control units wake too, and a bus that does
   not go back to sleep is a documented cause of flat batteries on VAG cars. **inferred**
 
-### Read-only checks done on the unit
+### Read-only checks on the unit
 
 **verified on car**:
 
@@ -135,9 +136,9 @@ standby are 1.2-1.5 A):
 | Only the head unit in ULP, bus asleep | ~0.8-1.5 A | ~0.03-0.08 Ah | ~1.5-4 Ah (2-5 % of a 70-80 Ah battery) |
 | Head unit + infotainment CAN + gateway awake | ~2-5 A | ~0.1-0.4 Ah | ~6-22 Ah (up to ~30 %) |
 
-### Decision
+### Consequence for hamib
 
-Periodic wake-up was **not pursued**:
+`hamib` has **no periodic wake-up**, because:
 
 - there is no ready-made, user-facing timed wake; the only mechanism is undocumented IOC behaviour
   behind delay bits that nothing in the firmware uses;

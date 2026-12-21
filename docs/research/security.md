@@ -56,7 +56,7 @@ What they are is in [dsitracer.md](dsitracer.md). In short:
 | 20991 | `bluepirat` logger appender | no |
 
 - On the test unit, port 1798 listens on **all addresses** (`*.1798`), not only on 127.0.0.1.
-  **verified on car**. Port 1797 was not checked separately; assume the same.
+  **verified on car**. Port 1797 is not checked separately; assume the same.
 - The trace stream contains the VIN (base64) and live car data; the ctrl port can influence the
   HMI. Neither should be reachable from outside.
 - **On the test unit they are not reachable from Wi-Fi or LTE**: on `ecm0` everything inbound except
@@ -74,10 +74,11 @@ All read-only:
 1. **Listen addresses**, on the unit:
    `netstat -an | grep 179`
    `*.1797` / `*.1798` means all interfaces; `127.0.0.1.1798` would mean local only.
-2. **pf rules**, on the unit (if `pfctl` is present; it was on the test unit):
+2. **pf rules**, on the unit (if `pfctl` is present; it is on the test unit):
    `pfctl -s rules | grep -e uap0 -e ecm0 -e 179`
-   (The project's own probe ran `pfctl -s rules | grep -e ecm0 -e ext_if` and counted the rules
-   with `pfctl -s rules | wc -l`.) Only use `-s` (show); never load, flush or edit rules.
+   (Other useful views: `pfctl -s rules | grep -e ecm0 -e ext_if` for the LTE rules,
+   `pfctl -s rules | wc -l` for the rule count.) Only use `-s` (show); never load, flush or edit
+   rules.
 3. **From outside**: connect a phone or laptop to the car's hotspot and try a TCP connection to
    10.173.189.1 port 1797 and port 1798 (any TCP client or port-scanner app). Expected result: no
    answer (timeout, because pf drops silently). A "connection refused" means the packet reached the
@@ -90,8 +91,8 @@ All read-only:
 
 The firmware also passes TCP 25010 (Exlap, the VAG car-data protocol for apps) on the hotspot, with
 pf source tracking (max 8 connections per source, then blacklisted). Data access requires
-authentication per the public protocol clients; this project does not use Exlap and did not
-examine its authentication. **from firmware**
+authentication per the public protocol clients; this project does not use Exlap, and its
+authentication is not examined here. **from firmware**
 
 ## What the daemon does to stay safe
 

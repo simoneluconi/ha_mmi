@@ -82,8 +82,7 @@ original (a house with a generic car, no car-maker marks) and is drawn by
 `tools/make_brand_icons.py` (Pillow); change the script, not the PNGs.
 
 Older Home Assistant versions only load brand images from
-[home-assistant/brands](https://github.com/home-assistant/brands). To submit them there once the
-repository is public: fork it, add `custom_integrations/ha_mmi/icon.png`, `icon@2x.png`,
+[home-assistant/brands](https://github.com/home-assistant/brands). To submit them there: fork it, add `custom_integrations/ha_mmi/icon.png`, `icon@2x.png`,
 `dark_icon.png`, `dark_icon@2x.png` (same files; PNG, transparent background, trimmed, square
 icons 256/512 px), check them with the repository's own validation (`script/validate` or its CI),
 and open a pull request titled "Add ha_mmi (MMI Bridge)". The domain must match `manifest.json`.
@@ -191,5 +190,6 @@ a release:
 ## Continuous integration
 
 `.github/workflows/tests.yml` runs, on every push and pull request: the integration tests, the
-decoder tests, the daemon host build with unit and e2e tests, and the installer lint + sandbox
-tests (mksh and dash). It needs no secrets and builds no QNX binary.
+decoder tests, a check that `docs/SENSORS.md` matches the output of `tools/gen_sensors_md.py`,
+the daemon host build with unit and e2e tests, and the installer lint + sandbox tests (mksh, and
+dash with busybox awk/sed/grep). It needs no secrets and builds no QNX binary.

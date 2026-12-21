@@ -24,7 +24,7 @@ MAP = os.path.join(REPO, "daemon", "conf", "ha_sensors.map")
 # consistent with the test car; likely = one observation or convention; unknown = subscribed,
 # never seen with a value on the test car.
 CONFIDENCE = {
-    "ignition": ("verified", "Terminal 15 from ClampSignal (off 0:0:0:0, on 1:1:0:0). The daemon's power trigger."),
+    "ignition": ("verified", "Terminal 15 from ClampSignal (off 0:0:0:0, on 1:1:0:0). The daemon's power trigger. Shown as the built-in `binary_sensor.<car>_ignition`, no entity of its own."),
     "clamp_s": ("likely", "Terminal S (key present / comfort access), first ClampSignal field."),
     "mmi_power_state": ("verified", "POWERSTATE_*: `on` with the ignition, `standby` after ignition off."),
     "battery_energy_state": ("likely", "Battery energy management level (BEMSTATE). Rises before the \"battery low, system off\" popup. Raw number."),
@@ -129,17 +129,18 @@ def main() -> int:
         name = sl.name + (" (@slow)" if any(x.slow for x in lines if x.sensor_id == sl.sensor_id) else "")
         w(f"| `{sl.sensor_id}` | {name} | {unit} | {kind(sl)} | {conf} | {source(sl)} | {note} |")
     w("")
-    w("Plus the entities the integration adds itself: `binary_sensor.<car>_ignition` (from the push),")
-    w("`sensor.<car>_last_seen`, `switch.<car>_ssh_tunnel`, `binary_sensor.<car>_tunnel`, and a")
-    w("`device_tracker` once GPS is wired (it is not yet: see below). Details: [HOME_ASSISTANT.md](HOME_ASSISTANT.md).")
+    w("Plus the entities the integration adds itself: `binary_sensor.<car>_ignition` (from the push's")
+    w("`ignition` field, the same signal as the map's `ignition`), `sensor.<car>_last_seen`,")
+    w("`switch.<car>_ssh_tunnel`, `binary_sensor.<car>_tunnel`, and a `device_tracker` when a push")
+    w("carries a location (the map has no GPS source: see below). Details: [HOME_ASSISTANT.md](HOME_ASSISTANT.md).")
     w("")
     w("## Not available on the test car")
     w("")
-    w("These were looked for and are **not** delivered to the MMI on the test car (or no source was")
-    w("proven). Better no entity than a wrong \"off\":")
+    w("These are **not** delivered to the MMI on the test car, or no source is proven. Better no")
+    w("entity than a wrong \"off\":")
     w("")
     w("- **headlight beam states** (low / high / fog / daytime running lights): the fields exist in")
-    w("  `DynamicVehicleInfoMidFrequent` but stayed 0 with the lights on; `lights_on` (night")
+    w("  `DynamicVehicleInfoMidFrequent` but stay 0 with the lights on; `lights_on` (night")
     w("  design) is the only light signal;")
     w("- **A/C compressor flag** (`climate_ac` stays unknown) and the climate set temperatures (only")
     w("  while the MMI climate screen is open);")
@@ -148,7 +149,7 @@ def main() -> int:
     w("  consumption, refuel volume, AdBlue range, engine speed and vehicle speed (never subscribed")
     w("  by the HMI), battery voltage (0.0 at standstill);")
     w("- tyre values only while the tyre menu is open (they keep the last reading otherwise);")
-    w("- **GPS position**: the daemon and the integration support `location`, but no map line feeds it yet.")
+    w("- **GPS position**: the daemon and the integration support `location`, but no map line feeds it.")
     w("")
     w("## Disabled candidates in the map")
     w("")

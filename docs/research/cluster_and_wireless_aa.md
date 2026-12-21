@@ -1,7 +1,7 @@
 # Virtual Cockpit cluster display and wireless Android Auto: measured facts
 
-Side notes from the same test car, collected while working on Android Auto on the cluster. They are
-not needed for the Home Assistant bridge. Measurements were taken with a third-party wireless pack
+Side notes from the same test car about Android Auto on the cluster. They are not needed for the
+Home Assistant bridge. Measurements were taken with a third-party wireless pack
 installed on the head unit and with the owner's own Android Auto app on the phone. This page records
 only what was measured from the outside; it does not describe or redistribute that pack.
 

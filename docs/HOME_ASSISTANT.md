@@ -55,8 +55,11 @@ Requirements on the Home Assistant side:
 - **Push interval** (10–300 s, default 30): returned as `interval_s` in every
   response;
 - **SSH tunnel listen address / port** (default `0.0.0.0` / `2223`) and **idle
-  timeout** (default 10 min); see [SSH tunnel](#on-demand-ssh-tunnel-v11). Address
-  and port changes apply to the next tunnel session;
+  timeout** (default 10 min); see [SSH tunnel](#on-demand-ssh-tunnel-v11). A
+  changed address or port moves a running listener at once: the car's WebSocket
+  and the open SSH sessions stay up, new clients use the new address. If the new
+  address cannot be bound, the old one is bound again; if that fails too, the
+  tunnel is closed (`listen_failed`);
 - **Generate a new token**: the new token takes effect at once and is shown on the
   next screen. Until the daemon has the new token, its pushes get a 401 and count
   as failed logins (see Security).
@@ -68,10 +71,10 @@ Entity IDs below assume the name "Audi A4".
 
 | Entity | Source |
 |---|---|
-| `sensor.audi_a4_<name>` / `binary_sensor.audi_a4_<name>` | one per `schema` item (`kind` = `sensor` / `binary_sensor`) |
+| `sensor.audi_a4_<name>` / `binary_sensor.audi_a4_<name>` | one per `schema` item (`kind` = `sensor` / `binary_sensor`), except the id `ignition` |
 | `sensor.audi_a4_<id>` | ids in `sensors` that have no schema item become plain sensors named after the id |
 | `sensor.audi_a4_last_seen` | timestamp of the last valid push (diagnostic). Attributes: `event`, `boot`, `seq`, `uptime_s` (the last three are not recorded) |
-| `binary_sensor.audi_a4_ignition` | `ignition` field (or the `ignition_on`/`ignition_off` event when the field is missing) |
+| `binary_sensor.audi_a4_ignition` | `ignition` field (or the `ignition_on`/`ignition_off` event when the field is missing). The map's `ignition` sensor shows the same signal, so it gets no entity of its own; a duplicate "Ignition" entity found in the registry is removed at setup |
 | `device_tracker.audi_a4` | GPS tracker from `location` (`acc_m` → GPS accuracy, `speed_kmh` and `heading` as attributes). Created on the first push that carries a location |
 | `switch.audi_a4_ssh_tunnel` | requests the SSH tunnel; off after every restart |
 | `binary_sensor.audi_a4_tunnel` | on while the tunnel WebSocket is up and the LAN listener runs (diagnostic). Attributes: `listen`, `channels`, `connected_since` |
@@ -82,8 +85,12 @@ Behaviour:
   creates an entity at once, without a reload. The schema, the last values,
   ignition, location, last (boot, seq) and the command queue are stored in
   `.storage/ha_mmi.<entry_id>` (private file), so entities and their last
-  values survive restarts. Ids that disappear from the schema are kept; delete
-  their entities by hand if they are no longer wanted.
+  values survive restarts.
+- **Removed and changed ids**: a `startup` push carries the daemon's complete
+  schema. An id it no longer lists loses its entity and its stored value; an
+  id sent again later gets its entity back, without a reload. An id that
+  changes `kind` (sensor ↔ binary_sensor) gets a new entity of the new kind and
+  the old one is removed.
 - **Values**: `null` → state `unknown`. Entities keep the last value while the
   car is off. They are not made unavailable.
 - **Schema validation**: `device_class`, `state_class` and `unit` are used when
@@ -95,6 +102,10 @@ Behaviour:
 
   `options` makes an `enum` sensor. `entity_category: diagnostic` is honoured.
   `icon` must be `mdi:...`.
+- **Display precision**: the schema key `precision` (0–6 decimals) sets it for a
+  numeric sensor. Without it: 0 decimals for km, m, mi and kPa; 1 for km/h,
+  mph, m/s, km/L, L/100km, mpg, kWh/100km, °C, °F, bar and psi; other units use
+  Home Assistant's default.
 - **Bad values**: if a numeric sensor receives text, or an enum receives a value
   outside its `options`, the state is `unknown`. This does not raise an error.
 - Timestamp sensors accept ISO 8601 strings or epoch seconds. Binary sensors
@@ -178,8 +189,9 @@ ssh -p 2223 root@<ha-host>  ->  HA listener <tunnel_bind>:<tunnel_port>
 1. Turn on `switch.audi_a4_ssh_tunnel`.
 2. While the switch is on and the tunnel is not up, every push response carries
    `{"id": <new uuid>, "type": "tunnel_open", "ttl_s": 120}`. Each response uses a
-   fresh id, so a daemon that de-duplicates ids still retries.
-3. The daemon (ignition on, `tunnel_allowed=1`) opens
+   fresh id, so a daemon that de-duplicates ids still retries. When the car
+   refuses (`ok: false`), the command is not offered again for 60 s.
+3. The daemon (ignition not definitely off, `enabled=1`, `tunnel_allowed=1`) opens
    `wss://<your-ha>/api/ha_mmi/tunnel` with the same Bearer car token.
    - A missing or wrong token returns 401 and counts as a failed login, as for
      the push endpoint.
@@ -192,16 +204,21 @@ ssh -p 2223 root@<ha-host>  ->  HA listener <tunnel_bind>:<tunnel_port>
      answers OPEN_OK or OPEN_FAIL, then DATA flows both ways until either side
      sends CLOSE.
    - At most 4 channels; a 5th client is closed at once.
-   - Frames are binary, op + channel (2 bytes, big endian) + payload of at most
-     16 KB.
+   - Frames are binary, op + channel (2 bytes, big endian) + at most 16384 data
+     bytes, so one WebSocket message is at most 16387 bytes; a larger message is
+     a protocol error (see the wire contract in [PROTOCOL.md](PROTOCOL.md#wire-contract-both-sides-must-agree)).
 5. Teardown:
    - **Switch off**: Home Assistant closes the WebSocket and queues a
      `tunnel_close` command.
    - **`ignition_off` push** and **idle timeout** (no channel data for
      `tunnel_idle_min`, default 10 min): the switch turns off and the WebSocket
      is closed.
-   - **Car disconnects or WebSocket error**: the switch stays on, so the next
-     push asks for the tunnel again.
+   - **The car closes the tunnel on purpose**: its close frame (code 1000)
+     carries the reason `idle`, `ignition_off`, `tunnel_close` or `disabled`;
+     the switch turns off, and a new session needs the switch again.
+   - **Any other drop** (close reason `shutdown`, `no_response` or `error`, an
+     empty reason, no close frame, a WebSocket error): the switch stays on, so
+     the next push response offers `tunnel_open` again.
    - **Unload or Home Assistant restart**: the tunnel closes and the switch is
      off afterwards.
 
@@ -209,13 +226,15 @@ ssh -p 2223 root@<ha-host>  ->  HA listener <tunnel_bind>:<tunnel_port>
 
 Flow control:
 
-- **LAN client → car**: a channel reads at most 16 KB from its TCP client, then
-  waits until the frame is sent. aiohttp blocks the send while its transmit
-  buffer is above 64 KB.
-- **Car → LAN client**: data is written to the client, and Home Assistant stops
-  reading the WebSocket while that client's buffer is above the asyncio high-water
-  mark (64 KB). A client that takes no data for 20 s loses its channel, so one
-  stalled client cannot freeze the WebSocket and its heartbeat (30 s ping/pong).
+- **LAN client → car**: a channel reads at most 16384 bytes from its TCP
+  client, then waits until the frame is sent. aiohttp blocks the send while its
+  transmit buffer is above 64 KB.
+- **Car → LAN client**: data goes into a queue per channel (at most 1 MiB),
+  written to the client by the channel's own task, so the WebSocket receive loop
+  never waits for a client. A client that falls further behind, or takes no
+  data for 20 s, loses its channel (`client_stalled`, CLOSE sent to the car);
+  the WebSocket, its heartbeat (30 s ping/pong) and the other channels are not
+  affected.
 
 **Event** `ha_mmi_tunnel`. Every action is also logged at INFO level, refusals at
 WARNING. Every event carries `car_id`, `config_entry_id` and `action`. The
@@ -223,13 +242,15 @@ actions and their extra fields:
 
 | `action` | Extra fields |
 |---|---|
-| `requested`, `cancelled` | `reason`: `switch`, `ignition_off` or `idle` |
-| `connected` | `bind`, `port` |
-| `disconnected` | `reason`: `switch`, `ignition_off`, `idle`, `unload`, `replaced`, `car_disconnected` or `websocket_error` |
+| `requested` | `reason`: `switch` |
+| `cancelled` | `reason`: `switch`, `ignition_off`, `idle`, or the car's close reason `tunnel_close` / `disabled` |
+| `connected` | `bind`, `port`, `listen` (the address actually bound) |
+| `listener_moved` | `bind`, `port`, `listen` (options changed while the tunnel was up) |
+| `disconnected` | `reason`: `switch`, `ignition_off`, `idle`, `unload`, `replaced`, `listen_failed`, `websocket_error`, `car_disconnected` (no or empty close reason), or the reason in the car's close frame (`tunnel_close`, `disabled`, `shutdown`, `no_response`, `error`, ...) |
 | `channel_open` | `channel`, `peer` |
-| `channel_close` | `channel`, `peer`, `reason`, `bytes_to_car`, `bytes_from_car` |
-| `channel_refused` | `peer` |
-| `error` | `reason`, e.g. the listen port is busy |
+| `channel_close` | `channel`, `peer`, `reason` (e.g. `client_closed`, `car_closed`, `client_stalled`, `open_failed`, `open_timeout`), `bytes_to_car`, `bytes_from_car` |
+| `channel_refused` | `peer` (not connected, or already 4 channels) |
+| `error` | `reason`, e.g. `listen failed: ...` when the listen port is busy |
 
 **The listener must be LAN-only.** The default bind `0.0.0.0` listens on every
 interface of the Home Assistant host:

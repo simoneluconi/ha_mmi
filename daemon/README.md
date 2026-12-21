@@ -12,10 +12,10 @@ HA (messages, the on-demand SSH tunnel) come back in each push response.
   certificate date checks** (the unit's clock reads 1970), optional SPKI pin
 - event-driven pushes (changes go out ~1.5 s after they happen, bursts coalesced) over a
   kept-alive HTTPS connection while the ignition is on
-- own DNS client (the unit's nameserver lives in `confstr(_CS_RESOLVE)`, invisible to the
-  static resolver)
+- own DNS client (the unit's nameserver lives in `confstr(_CS_RESOLVE)`, which a resolver that
+  only reads `/etc/resolv.conf` does not see)
 - never keeps the unit awake (see [Power rules](#power-rules))
-- settings / status / messages files for the future HMI page and the green menu
+- settings / status / messages files for the green menu and other local tools
 - on-demand SSH tunnel over the same HTTPS endpoint (WebSocket)
 - raw recorder mode for test drives
 
@@ -30,7 +30,7 @@ Paths in this file are relative to `daemon/`.
 |---|---|
 | `make host` | `build/host/hamib` (Linux/WSL, gcc) |
 | `make test` | host build + unit tests + end-to-end tests (needs `python3`) |
-| `make qnx-dynamic` | `out/hamib-dyn` for the unit, built in the `qnx65-armv7-toolchain:8.5` Docker image (same image as `mmi-wireless-aa`), stripped, dynamically linked against the unit's `libc.so.3` and `libsocket.so.3` (interpreter `/usr/lib/ldqnx.so.2`). **The release binary**: it contains no QNX libc code (see [THIRD_PARTY.md](../THIRD_PARTY.md)) |
+| `make qnx-dynamic` | `out/hamib-dyn` for the unit, built in the `qnx65-armv7-toolchain:8.5` Docker image (see [DEVELOPMENT.md](../docs/DEVELOPMENT.md#the-daemon)), stripped, dynamically linked against the unit's `libc.so.3` and `libsocket.so.3` (interpreter `/usr/lib/ldqnx.so.2`). **The release binary**: it contains no QNX libc code (see [THIRD_PARTY.md](../THIRD_PARTY.md)) |
 | `make qnx` | `out/hamib`, the same but static: it embeds QNX libc/libsocket code, so it is for your own unit only, never published |
 | `make clean` | removes `build/` |
 
@@ -60,10 +60,10 @@ Default layout (every path is configurable):
 | `/mnt/ota/app/hamib/hamib` | the binary | deploy |
 | `/mnt/ota/app/hamib/hamib.conf` | config, holds `car_token` (secret) | deploy |
 | `/mnt/ota/app/hamib/ha_sensors.map` | sensor map | deploy |
-| `/mnt/ota/app/hamib/settings.conf` | runtime settings | HMI page, `hamib enable/disable` |
+| `/mnt/ota/app/hamib/settings.conf` | runtime settings | `hamib enable/disable`, or any local tool |
 | `/mnt/ota/app/hamib/state.dat` | last values + boot counter | daemon |
 | `/mnt/ota/app/hamib/messages.log` | messages from HA, last 50 | daemon |
-| `/tmp/hamib_status` | status for the HMI / green menu | daemon |
+| `/tmp/hamib_status` | status for `hamib status` and the SD installer's `status` action | daemon |
 | `/tmp/hamib.log` | log, 256 KB cap, one rotation (`.1`) | daemon |
 
 ## Command line
@@ -130,8 +130,8 @@ the last HA response (clamped 10..300), else `interval_s` from the config.
 
 ## Sensor map
 
-`hamib` implements the grammar of the decoder README exactly (the unit tests check its
-output against `dsi_sensors.py` on the three captures):
+`hamib` implements the grammar of the decoder README exactly; `tools/decoder/dsi_sensors.py` is
+the reference implementation, and both are tested against the masked captures:
 
 ```
 <interface-short>#<method> <field-path>[?<guard>] <sensor_id> <transforms> <unit|-> <device_class|-> <icon|-> <name...>
@@ -154,7 +154,8 @@ output against `dsi_sensors.py` on the three captures):
 - `state_class`: `total_increasing` for ids containing `odometer`/`total_distance`, else
   `measurement` for numeric sensors with a unit;
 - ids starting with `_` are internal: `_ignition` (power trigger), `_gps_lat`, `_gps_lon`,
-  `_gps_acc`, `_gps_speed`, `_gps_heading` (→ `location`, once GPS is mapped);
+  `_gps_acc`, `_gps_speed`, `_gps_heading` (→ `location`, when the map feeds them; the default
+  map does not);
 - VIN methods (`updateVINData` …) are refused by the map loader and ignored by the parser.
 
 The ignition trigger is the sensor named by `ignition_sensor`; by default `_ignition`, or
@@ -164,41 +165,41 @@ clamp50}; off 0:0:0:0, on 1:1:0:0 in capture6), which needs `DSIPowerManagement=
 tracer config. Values `ON/true/1` = on, `OFF/false/0` = off, `null` = no change.
 
 `conf/ha_sensors.map` is the only copy of the map in this repository (the decoder tools and
-`docs/SENSORS.md` read it from here).
-Changes made for hamib 0.3.0:
+`docs/SENSORS.md` read it from here). The full sensor list is [docs/SENSORS.md](../docs/SENSORS.md);
+what the default map does, by topic:
 
-- power: `ignition` (clamp15) and `clamp_s` from ClampSignal, `mmi_power_state`
+- **power**: `ignition` (clamp15) and `clamp_s` from ClampSignal, `mmi_power_state`
   (updatePowerManagementState, POWERSTATE_* enum), `battery_energy_state` (updateBEMState,
-  BEMSTATE 0..3, the source of the "battery low, system off" popup); the BCViewOptions ignition
-  heuristic is kept only as a comment, `ignition_reason` stays;
-- DSIGeneralVehicleStates (`DSIGeneralVehicleStates=full`): `lights_on` = MMI night design
-  (updateDisplayDayNightDesign). **An approximation**: the MMI switches to night design with the
-  headlight switch; there is no low/high/fog distinction. Also `dimmed_headlight`,
-  `reverse_gear`, `standstill`, `parking_brake`, `fuel_warning`, `fuel_level_state`,
-  `fuel_warning_secondary` (subscribed, not yet seen in a capture);
-- `brake_pressed` = DynamicVehicleInfoMidFrequent field 7 (driverIsBraking, 1 while shifting in
-  capture5); `gear_selector` = field 9 (capture5: P, D, N, R, N, D, S, P with the firmware enum);
-- `@slow` on `odometer`, `range`, `trip_short_distance`, `trip_short_avg_speed`,
-  `trip_short_time`, `trip_long_distance`, `trip_long_avg_speed`, `trip_long_time`,
-  `trip_short_avg_consumption`, `trip_long_avg_consumption`, `oil_change_due_km`,
-  `inspection_due_km`, `gearbox_oil_temperature`, `brake_pressed`, `current_gear`, the tyre
-  sensors (and on the commented
-  candidates `outside_temperature`, `oil_temperature`, `current_consumption`, `battery_voltage`);
-- `gearbox_oil_temperature`: `int|na_le:-50` (reads -58 for a moment after start);
-- disabled: `low_beam`, `high_beam`, `fog_light_front`, `fog_light_rear`,
-  `daytime_running_lights`, `acc_active` (all from `DynamicVehicleInfoMidFrequent`): with low
-  beam, high beam and fog lights on (capture3/5, owner confirmed) those fields stayed 0. Better
-  no sensor than a wrong "off".
-
-Added from the first drive captures (drive1-3, 0.3.2):
-
-- `turn_signal` = field 2 (blinkingState, 0 off, 1 left, 2 right, 3 hazard) with `hold:1500`;
-- `current_gear` = field 3 (engaged gear, 0 at a stop / neutral), `@slow`;
-- `speed_above_threshold` = updateCarVelocityThreshold (true above the HMI speed threshold);
-- tyres from updateRDKTireDisplay (only sent while the tyre menu is open, so the values keep
+  the battery energy management level behind the "battery low, system off" popup) and
+  `ignition_reason` (BCViewOptions field 4 reason). The BCViewOptions ignition heuristic is in
+  the map as a comment only;
+- **lights**: `lights_on` = MMI night design (DSIGeneralVehicleStates
+  `updateDisplayDayNightDesign`, needs `DSIGeneralVehicleStates=full`). **An approximation**:
+  the MMI switches to night design with the headlight switch; there is no low/high/fog
+  distinction;
+- **DSIGeneralVehicleStates**, mapped but never seen with a value on the test car:
+  `dimmed_headlight`, `reverse_gear`, `standstill`, `parking_brake`, `fuel_warning`,
+  `fuel_level_state`, `fuel_warning_secondary`; seen while driving: `speed_above_threshold`
+  (updateCarVelocityThreshold, true above the HMI's speed threshold);
+- **DynamicVehicleInfoMidFrequent**: `brake_pressed` = field 7 (driverIsBraking, 1 while
+  shifting in capture5); `gear_selector` = field 9 (capture5: P, D, N, R, N, D, S, P with the
+  firmware enum); `turn_signal` = field 2 (blinkingState, 0 off, 1 left, 2 right, 3 hazard) with
+  `hold:1500`; `current_gear` = field 3 (engaged gear, 0 at a stop / neutral);
+  `gearbox_oil_temperature` = field 1 with `int|na_le:-50` (reads -58 for a moment after start);
+- **tyres** from updateRDKTireDisplay (only sent while the tyre menu is open, so the values keep
   the last reading): `tyre_pressure_fl/fr/rl/rr` (bar, 0.1 bar units, 32768 = n/a, guarded on
   unit 0 = bar), `tyre_temp_fl/fr/rl/rr` (°C, ≤ -50 = n/a), `tyre_state_fl/fr/rl/rr`
-  (RDKWHEELSTATE enum), all `@slow`.
+  (RDKWHEELSTATE enum) and the summary `tyre_state`;
+- **`@slow`** on `odometer`, `range`, `trip_short_distance`, `trip_short_avg_speed`,
+  `trip_short_time`, `trip_long_distance`, `trip_long_avg_speed`, `trip_long_time`,
+  `trip_short_avg_consumption`, `trip_long_avg_consumption`, `oil_change_due_km`,
+  `inspection_due_km`, `gearbox_oil_temperature`, `brake_pressed`, `current_gear`, the per-wheel
+  tyre sensors (and on the commented candidates `outside_temperature`, `oil_temperature`,
+  `current_consumption`, `battery_voltage`);
+- **disabled** (commented out): `low_beam`, `high_beam`, `fog_light_front`, `fog_light_rear`,
+  `daytime_running_lights`, `acc_active` (all from `DynamicVehicleInfoMidFrequent`): with low
+  beam, high beam and fog lights on (capture3/5, owner confirmed) those fields stay 0. Better
+  no sensor than a wrong "off".
 
 The reference decoder `tools/decoder/dsi_sensors.py` accepts the hamib extensions (`@slow`,
 `na_le`, `na_ge`, `b64`, `hold`); `@slow` and `hold` are push-timing rules of the daemon, which
@@ -245,9 +246,9 @@ HMI subscribes avoids the gap altogether.
   long commands) are accepted; `noop`; `tunnel_open`,
   `tunnel_close`; anything else → `results.ok=false, msg="unsupported"`. Every command id is
   acked once; re-delivered ids are ignored. Acks/results **never trigger a push by themselves**:
-  they ride on the next event, interval (30 s) or heartbeat push. Only a real tunnel state
-  change (tunnel opened, or closed by `tunnel_close`) pushes promptly. (0.3.0 pushed every ~2 s
-  when HA kept re-issuing a refused `tunnel_open`.)
+  they ride on the next event, interval (30 s) or heartbeat push, so HA re-issuing a refused
+  `tunnel_open` causes no push loop. Only a real tunnel state change (tunnel opened, or closed
+  by `tunnel_close`) pushes promptly.
 - **Offline**: values stay in RAM until a push is accepted (a value that changes during a push
   stays pending). Network errors back off 15 s → 300 s while the ignition is on. HTTP 401/403
   pauses all pushes for 10 minutes (HA's ip_ban). `state.dat` keeps the last values and which
@@ -255,7 +256,7 @@ HMI subscribes avoids the gap altogether.
 
 ## Power rules
 
-The owner's hard requirement: **the daemon must never keep the head unit awake.**
+The hard requirement: **the daemon must never keep the head unit awake.**
 
 - No wake locks, no power-manager or DSI power requests, no `ClampState`/KL15 holds: hamib
   never talks to any power API. It is a plain process; when QNX shuts down it is killed.
@@ -266,10 +267,9 @@ The owner's hard requirement: **the daemon must never keep the head unit awake.*
 - Only a **definite** off counts (clamp15 = 0); an unknown ignition (daemon restarted mid-drive:
   ClampSignal is only sent on change) never parks. An off that is the first value seen, or that
   arrives within `ignition_grace_ms` (3 s) of connecting to the stream, must persist for 3 s
-  (seen on the car: off at start, on 0.4 s later). If the ignition comes back while the final
-  push is in flight, the daemon does not park: it logs it and sends an `ignition_on` push
-  (0.3.0 stayed parked forever with ignition=1). Every ignition transition is logged with the
-  tracer line that caused it.
+  (on the car an off at start can be followed by on 0.4 s later). If the ignition comes back
+  while the final push is in flight, the daemon does not park: it logs it and sends an
+  `ignition_on` push. Every ignition transition is logged with the tracer line that caused it.
 - If the final push fails for a network reason (DNS, connect, connection dropped, timeout; not
   a certificate error), it is retried every 5 s until max(`final_timeout_s`, 60 s) after the
   switch-off, never longer than 90 s (autostart: the MMI can boot with the ignition off while
@@ -288,9 +288,12 @@ The owner's hard requirement: **the daemon must never keep the head unit awake.*
   settings check); measured 0 CPU ticks over 10 s idle on the host. Memory: fixed tables, no
   growth; ~3.6 MB RSS on the host with the tunnel up.
 
-## HMI integration: settings, status, messages
+## Settings, status, messages
 
-**`settings.conf`** (`settings_path`), written by the HMI page or `hamib enable|disable`;
+There is no HMI page; these files are the interface for `hamib enable|disable|status`, the SD
+installer and any other local tool.
+
+**`settings.conf`** (`settings_path`), written by `hamib enable|disable` or by hand;
 re-read within ~1 s when its mtime/size/inode changes; missing file = defaults:
 
 | key | default | effect |
@@ -298,12 +301,13 @@ re-read within ~1 s when its mtime/size/inode changes; missing file = defaults:
 | `enabled` | 1 | 0 = no network activity at all and the stream is closed |
 | `send_location` | 1 | 0 = omit `location` |
 | `interval_s` | unset | 10..300, overrides the server-suggested interval |
-| `show_popups` | 1 | stored and exposed in the status file only (for the HMI) |
+| `show_popups` | 1 | stored and exposed in the status file only (no effect in the daemon) |
 | `tunnel_allowed` | 1 | 0 = refuse `tunnel_open` and close an open tunnel |
 
 Write it atomically (temp file + rename), as `hamib enable|disable` does.
 
-**Status file** (`status_path`, default `/tmp/hamib_status`), rewritten atomically at most
+**Status file** (`status_path`, default `/tmp/hamib_status`, read by `hamib status` and the SD
+installer's `status` action), rewritten atomically at most
 every 2 s when something changes:
 
 ```
@@ -325,7 +329,7 @@ the network; `error` = TLS/certificate or other HTTP errors; `auth_error` = 401/
 On the unit `/tmp` is a link to `/dev/shmem`, which does not support `rename()`. All
 "atomic" writes (status, messages, settings, state, pid file) therefore fall back to writing the
 file in place when the rename fails (logged once), and log rotation falls back to truncating the
-log. In 0.2.0 this made the status file never appear on the unit.
+log. Without this fallback the status file would never appear on the unit.
 
 **`messages.log`** (`messages_path`): one line per HA message, `<uptime_s> <id> <text>`,
 newest last, capped at `messages_keep` lines (atomic rewrite).
@@ -349,14 +353,13 @@ not acted on for 60 s (acked with the same reason on the next normal push); igni
 | 0x04 OPEN_OK / 0x05 OPEN_FAIL | car→HA | |
 
 Max 4 channels, at most 16384 data bytes per frame in both directions (a WebSocket message is
-at most 3 + 16384 = 16387 bytes; the wire contract is in
-[docs/PROTOCOL.md](../docs/PROTOCOL.md#wire-contract-both-sides-must-agree); 0.3.2 accepted only
-16384 bytes in total and dropped the tunnel on the first full frame of an scp/sftp upload), client
-frames masked, ping every 30 s (no frame from HA for 90 s = dead). Backpressure: local sockets
-are not read while more than 64 KB are queued towards HA, and the WebSocket is not read while a
-channel has more than 64 KB queued towards sshd. A channel that hangs up (POLLHUP/POLLERR)
-while the queue towards HA is full is left out of `poll()` until the queue drains, then its
-remaining data is sent and it is closed (0.3.2 spun at 100 % CPU in that state).
+at most 3 + 16384 = 16387 bytes, and both sides send full-size frames; the wire contract is in
+[docs/PROTOCOL.md](../docs/PROTOCOL.md#wire-contract-both-sides-must-agree)), client frames
+masked, ping every 30 s (no frame from HA for 90 s = dead). Backpressure: local sockets are not
+read while more than 64 KB are queued towards HA, and the WebSocket is not read while a channel
+has more than 64 KB queued towards sshd. A channel that hangs up (POLLHUP/POLLERR) while the
+queue towards HA is full is left out of `poll()` until the queue drains (no busy loop), then its
+remaining data is sent and it is closed.
 
 Teardown: ignition off, `tunnel_close`, WebSocket error/close, `tunnel_idle_s` (10 min)
 without channel traffic, `enabled=0` or `tunnel_allowed=0`. hamib sends a close frame (status
@@ -461,11 +464,11 @@ in whole seconds (DNS 2 s per try, final-push retry 5 s, settings poll 1 s, stat
   enable/status`, 401 pause, SIGTERM, state restore and boot counter. Events: `ignition` null
   before the sensor is seen, 50-change burst → 1 push ~1.5 s later, `@slow` change waits and then
   rides along, idle close after `keepalive_idle_s`, server-side close detected without losing a
-  push. Regressions from the car (0.3.1): off→on flap at startup ignored by the grace, a
+  push. Ignition cases seen on the car: off→on flap at startup ignored by the grace, a
   persistent first off counts after 3 s, ignition back on while the final push is in flight →
   `ignition_on` push and no parking, tunnel with the ignition unknown, no push loop when HA keeps
   re-issuing a refused `tunnel_open`, final push retried until the network comes up, no final
-  push when the ignition was never on and nothing was pushed. Tunnel (0.3.3): 1.25 MB sent by HA
+  push when the ignition was never on and nothing was pushed. Tunnel bulk and close: 1.25 MB sent by HA
   in full 16387-byte frames at once and echoed back, 1.5 MB from the target at once, a target
   that resets its connection while HA does not read (no busy loop: CPU ticks measured, the
   channel is closed once HA reads again), close reasons `ignition_off`, `tunnel_close`,
@@ -488,8 +491,8 @@ in whole seconds (DNS 2 s per try, final-push retry 5 s, settings poll 1 s, stat
 
 - No TLS session resumption: a new connection (after 60 s idle, or a server-side close) pays a
   full handshake.
-- GPS is not wired: the `location` code path exists (`_gps_*` ids) but no map line feeds it yet.
+- No GPS: the `location` code path exists (`_gps_*` ids) but no map line feeds it.
 - While a push is in flight the tunnel pauses (single thread).
 - DNS: IPv4 (A records) only, no TCP fallback for truncated answers.
-- Lights are only the night-design approximation; ACC has no verified source yet (see Sensor
-  map).
+- Lights are only the night-design approximation; ACC has no verified source (see Sensor map).
+- Messages from Home Assistant are stored and logged, not shown on the MMI screen.

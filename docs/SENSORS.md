@@ -19,7 +19,7 @@ changes go out with the regular push (every 30 s) instead of at once.
 
 | id | name | unit | kind | confidence | source (interface.method [field]) | notes |
 |---|---|---|---|---|---|---|
-| `ignition` | Ignition |  | binary_sensor | verified | `DSIPowerManagement.updateClampSignal` [1] | Terminal 15 from ClampSignal (off 0:0:0:0, on 1:1:0:0). The daemon's power trigger. |
+| `ignition` | Ignition |  | binary_sensor | verified | `DSIPowerManagement.updateClampSignal` [1] | Terminal 15 from ClampSignal (off 0:0:0:0, on 1:1:0:0). The daemon's power trigger. Shown as the built-in `binary_sensor.<car>_ignition`, no entity of its own. |
 | `clamp_s` | Key inserted (terminal S) |  | binary_sensor | likely | `DSIPowerManagement.updateClampSignal` [0] | Terminal S (key present / comfort access), first ClampSignal field. |
 | `mmi_power_state` | MMI power state |  | sensor | verified | `DSIPowerManagement.updatePowerManagementState` [-] | POWERSTATE_*: `on` with the ignition, `standby` after ignition off. |
 | `battery_energy_state` | Battery energy management level |  | sensor | likely | `DSIPowerManagement.updateBEMState` [-] | Battery energy management level (BEMSTATE). Rises before the "battery low, system off" popup. Raw number. |
@@ -73,17 +73,18 @@ changes go out with the regular push (every 30 s) instead of at once.
 | `tyre_state_rl` | Tyre state rear left (@slow) |  | sensor | likely | `DSICarComfort.updateRDKTireDisplay` [0.2] | Only sent while the MMI tyre-pressure menu is open: keeps the last reading. RDKWHEELSTATE enum. |
 | `tyre_state_rr` | Tyre state rear right (@slow) |  | sensor | likely | `DSICarComfort.updateRDKTireDisplay` [0.3] | Only sent while the MMI tyre-pressure menu is open: keeps the last reading. RDKWHEELSTATE enum. |
 
-Plus the entities the integration adds itself: `binary_sensor.<car>_ignition` (from the push),
-`sensor.<car>_last_seen`, `switch.<car>_ssh_tunnel`, `binary_sensor.<car>_tunnel`, and a
-`device_tracker` once GPS is wired (it is not yet: see below). Details: [HOME_ASSISTANT.md](HOME_ASSISTANT.md).
+Plus the entities the integration adds itself: `binary_sensor.<car>_ignition` (from the push's
+`ignition` field, the same signal as the map's `ignition`), `sensor.<car>_last_seen`,
+`switch.<car>_ssh_tunnel`, `binary_sensor.<car>_tunnel`, and a `device_tracker` when a push
+carries a location (the map has no GPS source: see below). Details: [HOME_ASSISTANT.md](HOME_ASSISTANT.md).
 
 ## Not available on the test car
 
-These were looked for and are **not** delivered to the MMI on the test car (or no source was
-proven). Better no entity than a wrong "off":
+These are **not** delivered to the MMI on the test car, or no source is proven. Better no
+entity than a wrong "off":
 
 - **headlight beam states** (low / high / fog / daytime running lights): the fields exist in
-  `DynamicVehicleInfoMidFrequent` but stayed 0 with the lights on; `lights_on` (night
+  `DynamicVehicleInfoMidFrequent` but stay 0 with the lights on; `lights_on` (night
   design) is the only light signal;
 - **A/C compressor flag** (`climate_ac` stays unknown) and the climate set temperatures (only
   while the MMI climate screen is open);
@@ -92,7 +93,7 @@ proven). Better no entity than a wrong "off":
   consumption, refuel volume, AdBlue range, engine speed and vehicle speed (never subscribed
   by the HMI), battery voltage (0.0 at standstill);
 - tyre values only while the tyre menu is open (they keep the last reading otherwise);
-- **GPS position**: the daemon and the integration support `location`, but no map line feeds it yet.
+- **GPS position**: the daemon and the integration support `location`, but no map line feeds it.
 
 ## Disabled candidates in the map
 

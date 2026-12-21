@@ -21,7 +21,7 @@ and the evidence behind each point: [research/security.md](research/security.md)
 ## TLS without a date check
 
 - The daemon verifies the server certificate chain against built-in roots (ISRG Root X1/X2 and
-  Let's Encrypt's newer roots), and checks the hostname. TLS 1.2 (ECDHE + AEAD only) and 1.3.
+  Let's Encrypt's Root YE / Root YR), and checks the hostname. TLS 1.2 (ECDHE + AEAD only) and 1.3.
 - **The head unit's clock is not set (it reads 1970)**, so the daemon cannot check certificate
   validity dates: mbedTLS is built without time support. Consequence: a certificate for your
   host that has **expired** (or been revoked; there is no OCSP/CRL either) would still be accepted

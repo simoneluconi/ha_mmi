@@ -42,21 +42,23 @@ So the driver can run the adapter; usblauncher simply never starts it.
 ## The fix
 
 Add one `device()` block for `0b95:772b` to **both** rule files, as a copy of the stock `2001:1a02`
-block (same driver, same options):
+block (same driver, same options). The SD card's `usb_eth_install` action writes it like this:
 
 ```lua
--- ASIX AX88772B/AX88772C (newer D-Link DUB-E100), added by usb_eth custom script
+-- ha_mmi usb_eth: 0b95:772b (copy of the stock 2001:1a02 AX88772B rule)
 device(0x0b95, 0x772b) {
     driver"/etc/scripts/extnet.sh -oname=en,lan=0,busnum=$(busno),devnum=$(devno),phy_88772=0,phy_check,wait=60,speed=100,duplex=1,ign_remove,path=$(USB_PATH) /lib/dll/devnp-asix.so /dev/io-net/en0";
     removal"ifconfig en0 destroy";
 };
 ```
 
-How the repo's script does it (run from an SD card through M.I.B.'s "run individual script"
-entry; it is plain shell):
+How the `usb_eth_install` action does it (run from the SD card through the M.I.B. green menu; it is
+plain shell, see [../EXTRAS.md](../EXTRAS.md#usb-ethernet-adapter-usb_eth_install--usb_eth_restore)):
 
-1. Checks that each file exists, does not already contain the rule, contains the stock `2001:1a02`
-   rule, and contains the anchor comment `-- ASIX AX88178` exactly once.
+1. Reads the wanted IDs from `ha_mmi/usb_eth_ids.txt` (default `0b95:772b`; only IDs the stock
+   driver lists as AX88772 family are accepted). Checks that each file exists, does not already
+   contain the rule, contains the stock `2001:1a02` rule, and contains the anchor comment
+   `-- ASIX AX88178` exactly once.
 2. Copies the original to the SD card, builds the new file on the card with the block inserted just
    before the anchor, and checks the result (old lines + block lines = new lines; one more
    `device(` rule; the new rule present).
@@ -64,10 +66,10 @@ entry; it is plain shell):
    verifies it, restores the stock copy if anything fails, and remounts read-only.
 4. Restart the MMI, then plug the adapter in.
 
-Undo: a companion script puts the `.stock` copies back. A read-only diagnosis script collects
-`usb` / `pidin` / PPS device objects / `sloginfo` lines / `ifconfig -a` to the SD card when an
-adapter is not recognised. **verified on car** (the fix works on the test car and survived the later
-installation of a third-party wireless pack)
+Undo: the `usb_eth_restore` action puts the `.stock` copies back. The read-only `diag` action
+collects `usb` / `pidin` / PPS device objects / `sloginfo` lines / `ifconfig -a` to the SD card
+when an adapter is not recognised. **verified on car** (the fix works on the test car and survives
+the installation of a third-party wireless pack)
 
 ## What happens when the adapter is plugged in
 

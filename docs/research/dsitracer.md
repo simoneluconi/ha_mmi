@@ -62,7 +62,7 @@ Undo: delete the marker file and restore the original config. **verified on car*
 
 Port 1797 deserves care: it is open whenever the tracer runs with the stock `activate.extension`
 line, and it is meant for remote control of the HMI (the owner's notes describe it as able to
-simulate key presses; the exact command set was not examined). See [security.md](security.md).
+simulate key presses; the exact command set is not examined here). See [security.md](security.md).
 Port role **from firmware**; key simulation **inferred**.
 
 With the configuration above, the unit listens on `*.1798` (all addresses, not only
@@ -71,8 +71,8 @@ outside depends on pf; see [security.md](security.md).
 
 ## Line format
 
-**verified on car** (eight captures), field meanings **from firmware** (class layouts in the HMI's
-Java image):
+**verified on car** (eight captures at standstill, three while driving), field meanings **from
+firmware** (class layouts in the HMI's Java image):
 
 ```
 <n>#<interface>#<method>#<ts>|<arg1>|<arg2>...        (lines end with CRLF)
@@ -96,7 +96,7 @@ Java image):
 |---|---|
 | `$` | null / no value |
 | `int:5`, `boolean:1`, `byte:0` | typed scalar; booleans are 0/1 |
-| `java.lang.String:<base64>` | string, base64 encoded (seen only for the VIN so far) |
+| `java.lang.String:<base64>` | string, base64 encoded (in the captures only the VIN) |
 | `{pkg.Class:f1:f2:{...}}` | struct: fields in Java declaration order, **without names or types** |
 | `{int[]:1:2}`, `{int[]}`, `{pkg.X[]:{pkg.X:..}:..}` | arrays |
 
@@ -144,7 +144,8 @@ subscribe to anything by itself. Consequences, all **verified on car**:
 
 - An attribute appears only if some HMI component subscribed to it. Most car data is subscribed at
   HMI start and stays subscribed. Other data only flows while a screen needs it: for example the
-  climate set temperatures were reported only while the MMI climate screen was open.
+  climate set temperatures are reported only while the MMI climate screen is open, and the tyre
+  pressures only while the tyre-pressure menu is open.
 - Some interfaces carry data that the HMI on this car never subscribes to
   (`DynamicVehicleInfoHighFrequent` with engine speed and vehicle speed, `DynamicVehicleInfoSCR`
   with AdBlue). A tracer-based reader cannot see them.
@@ -156,10 +157,10 @@ subscribe to anything by itself. Consequences, all **verified on car**:
 ## Cost
 
 The tracer runs inside the HMI's JVM, so a crash there would restart the HMI (the HMI supervision
-watchdog is 70 s, **from firmware**). In practice, with thirteen interfaces in `full` mode, no
-slowdown of the HMI was noticed and the data rate is small: a full capture from start to ignition
+watchdog is 70 s, **from firmware**). With thirteen interfaces in `full` mode there is no
+noticeable slowdown of the HMI, and the data rate is small: a full capture from start to ignition
 off is in the tens to low hundreds of kilobytes. CPU impact: negligible in practice. **verified on
-car** (observation during the test drives; no formal CPU benchmark of the tracer was recorded).
+car** (observation during the test drives; there is no formal CPU benchmark of the tracer).
 
 ## Privacy
 

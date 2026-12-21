@@ -44,8 +44,6 @@ counting up, and the ignition, lights and climate timeline.
 
 ![Home Assistant device page](docs/images/device_page.png)
 
-*(still to come: the green-menu console after an install)*
-
 ## Quick start
 
 You need: an MHI2 head unit with **M.I.B.** and its green menu, a data SIM in the MMI, and a Home
