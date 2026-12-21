@@ -37,7 +37,7 @@ if [ -n "${EXTRA_PATTERNS:-}" ]; then
 fi
 
 # Known-good matches: documentation ranges and placeholders, Audi's standard addresses.
-ALLOW='10\.173\.189\.|10\.64\.64\.64|10\.65\.65\.65|10\.0\.0\.10|172\.16\.250\.|127\.0\.0\.[0-9]|0\.0\.0\.0|1\.2\.3\.4|5\.6\.7\.8|9\.9\.9\.9|1\.1\.1\.1|255\.255\.255\.|ha\.example\.com|ha\.test\.invalid|noreply@anthropic\.com|root@<|root@172\.16\.250\.|PASTE_THE_TOKEN|sandbox-token-|test-token-|^daemon/tests/certs/|SHA-256 fp '
+ALLOW='10\.173\.189\.|10\.64\.64\.64|10\.65\.65\.65|10\.0\.0\.10|172\.16\.250\.|127\.0\.0\.[0-9]|0\.0\.0\.0|1\.2\.3\.4|5\.6\.7\.8|9\.9\.9\.9|1\.1\.1\.1|255\.255\.255\.|ha\.example\.com|ha\.test\.invalid|noreply@anthropic\.com|root@<|root@172\.16\.250\.|PASTE_THE_TOKEN|sandbox-token-|test-token-|^daemon/tests/certs/|SHA-256 fp |icon@2x\.png|logo@2x\.png'
 
 files=$(git ls-files --cached --others --exclude-standard | grep -Ev "$EXCL")
 echo "== working tree ($(echo "$files" | grep -c .) files)"
