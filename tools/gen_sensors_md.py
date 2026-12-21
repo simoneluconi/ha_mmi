@@ -158,7 +158,8 @@ def main() -> int:
     for sid, name, method in disabled:
         w(f"- `{sid}`: {name} (`{method}`)")
     w("")
-    sys.stdout.write("\n".join(out))
+    # bytes, so the file has LF line endings on Windows too
+    sys.stdout.buffer.write("\n".join(out).encode("utf-8"))
     return 0
 
 

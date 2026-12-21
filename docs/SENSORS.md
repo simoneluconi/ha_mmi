@@ -42,7 +42,7 @@ changes go out with the regular push (every 30 s) instead of at once.
 | `inspection_due_days` | Inspection due in time | d | sensor | likely | `DSICarKombi.updateSIAServiceData` [4] | As oil change. |
 | `oil_level_status` | Oil level status |  | sensor | verified | `DSICarVehicleStates.updateOilLevelData` [2] | Warning enum from the firmware. |
 | `oil_level` | Oil level (raw bargraph) |  | sensor | unknown | `DSICarVehicleStates.updateOilLevelData` [0] | Raw bargraph value; scale unknown. |
-| `gearbox_oil_temperature` | Gearbox oil temperature (@slow) | 캜 | sensor | likely | `DSICarVehicleStates.updateDynamicVehicleInfoMidFrequent` [1] | Reads -58 for a moment after start; values <= -50 are dropped. |
+| `gearbox_oil_temperature` | Gearbox oil temperature (@slow) | 째C | sensor | likely | `DSICarVehicleStates.updateDynamicVehicleInfoMidFrequent` [1] | Reads -58 for a moment after start; values <= -50 are dropped. |
 | `gear_selector` | Gear selector |  | sensor | verified | `DSICarVehicleStates.updateDynamicVehicleInfoMidFrequent` [9] | P/R/N/D/S/... from the selector lever. |
 | `brake_pressed` | Brake pressed (@slow) |  | binary_sensor | verified | `DSICarVehicleStates.updateDynamicVehicleInfoMidFrequent` [7] | Sent with the regular pushes only (@slow). |
 | `turn_signal` | Turn signals |  | sensor | verified | `DSICarVehicleStates.updateDynamicVehicleInfoMidFrequent` [2] | Blinks 0 <-> left/right every 400 ms; the daemon holds the last direction until 1.5 s after the last blink (`hold:1500`). |
@@ -64,10 +64,10 @@ changes go out with the regular push (every 30 s) instead of at once.
 | `tyre_pressure_fr` | Tyre pressure front right (@slow) | bar | sensor | verified | `DSICarComfort.updateRDKTireDisplay` [1.2] | Only sent while the MMI tyre-pressure menu is open: keeps the last reading. 0.1 bar units, guarded on unit = bar. |
 | `tyre_pressure_rl` | Tyre pressure rear left (@slow) | bar | sensor | verified | `DSICarComfort.updateRDKTireDisplay` [1.3] | Only sent while the MMI tyre-pressure menu is open: keeps the last reading. 0.1 bar units, guarded on unit = bar. |
 | `tyre_pressure_rr` | Tyre pressure rear right (@slow) | bar | sensor | verified | `DSICarComfort.updateRDKTireDisplay` [1.4] | Only sent while the MMI tyre-pressure menu is open: keeps the last reading. 0.1 bar units, guarded on unit = bar. |
-| `tyre_temp_fl` | Tyre temperature front left (@slow) | 캜 | sensor | verified | `DSICarComfort.updateRDKTireDisplay` [3.1] | Only sent while the MMI tyre-pressure menu is open: keeps the last reading. |
-| `tyre_temp_fr` | Tyre temperature front right (@slow) | 캜 | sensor | verified | `DSICarComfort.updateRDKTireDisplay` [3.2] | Only sent while the MMI tyre-pressure menu is open: keeps the last reading. |
-| `tyre_temp_rl` | Tyre temperature rear left (@slow) | 캜 | sensor | verified | `DSICarComfort.updateRDKTireDisplay` [3.3] | Only sent while the MMI tyre-pressure menu is open: keeps the last reading. |
-| `tyre_temp_rr` | Tyre temperature rear right (@slow) | 캜 | sensor | verified | `DSICarComfort.updateRDKTireDisplay` [3.4] | Only sent while the MMI tyre-pressure menu is open: keeps the last reading. |
+| `tyre_temp_fl` | Tyre temperature front left (@slow) | 째C | sensor | verified | `DSICarComfort.updateRDKTireDisplay` [3.1] | Only sent while the MMI tyre-pressure menu is open: keeps the last reading. |
+| `tyre_temp_fr` | Tyre temperature front right (@slow) | 째C | sensor | verified | `DSICarComfort.updateRDKTireDisplay` [3.2] | Only sent while the MMI tyre-pressure menu is open: keeps the last reading. |
+| `tyre_temp_rl` | Tyre temperature rear left (@slow) | 째C | sensor | verified | `DSICarComfort.updateRDKTireDisplay` [3.3] | Only sent while the MMI tyre-pressure menu is open: keeps the last reading. |
+| `tyre_temp_rr` | Tyre temperature rear right (@slow) | 째C | sensor | verified | `DSICarComfort.updateRDKTireDisplay` [3.4] | Only sent while the MMI tyre-pressure menu is open: keeps the last reading. |
 | `tyre_state_fl` | Tyre state front left (@slow) |  | sensor | likely | `DSICarComfort.updateRDKTireDisplay` [0.0] | Only sent while the MMI tyre-pressure menu is open: keeps the last reading. RDKWHEELSTATE enum. |
 | `tyre_state_fr` | Tyre state front right (@slow) |  | sensor | likely | `DSICarComfort.updateRDKTireDisplay` [0.1] | Only sent while the MMI tyre-pressure menu is open: keeps the last reading. RDKWHEELSTATE enum. |
 | `tyre_state_rl` | Tyre state rear left (@slow) |  | sensor | likely | `DSICarComfort.updateRDKTireDisplay` [0.2] | Only sent while the MMI tyre-pressure menu is open: keeps the last reading. RDKWHEELSTATE enum. |
