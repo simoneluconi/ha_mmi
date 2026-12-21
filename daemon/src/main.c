@@ -40,7 +40,10 @@ extern const size_t hamib_ca_pem_len;
 
 #define LBUF 16384
 #define BODY_MAX (64 * 1024)
-#define RESP_MAX (32 * 1024)
+/* HA queues up to 20 commands: messages of up to 2000 UTF-8 bytes (6000 when \u-escaped)
+ * or send_command data of up to 4 KB each, so a full queue is ~85-125 KB of JSON. A response
+ * that did not fit failed the push, and HA re-sent the same commands forever. */
+#define RESP_MAX (128 * 1024)
 
 enum { ST_OK, ST_OFFLINE, ST_DISABLED, ST_AUTH, ST_ERROR };
 static const char *const k_state[] = {"ok", "offline", "disabled", "auth_error", "error"};
@@ -214,7 +217,7 @@ static void ignition_off_now(struct app *a)
     int64_t now = now_ms();
     a->status_dirty = 1;
     if (tunnel_state(a->tun) != TUN_OFF)
-        tunnel_close(a->tun, "ignition off");
+        tunnel_close(a->tun, "ignition off", TUN_CLOSE_IGNITION_OFF);
     if (a->parked || a->final_pending)
         return;
     a->final_pending = 1;
@@ -486,7 +489,7 @@ static void tunnel_requests(struct app *a)
         int was_on = tunnel_state(a->tun) != TUN_OFF;
         a->tun_close_req = 0;
         LOGI("tunnel_close %s", a->tun_close_id);
-        tunnel_close(a->tun, "closed by HA");
+        tunnel_close(a->tun, "closed by HA", TUN_CLOSE_REQUESTED);
         car_add_result(&a->car, a->tun_close_id, 1, "");
         a->tun_refused_until = 0; /* the switch was cycled: a new open may follow */
         if (was_on)
@@ -724,7 +727,7 @@ static int run(struct app *a)
                      a->set.tunnel_allowed);
                 a->status_dirty = 1;
                 if (!a->set.enabled || !a->set.tunnel_allowed)
-                    tunnel_close(a->tun, "disabled by settings");
+                    tunnel_close(a->tun, "disabled by settings", TUN_CLOSE_DISABLED);
                 if (was && !a->set.enabled) {
                     dsi_close(a);
                     a->final_pending = 0;
@@ -812,7 +815,7 @@ static int run(struct app *a)
             a->fast_due = 0;
             net_close(a->conn); /* normally already closed by the ignition_off push */
             a->conn = NULL;
-            tunnel_close(a->tun, "ignition off");
+            tunnel_close(a->tun, "ignition off", TUN_CLOSE_IGNITION_OFF);
             tunnel_requests(a); /* refuses any tunnel_open: ignition is off */
             a->last_push_try = now;
             save_state(a);
@@ -904,7 +907,7 @@ static int run(struct app *a)
     LOGI("stopping");
     net_close(a->conn);
     a->conn = NULL;
-    tunnel_close(a->tun, "daemon stopping");
+    tunnel_close(a->tun, "daemon stopping", TUN_CLOSE_SHUTDOWN);
     save_state(a);
     status_write(a, 1);
     dsi_close(a);

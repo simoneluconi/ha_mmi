@@ -56,7 +56,8 @@ Important properties:
 
 ## 2. The daemon (`hamib`)
 
-A single static binary (~500 KB, C, mbedTLS 3.6 for TLS), installed in `/mnt/ota/app/hamib/`
+A single binary (~270 KB, C, mbedTLS 3.6 for TLS built in; it uses the unit's own `libc.so.3`
+and `libsocket.so.3`), installed in `/mnt/ota/app/hamib/`
 and started at every HMI start by one line in `/mnt/app/eso/hmi/lsd/lsd.sh`, through
 `start.sh`, which exits at once if the daemon is switched off (`/mnt/ota/app/hamib/off`, or a file
 `hamib_off` on an inserted SD card / USB stick) or already running.
@@ -71,8 +72,8 @@ What it does:
   every 60 s so Home Assistant can deliver commands;
 - keeps the HTTPS connection open while the ignition is on (one TLS handshake per drive instead
   of per push);
-- resolves DNS itself (the unit's resolver configuration lives in QNX's `confstr`, invisible to a
-  static binary);
+- resolves DNS itself (the unit's resolver configuration lives in QNX's `confstr`, invisible to
+  the resolver of a static binary; hamib keeps its own client in the dynamic build too);
 - executes commands from the response: `message` (stored in `messages.log`, display on the MMI
   is future work), `noop`, `tunnel_open` / `tunnel_close` (on-demand SSH tunnel);
 - writes a status file `/tmp/hamib_status` and a log `/tmp/hamib.log` (256 KB cap), and keeps

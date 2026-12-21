@@ -1,13 +1,23 @@
 #!/bin/sh
 # Assemble the SD card folder and zip from the repository:
-#   sh sd_installer/make_sd.sh [path/to/hamib]
-# Binary: the argument, else daemon/out/hamib (built by `make qnx` in daemon/).
+#   sh sd_installer/make_sd.sh [--static] [path/to/hamib]
+# Binary: the argument, else daemon/out/hamib-dyn (`make qnx-dynamic` in daemon/: linked
+# against the unit's libc.so.3/libsocket.so.3, no QNX code inside; the one for releases), or
+# with --static daemon/out/hamib (`make qnx`: embeds QNX libc code, for own use only).
 # Output: dist/hamib, dist/sd_installer/ (unzip-ready card layout), dist/sd_installer.zip.
 # Never copies a hamib.conf (the user creates it on the card from hamib.conf.example).
 set -eu
 cd "$(dirname "$0")/.."
-BIN=${1:-daemon/out/hamib}
-[ -s "$BIN" ] || { echo "binary $BIN not found: build it first (cd daemon && make qnx)" >&2; exit 1; }
+BIN=daemon/out/hamib-dyn
+HOW="make qnx-dynamic"
+if [ "${1:-}" = "--static" ]; then
+    BIN=daemon/out/hamib
+    HOW="make qnx"
+    shift
+    echo "note: static binary (contains QNX libc code): do not publish it" >&2
+fi
+BIN=${1:-$BIN}
+[ -s "$BIN" ] || { echo "binary $BIN not found: build it first (cd daemon && $HOW)" >&2; exit 1; }
 # A QNX ARM binary starts with the ELF magic; refuse a host build by mistake.
 if command -v od >/dev/null 2>&1; then
     m=$(od -A n -t x1 -N 20 "$BIN" | tr -d ' \n')

@@ -5,15 +5,19 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define HAMIB_VERSION "0.3.2"
+#define HAMIB_VERSION "0.3.3"
 
 /* Monotonic milliseconds since boot (CLOCK_MONOTONIC; the wall clock is unset on the unit). */
 int64_t now_ms(void);
 /* Monotonic seconds, used as "uptime" in the protocol and the status file. */
 unsigned uptime_s(void);
 
-/* Bounded copy of n bytes (or strlen if n == (size_t)-1); always NUL-terminates. */
+/* Bounded copy of n bytes (or strlen if n == (size_t)-1); always NUL-terminates. When it
+ * truncates, it backs off to a UTF-8 character boundary. */
 void scopy(char *dst, size_t dstsz, const char *src, size_t n);
+/* Length of s[0..n) without a UTF-8 sequence that is cut off at the end (n itself if the
+ * last sequence is complete). For truncating text without splitting a character. */
+size_t utf8_cut(const char *s, size_t n);
 /* Trim ASCII whitespace in place; returns the start. */
 char *trim(char *s);
 /* Replace control characters with spaces (for log/file safety). */

@@ -1,16 +1,25 @@
 # Assemble the SD card folder and zip from the repository (Windows PowerShell 5.1 or 7):
-#   powershell -ExecutionPolicy Bypass -File sd_installer\make_sd.ps1 [-Binary path\to\hamib]
-# Binary: -Binary, else daemon\out\hamib (built by `make qnx` in daemon\).
+#   powershell -ExecutionPolicy Bypass -File sd_installer\make_sd.ps1 [-Static] [-Binary path\to\hamib]
+# Binary: -Binary, else daemon\out\hamib-dyn (`make qnx-dynamic` in daemon\: linked against the
+# unit's libc.so.3/libsocket.so.3, no QNX code inside; the one for releases), or with -Static
+# daemon\out\hamib (`make qnx`: embeds QNX libc code, for own use only).
 # Output: dist\hamib, dist\sd_installer\ (unzip-ready card layout), dist\sd_installer.zip.
 # Never copies a hamib.conf (the user creates it on the card from hamib.conf.example).
-param([string]$Binary = "")
+param([string]$Binary = "", [switch]$Static)
 
 $ErrorActionPreference = "Stop"
 $repo = Split-Path -Parent $PSScriptRoot
 Set-Location $repo
-if ($Binary -eq "") { $Binary = Join-Path $repo "daemon\out\hamib" }
+$how = "make qnx-dynamic, or sh scripts/build_qnx.sh dynamic"
+if ($Static) {
+    $how = "make qnx, or sh scripts/build_qnx.sh"
+    Write-Warning "static binary (contains QNX libc code): do not publish it"
+}
+if ($Binary -eq "") {
+    $Binary = Join-Path $repo $(if ($Static) { "daemon\out\hamib" } else { "daemon\out\hamib-dyn" })
+}
 if (-not (Test-Path $Binary) -or (Get-Item $Binary).Length -eq 0) {
-    throw "binary $Binary not found: build it first (cd daemon; make qnx, or sh scripts/build_qnx.sh)"
+    throw "binary $Binary not found: build it first (cd daemon; $how)"
 }
 $head = [System.IO.File]::ReadAllBytes((Resolve-Path $Binary)) | Select-Object -First 20
 if ($head[0] -ne 0x7f -or $head[1] -ne 0x45 -or $head[2] -ne 0x4c -or $head[3] -ne 0x46) {

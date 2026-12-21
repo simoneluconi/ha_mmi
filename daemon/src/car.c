@@ -363,10 +363,49 @@ static int seen_cmd(const struct car *c, const char *id)
     return 0;
 }
 
+/* The last max bytes of a file (from a line start), malloc'ed and NUL-terminated. */
+static char *read_tail(const char *path, size_t max, size_t *len)
+{
+    FILE *f = fopen(path, "rb");
+    long size;
+    size_t n, skip = 0;
+    char *buf;
+    if (!f)
+        return NULL;
+    if (fseek(f, 0, SEEK_END) != 0 || (size = ftell(f)) < 0) {
+        fclose(f);
+        return NULL;
+    }
+    if ((size_t)size > max) {
+        fseek(f, size - (long)max, SEEK_SET);
+        skip = 1; /* started inside a line: drop it */
+    } else {
+        fseek(f, 0, SEEK_SET);
+    }
+    buf = malloc(max + 1);
+    if (!buf) {
+        fclose(f);
+        return NULL;
+    }
+    n = fread(buf, 1, max, f);
+    fclose(f);
+    buf[n] = 0;
+    if (skip) {
+        char *nl = memchr(buf, '\n', n);
+        size_t k = nl ? (size_t)(nl + 1 - buf) : n;
+        memmove(buf, buf + k, n - k + 1);
+        n -= k;
+    }
+    *len = n;
+    return buf;
+}
+
 int messages_append(const char *path, int keep, const char *line)
 {
     size_t len = 0, start = 0, i, ln = strlen(line);
-    char *old = read_file(path, 64 * 1024, &len), *out;
+    /* room for keep full-size lines (2000-byte texts); a fixed 64 KB cap cut a file of long
+     * messages short. Read from the end, so a larger file still keeps its newest lines. */
+    char *old = read_tail(path, (size_t)(keep > 0 ? keep : 1) * MSG_LINE_MAX, &len), *out;
     int rc, need = keep - 1, cnt = 0;
     if (!old) {
         old = malloc(1);
@@ -448,7 +487,7 @@ int car_handle_response(struct car *c, const char *body, size_t n, unsigned upti
     if (jr_get(&root, "commands", &arr) != 0 || jr_type(&arr) != '[')
         return 0;
     while ((r = jr_next(&arr, &it, &cmd)) == 1) {
-        char id[CMD_ID_MAX], type[32], text[512];
+        char id[CMD_ID_MAX], type[32], text[MSG_TEXT_MAX];
         if (jr_type(&cmd) != '{' || jr_get(&cmd, "id", &v) || jr_str(&v, id, sizeof id) || !id[0])
             continue;
         if (seen_cmd(c, id))
@@ -462,7 +501,7 @@ int car_handle_response(struct car *c, const char *body, size_t n, unsigned upti
             jr_str(&v, type, sizeof type);
         sanitize(id);
         if (strcmp(type, "message") == 0) {
-            char line[700];
+            char line[MSG_LINE_MAX];
             text[0] = 0;
             if (jr_get(&cmd, "text", &v) == 0)
                 jr_str(&v, text, sizeof text);

@@ -15,19 +15,27 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+/* Wire limits (docs/PROTOCOL.md, tunnel "Wire contract"): a mux message is op(1) +
+ * channel(2) + at most TUNNEL_MAX_DATA (16384) data bytes, so one WebSocket message is at most
+ * 16387 bytes. Both directions use the same limit (HA sends full 16384-byte DATA frames on bulk
+ * uploads). */
 #define T_CH 4
-#define T_FRAME 16384                   /* max frame payload (op + id + data) */
-#define T_DATA (T_FRAME - 3)
+#define T_HDR 3
+#define T_DATA TUNNEL_MAX_DATA          /* max data bytes per frame */
+#define T_MSG (T_HDR + T_DATA)          /* max WebSocket message (payload) = 16387 */
+#define T_WSHDR 14                      /* max WebSocket frame header (masked, 64-bit length) */
 #define T_SBUF_HIGH (64 * 1024)         /* stop reading local sockets above this */
-#define T_SBUF_CAP (T_SBUF_HIGH + 2 * (T_FRAME + 16) + 1024)
-#define T_RBUF (2 * (T_FRAME + 16))
-#define T_COUT (64 * 1024 + T_FRAME)    /* per-channel buffer towards sshd */
+#define T_SBUF_CAP (T_SBUF_HIGH + 2 * (T_MSG + T_WSHDR) + 1024)
+#define T_RBUF (2 * (T_MSG + T_WSHDR))
+#define T_COUT (64 * 1024 + T_DATA)     /* per-channel buffer towards sshd */
 #define T_NO_RX_MS 90000
+#define T_CLOSE_MS 1000                 /* deliver our close frame: at most this long */
 
 struct chan {
     int used;
     unsigned id;
     int fd;
+    int hup;               /* poll reported POLLHUP/POLLERR while it could not be read */
     unsigned char *out;
     size_t olen;
 };
@@ -41,10 +49,12 @@ struct tunnel {
     int64_t *open_deadline;
     unsigned char rbuf[T_RBUF];
     size_t rlen;
-    unsigned char msg[T_FRAME];
+    unsigned char msg[T_MSG];
     size_t mlen;
     int mop;
     int in_frag;
+    int peer_closed;        /* HA sent a close frame: answer it, do not wait for a reply */
+    char abort_reason[32];  /* close reason for an open aborted by tunnel_close */
     unsigned char *sbuf;
     size_t slen;
     struct chan ch[T_CH];
@@ -106,7 +116,87 @@ static void chan_close(struct tunnel *t, struct chan *c)
     c->fd = -1;
 }
 
-void tunnel_close(struct tunnel *t, const char *why)
+static int flush_ws(struct tunnel *t);
+
+/* Wait (bounded by end) until the WebSocket connection can make progress. 0 = go on. */
+static int wait_conn(struct tunnel *t, int64_t end)
+{
+    struct pollfd p;
+    int64_t left = end - now_ms();
+    if (left <= 0)
+        return -1;
+    p.fd = net_conn_fd(t->c);
+    p.events = net_wants_write(t->c) ? POLLOUT : POLLIN;
+    p.revents = 0;
+    return poll(&p, 1, (int)left) > 0 ? 0 : -1;
+}
+
+/* Send our close frame: status 1000 + reason (HA turns its switch off on the reasons listed
+ * in tunnel.h). It goes behind whatever is still queued, so the queue is flushed first; then,
+ * unless HA closed first, wait for HA's close reply so that closing the TCP connection does
+ * not race the frame. Everything together is bounded by T_CLOSE_MS. */
+static void send_close(struct tunnel *t, const char *reason, int wait_reply)
+{
+    unsigned char pl[2 + 123], m[4];
+    size_t rn = reason ? strlen(reason) : 0;
+    int64_t end = now_ms() + T_CLOSE_MS;
+    int n;
+    if (!t->sbuf)
+        return;
+    if (rn > sizeof pl - 2)
+        rn = sizeof pl - 2;
+    pl[0] = 0x03; /* 1000: normal closure */
+    pl[1] = 0xe8;
+    if (rn)
+        memcpy(pl + 2, reason, rn);
+    mask_key(t, m);
+    n = ws_encode(t->sbuf + t->slen, T_SBUF_CAP - t->slen, WS_CLOSE, NULL, 0, pl, 2 + rn, m);
+    if (n < 0)
+        return;
+    t->slen += (size_t)n;
+    while (t->slen > 0) {
+        if (flush_ws(t))
+            return;
+        if (t->slen && wait_conn(t, end)) {
+            LOGD("tunnel: close frame not delivered within %d ms", T_CLOSE_MS);
+            return;
+        }
+    }
+    if (!wait_reply)
+        return;
+    for (;;) {
+        size_t off = 0;
+        int done = 0, r;
+        for (;;) { /* skip whatever HA still sent, up to its close frame */
+            int fin, op;
+            unsigned char *p;
+            size_t pn;
+            int k = ws_decode(t->rbuf + off, t->rlen - off, T_MSG, &fin, &op, &p, &pn);
+            if (k <= 0) {
+                done = k < 0;
+                break;
+            }
+            off += (size_t)k;
+            if (op == WS_CLOSE) {
+                done = 1;
+                break;
+            }
+        }
+        memmove(t->rbuf, t->rbuf + off, t->rlen - off);
+        t->rlen -= off;
+        if (done || t->rlen == sizeof t->rbuf)
+            return;
+        r = net_read_nb(t->c, t->rbuf + t->rlen, sizeof t->rbuf - t->rlen);
+        if (r < 0)
+            return;
+        if (r > 0)
+            t->rlen += (size_t)r;
+        else if (wait_conn(t, end))
+            return;
+    }
+}
+
+void tunnel_close(struct tunnel *t, const char *why, const char *reason)
 {
     int i;
     if (!t || t->state == TUN_OFF)
@@ -114,16 +204,12 @@ void tunnel_close(struct tunnel *t, const char *why)
     if (t->state == TUN_CONNECTING && t->open_deadline) {
         *t->open_deadline = 0; /* abort the running open */
         t->state = TUN_OFF;
+        scopy(t->abort_reason, sizeof t->abort_reason, reason, (size_t)-1);
         LOGI("tunnel: open aborted (%s)", why);
         return;
     }
     if (t->c) {
-        unsigned char f[16], m[4];
-        int n;
-        mask_key(t, m);
-        n = ws_encode(f, sizeof f, WS_CLOSE, (const unsigned char *)"\x03\xe8", 2, NULL, 0, m);
-        if (n > 0 && t->slen == 0)
-            net_write_nb(t->c, f, (size_t)n); /* one best-effort attempt */
+        send_close(t, t->peer_closed ? NULL : reason, !t->peer_closed);
         net_close(t->c);
         t->c = NULL;
     }
@@ -133,8 +219,12 @@ void tunnel_close(struct tunnel *t, const char *why)
     t->sbuf = NULL;
     t->slen = t->rlen = t->mlen = 0;
     t->in_frag = 0;
+    t->peer_closed = 0;
     t->state = TUN_OFF;
-    LOGI("tunnel: closed (%s)", why);
+    if (reason && reason[0])
+        LOGI("tunnel: closed (%s; reason \"%s\")", why, reason);
+    else
+        LOGI("tunnel: closed (%s)", why);
 }
 
 static int flush_ws(struct tunnel *t)
@@ -290,7 +380,7 @@ static int backpressured(const struct tunnel *t)
 {
     int i;
     for (i = 0; i < T_CH; i++)
-        if (t->ch[i].used && t->ch[i].olen > T_COUT - T_FRAME)
+        if (t->ch[i].used && t->ch[i].olen > T_COUT - T_DATA)
             return 1;
     return 0;
 }
@@ -304,11 +394,11 @@ static int parse_frames(struct tunnel *t)
         int fin, op;
         unsigned char *pl;
         size_t pn;
-        int k = ws_decode(t->rbuf + off, t->rlen - off, T_FRAME, &fin, &op, &pl, &pn);
+        int k = ws_decode(t->rbuf + off, t->rlen - off, T_MSG, &fin, &op, &pl, &pn);
         if (k == 0)
             break;
         if (k < 0) {
-            LOGW("tunnel: WebSocket protocol error");
+            LOGW("tunnel: WebSocket protocol error (bad frame or larger than %d bytes)", T_MSG);
             rc = -1;
             break;
         }
@@ -319,7 +409,14 @@ static int parse_frames(struct tunnel *t)
         } else if (op == WS_PONG) {
             /* last_rx updated */
         } else if (op == WS_CLOSE) {
-            LOGI("tunnel: server closed the WebSocket");
+            char why[64] = "";
+            if (pn > 2) {
+                scopy(why, sizeof why, (const char *)pl + 2, pn - 2);
+                sanitize(why);
+            }
+            LOGI("tunnel: server closed the WebSocket (%u %s)",
+                 pn >= 2 ? ((unsigned)pl[0] << 8) | pl[1] : 1005u, why);
+            t->peer_closed = 1;
             rc = -1;
             break;
         } else if (op == WS_BIN || op == WS_TEXT || op == WS_CONT) {
@@ -332,7 +429,7 @@ static int parse_frames(struct tunnel *t)
                 break;
             }
             if (t->mlen + pn > sizeof t->msg) {
-                LOGW("tunnel: message larger than %d bytes", T_FRAME);
+                LOGW("tunnel: message larger than %d bytes", T_MSG);
                 rc = -1;
                 break;
             }
@@ -389,6 +486,7 @@ int tunnel_open(struct tunnel *t, int64_t *deadline, char *err, size_t errsz)
         return 0;
     t->state = TUN_CONNECTING;
     t->open_deadline = deadline;
+    t->abort_reason[0] = 0;
     rc = net_open(t->net, deadline, &c);
     if (rc) {
         snprintf(err, errsz, "%s", net_error(t->net));
@@ -455,6 +553,17 @@ int tunnel_open(struct tunnel *t, int64_t *deadline, char *err, size_t errsz)
         goto fail;
     }
     if (t->state != TUN_CONNECTING) { /* aborted meanwhile (ignition off) */
+        /* HA has the WebSocket up already: tell it why it goes away */
+        unsigned char f[2 + 4 + 2 + sizeof t->abort_reason], pl[2 + sizeof t->abort_reason], m[4];
+        size_t rn = strlen(t->abort_reason);
+        int64_t dl = now_ms() + T_CLOSE_MS;
+        pl[0] = 0x03;
+        pl[1] = 0xe8;
+        memcpy(pl + 2, t->abort_reason, rn);
+        mask_key(t, m);
+        n = ws_encode(f, sizeof f, WS_CLOSE, NULL, 0, pl, 2 + rn, m);
+        if (n > 0)
+            net_write_all(c, f, (size_t)n, &dl);
         snprintf(err, errsz, "aborted");
         goto fail;
     }
@@ -474,7 +583,7 @@ int tunnel_open(struct tunnel *t, int64_t *deadline, char *err, size_t errsz)
         t->ch[i].fd = -1;
     LOGI("tunnel: up (wss://%s%s)", hostport, t->path);
     if (read_ws(t))
-        tunnel_close(t, "error after upgrade");
+        tunnel_close(t, "error after upgrade", TUN_CLOSE_ERROR);
     return t->state == TUN_UP ? 0 : -1;
 fail:
     if (c)
@@ -499,6 +608,11 @@ int tunnel_pollfds(struct tunnel *t, struct pollfd *p, int max)
     for (i = 0; i < T_CH; i++) {
         struct chan *c = &t->ch[i];
         if (!c->used)
+            continue;
+        /* Above high water a channel is not read. poll() reports POLLHUP/POLLERR whatever
+         * the events, so a hung-up channel (or one with nothing to write) stays out of the
+         * set until the buffer drains; else poll() returns at once, forever (busy loop). */
+        if (t->slen >= T_SBUF_HIGH && (c->hup || !c->olen))
             continue;
         p[n].fd = c->fd;
         p[n].events = (short)((t->slen < T_SBUF_HIGH ? POLLIN : 0) | (c->olen ? POLLOUT : 0));
@@ -528,11 +642,11 @@ void tunnel_service(struct tunnel *t, const struct pollfd *p, int np)
 
     /* WebSocket side: read whenever not backpressured (mbedTLS may hold decrypted bytes) */
     if (read_ws(t) || t->state != TUN_UP) {
-        tunnel_close(t, "websocket closed");
+        tunnel_close(t, "websocket closed", TUN_CLOSE_ERROR); /* (no reason if HA closed) */
         return;
     }
     if (flush_ws(t)) {
-        tunnel_close(t, "websocket write error");
+        tunnel_close(t, "websocket write error", TUN_CLOSE_ERROR);
         return;
     }
 
@@ -549,13 +663,22 @@ void tunnel_service(struct tunnel *t, const struct pollfd *p, int np)
             chan_close(t, c);
             continue;
         }
-        if ((p[k].revents & (POLLIN | POLLHUP | POLLERR)) && t->slen < T_SBUF_HIGH) {
+        if ((p[k].revents & (POLLHUP | POLLERR | POLLNVAL)) && t->slen >= T_SBUF_HIGH) {
+            /* cannot read it now (and so not see its EOF/error): park it until the WebSocket
+             * send buffer drains (tunnel_pollfds leaves it out); the data still queued in
+             * the socket is read and the channel closed then */
+            if (!c->hup)
+                LOGD("tunnel: channel %u hung up while the send buffer is full", c->id);
+            c->hup = 1;
+            continue;
+        }
+        if ((p[k].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) && t->slen < T_SBUF_HIGH) {
             unsigned char buf[T_DATA];
             ssize_t r = read(c->fd, buf, sizeof buf);
             if (r > 0) {
                 t->last_traffic = now;
                 if (mux_send(t, MUX_DATA, c->id, buf, (size_t)r)) {
-                    tunnel_close(t, "websocket write error");
+                    tunnel_close(t, "websocket write error", TUN_CLOSE_ERROR);
                     return;
                 }
             } else if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
@@ -567,17 +690,17 @@ void tunnel_service(struct tunnel *t, const struct pollfd *p, int np)
 
     /* timers */
     if (now - t->last_traffic >= (int64_t)t->idle_s * 1000) {
-        tunnel_close(t, "idle timeout");
+        tunnel_close(t, "idle timeout", TUN_CLOSE_IDLE);
         return;
     }
     if (now - t->last_rx >= T_NO_RX_MS) {
-        tunnel_close(t, "server not responding");
+        tunnel_close(t, "server not responding", TUN_CLOSE_NO_RESPONSE);
         return;
     }
     if (now - t->last_ping >= (int64_t)t->ping_s * 1000) {
         t->last_ping = now;
         if (ws_send(t, WS_PING, 0, 0, (const unsigned char *)"hamib", 5)) {
-            tunnel_close(t, "websocket write error");
+            tunnel_close(t, "websocket write error", TUN_CLOSE_ERROR);
             return;
         }
     }

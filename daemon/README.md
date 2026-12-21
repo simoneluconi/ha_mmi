@@ -6,7 +6,8 @@ Tegra 3 / Cortex-A9). It reads car data from the local DSITracer telnet stream
 values to the custom Home Assistant integration **`ha_mmi`** over HTTPS. Commands from
 HA (messages, the on-demand SSH tunnel) come back in each push response.
 
-- one static binary (`out/hamib`, ~500 KB, no shared libraries), mbedTLS 3.6.8 LTS vendored
+- one binary (`out/hamib-dyn`, ~270 KB, only the unit's `libc.so.3` and `libsocket.so.3`;
+  or the static `out/hamib`, ~490 KB, for own use), mbedTLS 3.6.8 LTS vendored and linked in
 - TLS 1.2/1.3 verified against bundled Let's Encrypt roots, hostname checked, **no
   certificate date checks** (the unit's clock reads 1970), optional SPKI pin
 - event-driven pushes (changes go out ~1.5 s after they happen, bursts coalesced) over a
@@ -29,12 +30,16 @@ Paths in this file are relative to `daemon/`.
 |---|---|
 | `make host` | `build/host/hamib` (Linux/WSL, gcc) |
 | `make test` | host build + unit tests + end-to-end tests (needs `python3`) |
-| `make qnx` | `out/hamib` for the unit, built in the `qnx65-armv7-toolchain:8.5` Docker image (same image as `mmi-wireless-aa`), static and stripped |
+| `make qnx-dynamic` | `out/hamib-dyn` for the unit, built in the `qnx65-armv7-toolchain:8.5` Docker image (same image as `mmi-wireless-aa`), stripped, dynamically linked against the unit's `libc.so.3` and `libsocket.so.3` (interpreter `/usr/lib/ldqnx.so.2`). **The release binary**: it contains no QNX libc code (see [THIRD_PARTY.md](../THIRD_PARTY.md)) |
+| `make qnx` | `out/hamib`, the same but static: it embeds QNX libc/libsocket code, so it is for your own unit only, never published |
 | `make clean` | removes `build/` |
 
 On Windows without make/gcc: `sh scripts/docker_test.sh` runs `make test` in the
 `gcc:14` image (`sh scripts/docker_test.sh host` for the build only), and
-`sh scripts/build_qnx.sh` does `make qnx`.
+`sh scripts/build_qnx.sh [static|dynamic]` does `make qnx` / `make qnx-dynamic`. hamib needs no
+libm (own `floor`/`isfinite`), so the dynamic binary needs exactly the two libraries above,
+which every MHI2 unit has (`/proc/boot/libc.so.3`, `libsocket.so.3`; the firmware's own
+programs link the same ones).
 
 The mbedTLS configuration is `src/hamib_mbedtls_config.h` (TLS client only). It has a
 unique name on purpose: mbedTLS includes the config file with quotes, so a file called
@@ -234,7 +239,10 @@ HMI subscribes avoids the gap altogether.
   - `seq` counts requests within a boot; `boot` is persisted in `state.dat` (random if there is
     no state file).
 - **Commands** in the response: `message` → appended to `messages.log` as
-  `<uptime_s> <id> <text>` (last 50 lines kept) and logged; `noop`; `tunnel_open`,
+  `<uptime_s> <id> <text>` (last 50 lines kept) and logged; the text keeps up to 2000 bytes
+  (Home Assistant's 500 characters, also all 4-byte emoji), longer text is cut at a UTF-8
+  character boundary (every truncation in hamib is); responses up to 128 KB (a full queue of 20
+  long commands) are accepted; `noop`; `tunnel_open`,
   `tunnel_close`; anything else → `results.ok=false, msg="unsupported"`. Every command id is
   acked once; re-delivered ids are ignored. Acks/results **never trigger a push by themselves**:
   they ride on the next event, interval (30 s) or heartbeat push. Only a real tunnel state
@@ -304,7 +312,7 @@ last_push_ok=<uptime s of the last accepted push, 0 = never>
 last_error=<text>
 pending_cmds=<command results waiting for the next push>
 ignition=0|1
-version=0.3.2
+version=0.3.3
 enabled=1  send_location=1  show_popups=1  interval_s=30  tunnel_allowed=1
 parked=0|1  dsi_connected=0|1  boot=<n>  seq=<n>  uptime=<s>
 tunnel=off|connecting|up  ignition_known=0|1  connection=kept|none
@@ -340,13 +348,34 @@ not acted on for 60 s (acked with the same reason on the next normal push); igni
 | 0x03 CLOSE | both | close the channel |
 | 0x04 OPEN_OK / 0x05 OPEN_FAIL | car→HA | |
 
-Max 4 channels, frame payload ≤ 16 KB, client frames masked, ping every 30 s (no frame from
-HA for 90 s = dead). Backpressure: local sockets are not read while more than 64 KB are queued
-towards HA, and the WebSocket is not read while a channel has more than 64 KB queued towards
-sshd. Teardown: ignition off, `tunnel_close`, WebSocket error/close, `tunnel_idle_s` (10 min)
-without channel traffic, `enabled=0` or `tunnel_allowed=0`. Never reopened while parked. The
-tunnel shares the daemon's single thread: while a push is in flight (normally < 1 s) tunnel
-traffic pauses.
+Max 4 channels, at most 16384 data bytes per frame in both directions (a WebSocket message is
+at most 3 + 16384 = 16387 bytes; the wire contract is in
+[docs/PROTOCOL.md](../docs/PROTOCOL.md#wire-contract-both-sides-must-agree); 0.3.2 accepted only
+16384 bytes in total and dropped the tunnel on the first full frame of an scp/sftp upload), client
+frames masked, ping every 30 s (no frame from HA for 90 s = dead). Backpressure: local sockets
+are not read while more than 64 KB are queued towards HA, and the WebSocket is not read while a
+channel has more than 64 KB queued towards sshd. A channel that hangs up (POLLHUP/POLLERR)
+while the queue towards HA is full is left out of `poll()` until the queue drains, then its
+remaining data is sent and it is closed (0.3.2 spun at 100 % CPU in that state).
+
+Teardown: ignition off, `tunnel_close`, WebSocket error/close, `tunnel_idle_s` (10 min)
+without channel traffic, `enabled=0` or `tunnel_allowed=0`. hamib sends a close frame (status
+1000) behind the data still queued and waits for HA's reply (together at most 1 s); its reason
+tells Home Assistant whether to turn the tunnel switch off:
+
+| reason | cause | HA switch |
+|---|---|---|
+| `idle` | `tunnel_idle_s` without channel traffic | off |
+| `ignition_off` | definite ignition off (also when it aborts an open in progress) | off |
+| `tunnel_close` | `tunnel_close` command | off |
+| `disabled` | `enabled=0` or `tunnel_allowed=0` | off |
+| `shutdown` | SIGTERM | stays on |
+| `no_response` | nothing from HA for 90 s | stays on |
+| `error` | WebSocket protocol or write error | stays on |
+
+A close started by HA is answered without a reason. Never reopened while parked. The tunnel
+shares the daemon's single thread: while a push is in flight (normally < 1 s) tunnel traffic
+pauses.
 
 ## Recorder (`hamib record`)
 
@@ -407,16 +436,21 @@ timers that the config exposes in milliseconds, `coalesce_ms`, `min_gap_ms`,
 in whole seconds (DNS 2 s per try, final-push retry 5 s, settings poll 1 s, status write 2 s,
 `first_push_delay_s`, `keepalive_idle_s`) are not scaled: the daemon has no test-only code.
 
-- `tests/unit_tests.c` (339 checks): DSI parser, field paths, map grammar and every transform
-  (incl. `na_le`, `@slow`, `hold`), the nine masked captures through `conf/ha_sensors.map`
+- `tests/unit_tests.c` (450 checks): DSI parser, field paths, map grammar and every transform
+  (incl. `na_le`, `@slow`, `hold`, `round` without libm), the nine masked captures through `conf/ha_sensors.map`
   (odometer 170295, gearbox -58 → null in `capture3_lights`, lights/selector/brake in
   `capture5_lights`, ClampSignal ignition off → on in `capture6_lightswitch`, blinker as one
   "right" period, gears and speed threshold in `drive1`, tyres in `drive3_15min`),
   exact push bodies, `ignition` null/assumed, command handling and dedup, persistence, messages
-  cap, JSON reader/writer, HTTP parser (chunked, keep-alive/close), settings, WebSocket framing
-  (RFC 6455 accept example), DNS query/answer (CNAME, compression, NXDOMAIN, wrong id,
-  truncation), nameserver parsing (QNX confstr format, resolv.conf, overrides), hosts file.
-- `tests/e2e.py` (~130 checks): a fake `ha_mmi` server (HTTPS keep-alive + WebSocket), a fake DNS
+  cap, long messages (300 accented characters, 500 four-byte emoji, exactly 2000 bytes, one
+  character over, a cut inside a sequence, a 108 KB response with 20 messages, a messages.log of
+  full-size lines and one larger than the read cap), UTF-8-safe truncation (`utf8_cut`, `scopy`,
+  `jr_str`), JSON reader/writer, HTTP parser (chunked, keep-alive/close), settings, WebSocket
+  framing (RFC 6455 accept example, the 16387-byte tunnel message limit), DNS query/answer
+  (CNAME, compression, NXDOMAIN, wrong id, truncation), nameserver parsing (QNX confstr format,
+  resolv.conf, overrides), hosts file.
+- `tests/e2e.py` (~170 checks): a fake `ha_mmi` server (HTTPS keep-alive + WebSocket; like the
+  real integration it keeps reading while it sends), a fake DNS
   server, a fake DSITracer and an echo "sshd". TLS: expired and not-yet-valid certificates
   accepted, ECDSA and RSA, TLS 1.2 and 1.3, wrong hostname / unknown CA / built-in bundle vs
   test CA rejected, SPKI pins. DNS: answer, lost first query retried, NXDOMAIN, silent server
@@ -431,15 +465,20 @@ in whole seconds (DNS 2 s per try, final-push retry 5 s, settings poll 1 s, stat
   persistent first off counts after 3 s, ignition back on while the final push is in flight →
   `ignition_on` push and no parking, tunnel with the ignition unknown, no push loop when HA keeps
   re-issuing a refused `tunnel_open`, final push retried until the network comes up, no final
-  push when the ignition was never on and nothing was pushed. Recorder: files, prefixes, status,
-  `--stop`.
+  push when the ignition was never on and nothing was pushed. Tunnel (0.3.3): 1.25 MB sent by HA
+  in full 16387-byte frames at once and echoed back, 1.5 MB from the target at once, a target
+  that resets its connection while HA does not read (no busy loop: CPU ticks measured, the
+  channel is closed once HA reads again), close reasons `ignition_off`, `tunnel_close`,
+  `disabled`, `idle` (after `tunnel_idle_s`) and `shutdown`; 20 long UTF-8 messages in one
+  ~108 KB response written whole. Recorder: files, prefixes, status, `--stop`.
 - Not covered on the host: the `/dev/shmem` rename fallback (Linux `/tmp` supports rename) and
   `confstr(_CS_RESOLVE)` (QNX only; the parser is unit-tested with the unit's string).
 
 ## Resource use
 
-- Binary: ~500 KB static (QNX armv7, stripped).
-- Memory: fixed tables (~0.4 MB) + mbedTLS during a handshake + 0.4 MB of tunnel buffers when
+- Binary (QNX armv7, stripped): ~270 KB dynamic (`hamib-dyn`, the release binary), ~490 KB
+  static (`hamib`).
+- Memory: fixed tables (~0.5 MB, incl. the 128 KB response buffer) + mbedTLS during a handshake + 0.4 MB of tunnel buffers when
   the tunnel is up. ~3.6 MB RSS measured on the host (glibc), tunnel up.
 - Data: one TLS handshake (~4-7 KB depending on ECDSA/RSA chain) per drive and after each idle
   minute, then per push the HTTP headers (~250 bytes) + JSON (~6.5 KB for `startup` with schema,

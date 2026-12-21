@@ -57,7 +57,7 @@ int log_level(void)
 void log_msg(int level, const char *fmt, ...)
 {
     static const char lv[] = "EWID";
-    char buf[1024];
+    char buf[2560]; /* a whole HA message (2000 bytes) fits */
     int64_t ms = now_ms();
     int n;
     va_list ap;
@@ -68,8 +68,8 @@ void log_msg(int level, const char *fmt, ...)
     va_start(ap, fmt);
     n += vsnprintf(buf + n, sizeof buf - (size_t)n - 1, fmt, ap);
     va_end(ap);
-    if (n > (int)sizeof buf - 2)
-        n = (int)sizeof buf - 2;
+    if (n > (int)sizeof buf - 2) /* truncated: do not end on half a UTF-8 character */
+        n = (int)utf8_cut(buf, sizeof buf - 2);
     buf[n++] = '\n';
     if (g_path[0] && g_max > 0 && g_size + n > g_max) {
         char old[300];

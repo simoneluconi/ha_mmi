@@ -21,14 +21,39 @@ masked (`daemon/scripts/mask_capture.sh`, re-checked by the tests).
 | component | role | licence |
 |---|---|---|
 | Home Assistant, `pytest-homeassistant-custom-component` | the integration runs inside Home Assistant; test framework | Apache-2.0 |
-| [luka-dev/qnx65-armv7-toolchain](https://github.com/luka-dev/qnx65-armv7-toolchain) | Docker image with the GCC cross-compiler and QNX 6.5 headers/libraries used to build the head-unit binary | see that project |
-| QNX 6.5 C library and `libsocket` | **statically linked into the released `hamib` binary** by that toolchain | QNX (BlackBerry) licence terms of the toolchain's QNX SDP files |
+| [luka-dev/qnx65-armv7-toolchain](https://github.com/luka-dev/qnx65-armv7-toolchain) | Docker image with the GCC 8.5 cross-compiler and QNX 6.5 headers/libraries used to build the head-unit binary | see that project |
+| QNX 6.5 `libc.so.3` and `libsocket.so.3` | the release binary loads them **at run time from the head unit** (`/proc/boot`, `/lib`; part of the unit's firmware) | QNX (BlackBerry) |
+| QNX 6.5 C library and `libsocket`, static | linked into the **static** build `daemon/out/hamib` (`make qnx`) only; that build is for your own use and is not published | QNX (BlackBerry) licence terms of the toolchain's QNX SDP files |
 | M.I.B. (More Incredible Bash) | the user's green-menu toolkit that runs the SD installer; not part of this project | see the M.I.B. project |
 
-**Note on binary releases:** the release binary `hamib` is a static QNX executable and therefore
-contains parts of the QNX 6.5 C runtime from the toolchain. Check the redistribution terms of
-those QNX files before you publish binaries. The source code in this repository contains no QNX
-code; anyone can build the binary themselves with the toolchain.
+## What the release binary contains
+
+The published binary (`dist/hamib` in a release, built by `make qnx-dynamic` as
+`daemon/out/hamib-dyn` and copied as `hamib` by `make_sd`) is linked **dynamically** against the
+head unit's `libc.so.3` and `libsocket.so.3` (interpreter `/usr/lib/ldqnx.so.2`; no other
+library, no libm). **It contains no QNX libc or libsocket code**: the link map
+(`daemon/build/qnx/hamib-dyn.map`) shows no member of `libc.a`/`libsocket.a`, and every
+undefined symbol is provided by those two shared libraries of QNX 6.5.0 (the same
+`libsocket.so.2` symbol version the unit's own firmware binaries use).
+
+What is linked in:
+
+| part | origin | licence |
+|---|---|---|
+| hamib's own code | `daemon/src/` | GPL-3.0-or-later |
+| Mbed TLS 3.6.8 (static) | `daemon/third_party/mbedtls-3.6.8/` | Apache-2.0 |
+| `crtbegin.o`, `crtend.o` (frame-info and constructor glue from GCC's `crtstuff.c`) | GCC 8.5.0 of the toolchain | GPL-3.0 with the **GCC Runtime Library Exception 3.1** (the compiled program may be distributed under any terms) |
+| `libgcc.a` members `_aeabi_ldivmod.o`, `_aeabi_uldivmod.o`, `_divsi3.o`, `_udivsi3.o`, `_dvmd_tls.o`, `_udivmoddi4.o` (integer and 64-bit division), `_fixdfdi.o`, `_fixunsdfdi.o`, `_arm_addsubdf3.o` (double ↔ 64-bit integer conversion) | GCC 8.5.0 of the toolchain | GPL-3.0 with the **GCC Runtime Library Exception 3.1** |
+| `crt1.o` (272 bytes of code: `_start`, which only calls `_init_libc`, `atexit`, `main` and `exit` in `libc.so.3`), `crti.o` (8 bytes) and `crtn.o` (32 bytes) (`_init`/`_fini` prologue and epilogue) | QNX 6.5 SDP startup objects in the toolchain image; every QNX executable contains them | QNX SDP terms; they are program-startup glue, not C library code |
+
+To check a build: `arm-unknown-nto-qnx6.5.0eabi-readelf -d -l out/hamib-dyn` (NEEDED and
+interpreter) and `grep -E '\.a\(' build/qnx/hamib-dyn.map` (the archive members above, plus
+`libmbedtls.a`).
+
+**Note on the static build:** `daemon/out/hamib` (`make qnx`) is a static QNX executable and
+therefore contains parts of the QNX 6.5 C runtime from the toolchain. Do not publish it; use it
+for your own unit only (`make_sd.sh --static`). The source code in this repository contains no
+QNX code; anyone can build either binary themselves with the toolchain.
 
 ## Audi files
 

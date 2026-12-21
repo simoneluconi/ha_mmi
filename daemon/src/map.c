@@ -3,13 +3,30 @@
 #include "util.h"
 
 #include <ctype.h>
-#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 static const char *const k_gps[5] = {"_gps_lat", "_gps_lon", "_gps_acc", "_gps_speed", "_gps_heading"};
+
+/* The little math hamib needs, without libm: the dynamic QNX build then depends on the
+ * unit's libc.so.3 and libsocket.so.3 only. */
+static int finite_d(double x)
+{
+    return x == x && x - x == 0; /* NaN != NaN; inf - inf = NaN */
+}
+
+static double floor_d(double x)
+{
+    double d;
+    if (!(x > -4e18 && x < 4e18))
+        return x; /* beyond 2^52 every double is integral; inf, NaN stay as they are */
+    d = (double)(long long)x; /* truncates toward zero */
+    return d > x ? d - 1 : d;
+}
+
+static const double k_p10[10] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9};
 
 int dsi_sensitive_method(const char *m, size_t n)
 {
@@ -176,7 +193,7 @@ static int parse_steps(struct sensor_def *d, size_t off, char *err, size_t errsz
                 memcpy(arg, colon + 1, alen);
                 arg[alen] = 0;
                 s->f = strtod(arg, &e);
-                if (*e || !isfinite(s->f) || (s->k == XF_ROUND && (s->f < 0 || s->f > 9))) {
+                if (*e || !finite_d(s->f) || (s->k == XF_ROUND && (s->f < 0 || s->f > 9))) {
                     snprintf(err, errsz, "bad %s argument '%s'", tok, arg);
                     return -1;
                 }
@@ -398,7 +415,7 @@ static int parse_d(const char *p, size_t n, double *v)
     memcpy(tmp, p, n);
     tmp[n] = 0;
     *v = strtod(tmp, &end);
-    return (*end || !isfinite(*v)) ? -1 : 0;
+    return (*end || !finite_d(*v)) ? -1 : 0;
 }
 
 /* Does the leaf at c->at in the first argument equal one of the listed values? */
@@ -474,7 +491,7 @@ static void fmt_num(double x, char *out, size_t osz)
 {
     if (x == 0)
         x = 0; /* no "-0" */
-    if (x == floor(x) && fabs(x) < 1e15)
+    if (x > -1e15 && x < 1e15 && x == floor_d(x))
         snprintf(out, osz, "%lld", (long long)x);
     else
         snprintf(out, osz, "%.10g", x);
@@ -506,7 +523,7 @@ static int bits_source(struct pv *v, long long *ll)
 static void reparse(struct pv *v, int prec, double x)
 {
     char tmp[48];
-    if (!isfinite(x)) {
+    if (!finite_d(x)) {
         v->t = JT_NULL;
         return;
     }
@@ -635,8 +652,8 @@ int map_apply(const struct sensor_def *d, const struct dsi_line *l, struct value
             break;
         case XF_ROUND:
             if (to_num(&v) == 0) {
-                double p10 = pow(10.0, s->f);
-                v.x = floor(v.x * p10 + 0.5) / p10;
+                double p10 = k_p10[(int)s->f]; /* round:<n>, n = 0..9 (checked at load) */
+                v.x = floor_d(v.x * p10 + 0.5) / p10;
                 reparse(&v, 12, v.x);
             }
             break;
@@ -672,7 +689,7 @@ int map_apply(const struct sensor_def *d, const struct dsi_line *l, struct value
         v.raw = NULL;
     }
 
-    if (v.t == JT_NUM && isfinite(v.x)) {
+    if (v.t == JT_NUM && finite_d(v.x)) {
         out->t = JT_NUM;
         fmt_num(v.x, out->s, sizeof out->s);
     } else if (v.t == JT_STR) {

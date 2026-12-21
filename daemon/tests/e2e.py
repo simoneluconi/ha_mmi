@@ -105,6 +105,8 @@ class FakeHA:
         self.ws_headers = None
         self.ws_rx = queue.Queue()
         self.ws_closed = threading.Event()
+        self.ws_close = None       # (code, reason) of the car's close frame
+        self.ws_pause = False      # stop reading the WebSocket (HA side congested)
         self.ws_pongs = queue.Queue()
         self.ws_out = queue.Queue()
         self.lock = threading.Lock()
@@ -218,17 +220,33 @@ class FakeHA:
         s.sendall(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                    f"Sec-WebSocket-Accept: {acc}\r\n\r\n").encode())
         self.ws_closed.clear()
+        self.ws_close = None
         self.ws_out = queue.Queue()
         self.ws = s
         buf = bytearray(rest)
-        # one thread owns the SSL socket: OpenSSL objects are not safe for concurrent read+write
+        # One thread owns the SSL socket (OpenSSL objects are not safe for concurrent
+        # read+write), and it never blocks in a send: like the real integration it keeps
+        # reading while the car does not take data (else a bulk transfer deadlocks on
+        # TCP backpressure in both directions). A send that times out is retried with
+        # the very same buffer, as OpenSSL requires.
+        pending = None
         try:
             done = False
             while not done:
-                while not self.ws_out.empty():
-                    s.settimeout(None)
-                    s.sendall(self.ws_out.get())
-                s.settimeout(0.02)
+                if pending is None and not self.ws_out.empty():
+                    pending = self.ws_out.get()
+                if pending is not None:
+                    s.settimeout(0.02)
+                    try:
+                        n = s.send(pending)
+                        pending = pending[n:] or None
+                    except (socket.timeout, ssl.SSLWantWriteError, ssl.SSLWantReadError):
+                        pass
+                if self.ws_pause:  # "HA does not read": let the car's send side fill up
+                    if pending is None:
+                        time.sleep(0.02)
+                    continue
+                s.settimeout(0.001 if pending is not None else 0.02)
                 try:
                     d = s.recv(65536)
                     if not d:
@@ -244,7 +262,14 @@ class FakeHA:
                     del buf[:used]
                     if not masked:
                         self.ws_rx.put(("error", "unmasked client frame"))
-                    if op == 0x8:
+                    if op == 0x8:  # close: remember (code, reason), answer like aiohttp
+                        code = struct.unpack(">H", payload[:2])[0] if len(payload) >= 2 else None
+                        self.ws_close = (code, payload[2:].decode("utf-8", "replace"))
+                        try:
+                            s.settimeout(1)
+                            s.sendall(bytes([0x88, len(payload[:2])]) + payload[:2])
+                        except (OSError, ssl.SSLError):
+                            pass
                         done = True
                         break
                     if op == 0xA:
@@ -278,11 +303,11 @@ class FakeHA:
             mk, h = bytes(buf[h:h + 4]), h + 4
         if len(buf) < h + n:
             return None
-        p = bytearray(buf[h:h + n])
-        if masked:
-            for i in range(n):
-                p[i] ^= mk[i & 3]
-        return fin, op, masked, bytes(p), h + n
+        p = bytes(buf[h:h + n])
+        if masked and n:  # unmask with one big-integer XOR (MBs go through here)
+            m = (mk * (n // 4 + 1))[:n]
+            p = (int.from_bytes(p, "big") ^ int.from_bytes(m, "big")).to_bytes(n, "big")
+        return fin, op, masked, p, h + n
 
     def ws_send(self, op, payload=b""):
         n = len(payload)
@@ -397,12 +422,47 @@ class Echo:
         self.sock.bind(("127.0.0.1", 0))
         self.sock.listen(8)
         self.port = self.sock.getsockname()[1]
+        # what the next accepted connection does first (then it echoes):
+        #   ("blast", data)  send data in one sendall (a bulk download through the tunnel)
+        #   ("flood", None)  send random data until it blocks for flood_stall s (the car stopped
+        #                    reading), wait for flood_rst, then reset the connection (RST)
+        self.next = None
+        self.flood_stall = 1.0
+        self.flood_stalled = threading.Event()
+        self.flood_rst = threading.Event()
+        self.flood_sent = 0
         threading.Thread(target=self._accept, daemon=True).start()
 
     def _accept(self):
         while True:
             c, _ = self.sock.accept()
-            threading.Thread(target=self._echo, args=(c,), daemon=True).start()
+            mode, self.next = self.next, None
+            threading.Thread(target=self._echo_mode, args=(c, mode), daemon=True).start()
+
+    def _echo_mode(self, c, mode):
+        if mode and mode[0] == "blast":
+            try:
+                c.sendall(mode[1])
+            except OSError:
+                pass
+        elif mode and mode[0] == "flood":
+            chunk = os.urandom(65536)
+            c.settimeout(0.05)
+            last = time.time()
+            while not self.flood_stalled.is_set():
+                try:
+                    self.flood_sent += c.send(chunk)
+                    last = time.time()
+                except (socket.timeout, BlockingIOError):
+                    if time.time() - last >= self.flood_stall:
+                        self.flood_stalled.set()
+                except OSError:
+                    break
+            self.flood_rst.wait(30)
+            c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            c.close()  # RST: the car's end of the channel sees POLLHUP|POLLERR
+            return
+        self._echo(c)
 
     @staticmethod
     def _echo(c):
@@ -580,7 +640,7 @@ def test_daemon(hamib, tmp):
             m = ha.ws_get()
             if m is None or m[0] != 0x02:
                 break
-            check(len(m[2]) <= 16384 - 3, "frame payload <= 16 KB") if len(got) == 0 else None
+            check(len(m[2]) <= 16384, "frame data <= 16384 bytes") if len(got) == 0 else None
             got += m[2]
         check(got == big, "200 KB round trip intact")
         for ch in (2, 3, 4):
@@ -607,6 +667,7 @@ def test_daemon(hamib, tmp):
         t0 = time.time()
         dsi.send(cap_long[:-1] + [CLAMP_OFF] + cap_long[-1:])  # off amid the KL15 avalanche
         check(wait_for(lambda: ha.ws_closed.is_set(), 5), "tunnel closed on ignition off")
+        check(ha.ws_close == (1000, "ignition_off"), f"close frame 1000 'ignition_off' ({ha.ws_close})")
         r = wait_for(lambda: ha.find_push(lambda j: j["event"] == "ignition_off", n0), 6)
         if check(r, "ignition_off push"):
             check(time.time() - t0 < 5.5, f"within the final window ({time.time() - t0:.1f} s)")
@@ -917,6 +978,7 @@ def test_tunnel_unknown_and_loop(hamib, tmp):
         check(r and r[1]["results"]["u1"]["ok"] is True, "tunnel_open acked ok (prompt push on a real change)")
         dsi.send(CLAMP_OFF)
         check(wait_for(lambda: ha.ws_closed.is_set(), 5), "a definite clamp15=0 closes it")
+        check(ha.ws_close == (1000, "ignition_off"), f"close reason 'ignition_off' ({ha.ws_close})")
         dsi.send(CLAMP_ON)
         time.sleep(sc(3, 1.5))  # let the ignition_on push (after the 1 s first-push delay) go
         # refused tunnel_open + a switch that re-issues it in every response: no push loop
@@ -941,6 +1003,225 @@ def test_tunnel_unknown_and_loop(hamib, tmp):
         check(ha.ws is None, "no tunnel while tunnel_allowed=0")
     finally:
         ha.tunnel_switch = False
+        proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        ha.close()
+
+
+def cpu_ticks(pid):
+    """utime + stime of a process in clock ticks (Linux /proc), None elsewhere."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            fields = f.read().rsplit(")", 1)[1].split()
+        return int(fields[11]) + int(fields[12])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def tcp_established_to(port):
+    """Established IPv4 TCP connections towards 127.0.0.1:port (Linux /proc), None elsewhere."""
+    try:
+        with open("/proc/net/tcp") as f:
+            rows = [l.split() for l in f.readlines()[1:]]
+    except OSError:
+        return None
+    return sum(1 for r in rows if r[2] == f"0100007F:{port:04X}" and r[3] == "01")
+
+
+def tunnel_up(ha, dsi, cid, v):
+    """Offer tunnel_open (rides on the push of a fuel change) and wait for the WebSocket."""
+    ha.ws_closed.clear()
+    ha.commands = [{"id": cid, "type": "tunnel_open", "ttl_s": 120}]
+    dsi.send(fuel(v))
+    return wait_for(lambda: ha.ws is not None, 8)
+
+
+def recv_data(ha, ch, total, timeout=20):
+    """Collect DATA of channel ch until total bytes: (data, frame sizes, other frames)."""
+    got, sizes, other = bytearray(), [], []
+    end = time.time() + timeout
+    while len(got) < total and time.time() < end:
+        m = ha.ws_get(timeout=max(0.1, end - time.time()))
+        if m is None:
+            break
+        if m[0] == 0x02 and m[1] == ch:
+            got += m[2]
+            sizes.append(len(m[2]))
+        else:
+            other.append(m)
+    return bytes(got), sizes, other
+
+
+def test_tunnel_bulk(hamib, tmp):
+    print("tunnel: full-size frames, >1 MB bursts both ways, POLLHUP while congested, close reasons")
+    ha = FakeHA("leaf_ec_chain.pem", "leaf_ec.key")
+    dsi = FakeDSI()
+    echo = Echo()
+    t = f"{tmp}/bulk"
+    os.makedirs(t, exist_ok=True)
+    conf = f"{t}/c.conf"
+    write_conf(conf, **base_conf(t, ha, dsi.port, echo.port))
+    proc = subprocess.Popen([hamib, "-c", conf])
+    try:
+        check(wait_for(lambda: dsi.client, 5), "connects")
+        dsi.send([CLAMP_ON, fuel(60)])
+        check(wait_for(lambda: ha.find_push(lambda j: j["event"] == "startup"), 6), "startup push")
+        check(tunnel_up(ha, dsi, "b1", 59), "tunnel up")
+        ha.mux(0x01, 1)
+        check(ha.ws_get() == (0x04, 1, b""), "OPEN -> OPEN_OK")
+
+        # HA -> car: 1.25 MB queued at once in frames of 3 + 16384 bytes (what scp/sftp
+        # uploads produce); 0.3.2 refused anything above 16384 bytes per frame and the
+        # tunnel died with "WebSocket protocol error". The echo sends it all back (car -> HA).
+        up = os.urandom(1250000)
+        for i in range(0, len(up), 16384):
+            ha.mux(0x02, 1, up[i:i + 16384])
+        got, sizes, other = recv_data(ha, 1, len(up))
+        check(got == up, f"1.25 MB HA -> car -> HA in one burst intact ({len(got)} bytes back)")
+        check(sizes and max(sizes) == 16384, f"car sends full frames: data <= 16384 bytes "
+              f"(max {max(sizes) if sizes else None})")
+        check(not other and ha.ws is not None, f"no CLOSE/error, tunnel still up ({other[:2]})")
+
+        # car -> HA: the target sends 1.5 MB at once on a new channel
+        down = os.urandom(1500000)
+        echo.next = ("blast", down)
+        ha.mux(0x01, 2)
+        check(ha.ws_get() == (0x04, 2, b""), "channel 2 OPEN_OK")
+        got, sizes, other = recv_data(ha, 2, len(down))
+        check(got == down, f"1.5 MB car -> HA in one burst intact ({len(got)} bytes)")
+        check(sizes and max(sizes) <= 16384, "frames of at most 16384 data bytes")
+        ha.mux(0x03, 2)
+
+        # POLLHUP/POLLERR on a channel while the WebSocket send buffer is above high water:
+        # 0.3.2 gated the read (and so the close) on the buffer level and poll() returned
+        # at once, forever: 100 % CPU until HA read again.
+        echo.next = ("flood", None)
+        ha.ws_pause = True
+        ha.mux(0x01, 3)
+        stalled = echo.flood_stalled.wait(30)
+        check(stalled, f"car stopped reading the channel while HA does not read "
+              f"({echo.flood_sent // 1024} KB sent)")
+        n_conn = tcp_established_to(echo.port)  # car side: channels 1 and 3
+        echo.flood_rst.set()  # target resets the connection: POLLHUP|POLLERR on the car side
+        if n_conn is not None:
+            # the reset may need a challenge-ACK round (RFC 5961): wait until the kernel took it
+            check(wait_for(lambda: tcp_established_to(echo.port) == n_conn - 1, 10),
+                  "the car's end of channel 3 was reset")
+        time.sleep(0.3)
+        c0 = cpu_ticks(proc.pid)
+        time.sleep(2.0)
+        c1 = cpu_ticks(proc.pid)
+        if c0 is not None and c1 is not None:
+            check(c1 - c0 < 30, f"no busy loop on POLLHUP while congested ({c1 - c0} ticks in 2 s)")
+        else:
+            print("  skip CPU check (no /proc)")
+        ha.ws_pause = False
+        closed = None
+        end = time.time() + 30
+        while time.time() < end:
+            m = ha.ws_get(timeout=1)
+            if m and m[0] == 0x03 and m[1] == 3:
+                closed = m
+                break
+        check(closed, "the reset channel is closed once HA reads again")
+        ha.mux(0x02, 1, b"still-alive")
+        m = None
+        end = time.time() + 5
+        while time.time() < end:
+            m = ha.ws_get(timeout=1)
+            if m and m[1] == 1:
+                break
+        check(m == (0x02, 1, b"still-alive"), "tunnel and the other channel still work")
+
+        # close reasons: tunnel_close command, then tunnel_allowed=0
+        ha.commands = [{"id": "b2", "type": "tunnel_close"}]
+        dsi.send(fuel(58))
+        check(wait_for(lambda: ha.ws_closed.is_set(), 8), "tunnel_close closes the tunnel")
+        check(ha.ws_close == (1000, "tunnel_close"), f"close frame 1000 'tunnel_close' ({ha.ws_close})")
+        check(tunnel_up(ha, dsi, "b3", 57), "tunnel up again")
+        with open(f"{t}/settings.conf", "w") as f:
+            f.write("tunnel_allowed=0\n")
+        check(wait_for(lambda: ha.ws_closed.is_set(), 5), "tunnel_allowed=0 closes the tunnel")
+        check(ha.ws_close == (1000, "disabled"), f"close frame 1000 'disabled' ({ha.ws_close})")
+    finally:
+        proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        ha.close()
+    log = open(f"{t}/hamib.log", errors="replace").read()
+    check("protocol error" not in log and "larger than" not in log, "no WebSocket protocol error in the log")
+
+
+def test_tunnel_idle_messages(hamib, tmp):
+    print("tunnel idle close reason; long UTF-8 messages and a full command queue")
+    ha = FakeHA("leaf_ec_chain.pem", "leaf_ec.key")
+    dsi = FakeDSI()
+    echo = Echo()
+    t = f"{tmp}/idle"
+    os.makedirs(t, exist_ok=True)
+    conf = f"{t}/c.conf"
+    write_conf(conf, **base_conf(t, ha, dsi.port, echo.port, tunnel_idle_s=10))
+    proc = subprocess.Popen([hamib, "-c", conf])
+    try:
+        check(wait_for(lambda: dsi.client, 5), "connects")
+        dsi.send([CLAMP_ON, fuel(60)])
+        check(wait_for(lambda: ha.find_push(lambda j: j["event"] == "startup"), 6), "startup push")
+        t0 = time.time()
+        check(tunnel_up(ha, dsi, "i1", 59), "tunnel up")
+        ha.mux(0x01, 1)
+        check(ha.ws_get() == (0x04, 1, b""), "OPEN -> OPEN_OK")
+        t0 = time.time()
+
+        # meanwhile: messages (HA allows 500 characters = up to 2000 UTF-8 bytes); Python's
+        # json escapes them as \uXXXX (emoji as surrogate pairs), the worst case on the wire
+        accents = "àèéìòù" * 50                      # 300 characters, 600 bytes
+        emoji = "\U0001F600" * 500                   # 500 characters, 2000 bytes
+        mixed = "a" * 498 + "é\U0001F697"            # 500 characters, 503 bytes
+        msgs = {"m_acc": accents, "m_emo": emoji, "m_mix": mixed}
+        # plus a full HA queue: 20 messages of 500 emoji (~120 KB response with \u escapes)
+        for k in range(17):
+            msgs[f"q{k:02d}"] = "\U0001F697" * 500
+        n0 = len(ha.pushes)
+        ha.commands = [{"id": k, "type": "message", "text": v, "ttl_s": 600} for k, v in msgs.items()]
+        body = json.dumps({"ok": True, "commands": ha.commands})
+        check(len(body) > 100000, f"response with the full queue is {len(body) // 1024} KB")
+        dsi.send(fuel(58))
+        check(wait_for(lambda: os.path.exists(f"{t}/messages.log") and
+                       open(f"{t}/messages.log", "rb").read().count(b"\n") == 20, 8),
+              "response > 32 KB accepted, 20 messages written")
+        dsi.send(fuel(57))  # acks ride on the next push
+        r = wait_for(lambda: ha.find_push(lambda j: set(msgs) <= set(j.get("ack", [])), n0), 8)
+        check(r, "all 20 messages acked in one push")
+        lines = {}
+        if os.path.exists(f"{t}/messages.log"):
+            with open(f"{t}/messages.log", encoding="utf-8") as f:  # strict: no split sequence
+                for line in f.read().splitlines():
+                    _, mid, text = line.split(" ", 2)
+                    lines[mid] = text
+        check(lines.get("m_acc") == accents, "300 accented characters stored whole")
+        check(lines.get("m_emo") == emoji, "500 four-byte emoji (2000 bytes) stored whole")
+        check(lines.get("m_mix") == mixed, "mixed text at the 500-character limit stored whole")
+        check(len(lines) == 20 and all(lines[k] == v for k, v in msgs.items()),
+              f"messages.log keeps every message ({len(lines)} lines, valid UTF-8)")
+
+        # idle: no channel traffic for tunnel_idle_s (10 s, the minimum) -> close reason "idle"
+        check(wait_for(lambda: ha.ws_closed.is_set(), 20), "tunnel closed after tunnel_idle_s")
+        dt = time.time() - t0
+        check(9 <= dt <= 15, f"after ~10 s idle ({dt:.1f} s)")
+        check(ha.ws_close == (1000, "idle"), f"close frame 1000 'idle' ({ha.ws_close})")
+        # SIGTERM: "shutdown" (not a reason that turns the HA switch off)
+        check(tunnel_up(ha, dsi, "i2", 56), "tunnel up again")
+        ha.mux(0x01, 2)  # the daemon has finished the upgrade once it answers
+        check(ha.ws_get() == (0x04, 2, b""), "OPEN -> OPEN_OK")
+        proc.send_signal(signal.SIGTERM)
+        check(wait_for(lambda: ha.ws_closed.is_set(), 5), "tunnel closed on SIGTERM")
+        check(ha.ws_close == (1000, "shutdown"), f"close frame 1000 'shutdown' ({ha.ws_close})")
+    finally:
         proc.send_signal(signal.SIGTERM)
         try:
             proc.wait(timeout=5)
@@ -986,6 +1267,8 @@ SCENARIOS = {
     "flap": test_flap,
     "tunnel": test_tunnel_unknown_and_loop,
     "final_retry": test_final_retry,
+    "tunnel_bulk": test_tunnel_bulk,
+    "tunnel_idle": test_tunnel_idle_messages,
     "recorder": test_recorder,
 }
 QUICK = ["fixtures", "tls", "events", "flap"]  # smoke set for `make test-quick`

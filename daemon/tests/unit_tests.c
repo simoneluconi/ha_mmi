@@ -8,6 +8,7 @@
 #include "json.h"
 #include "log.h"
 #include "map.h"
+#include "tunnel.h"
 #include "util.h"
 #include "ws.h"
 
@@ -174,6 +175,33 @@ static void test_map(void)
         car_line(c, odd, strlen(odd));
         CHECK(c->ignition == 0); /* null does not flip the ignition */
     }
+
+    /* round / number formatting (own floor/isfinite, no libm since 0.3.3) */
+    map_init(m);
+    CHECK(map_add_line(m, "K#updateR - r2 int|scale:0.001|round:2 - - - R2", err, sizeof err) == 1);
+    CHECK(map_add_line(m, "K#updateR - r0 int|scale:0.001|round:0 - - - R0", err, sizeof err) == 1);
+    CHECK(map_add_line(m, "K#updateR - big int|scale:1000 - - - Big", err, sizeof err) == 1);
+    CHECK(map_add_line(m, "K#updateR - x int|round:10 - - - X", err, sizeof err) == -1);
+    map_finish(m, "");
+    car_init(c, m);
+    feed(c, "1#a.K#updateR#1|int:1234|int:1");
+    CHECK_STR(val(c, "r2"), "1.23");
+    CHECK_STR(val(c, "r0"), "1");
+    feed(c, "1#a.K#updateR#1|int:-1234|int:1");
+    CHECK_STR(val(c, "r2"), "-1.23"); /* floor(-123.4 + 0.5) */
+    CHECK_STR(val(c, "r0"), "-1");
+    feed(c, "1#a.K#updateR#1|int:-400|int:1");
+    CHECK_STR(val(c, "r0"), "0"); /* no "-0" */
+    feed(c, "1#a.K#updateR#1|int:2500|int:1");
+    CHECK_STR(val(c, "r0"), "3");
+    CHECK_STR(val(c, "r2"), "2.5");
+    feed(c, "1#a.K#updateR#1|int:99999999999|int:1");
+    CHECK_STR(val(c, "big"), "99999999999000"); /* integral below 1e15: %lld */
+    CHECK_STR(val(c, "r0"), "100000000");
+    feed(c, "1#a.K#updateR#1|int:2000000000000|int:1");
+    CHECK_STR(val(c, "big"), "2e+15"); /* from 1e15 on: %.10g */
+    feed(c, "1#a.K#updateR#1|int:123456789|int:1");
+    CHECK_STR(val(c, "big"), "123456789000");
     free(c);
     free(m);
 }
@@ -434,6 +462,164 @@ static void test_messages_cap(void)
     unlink(p);
 }
 
+/* ------------------------------------------------------------------ utf-8 */
+static size_t count_lines(const char *s)
+{
+    size_t n = 0;
+    for (; s && *s; s++)
+        n += *s == '\n';
+    return n;
+}
+
+/* Is s valid UTF-8 (no truncated or stray sequences)? */
+static int utf8_ok(const char *s)
+{
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        int len = *p < 0x80 ? 1 : *p >= 0xF0 && *p < 0xF8 ? 4 : *p >= 0xE0 ? 3 : *p >= 0xC2 ? 2 : 0;
+        int i;
+        if (!len)
+            return 0;
+        for (i = 1; i < len; i++)
+            if ((p[i] & 0xC0) != 0x80)
+                return 0;
+        p += len;
+    }
+    return 1;
+}
+
+static void test_utf8(void)
+{
+    char out[8], json[4 * 600 + 64];
+    struct jv v;
+    size_t i, o;
+    /* utf8_cut: drop a sequence that is cut off at the end, keep complete ones */
+    CHECK(utf8_cut("a\xc3\xa8", 2) == 1);
+    CHECK(utf8_cut("a\xc3\xa8", 3) == 3);
+    CHECK(utf8_cut("\xf0\x9f\x98\x80", 1) == 0 && utf8_cut("\xf0\x9f\x98\x80", 3) == 0);
+    CHECK(utf8_cut("\xf0\x9f\x98\x80", 4) == 4);
+    CHECK(utf8_cut("abc", 2) == 2 && utf8_cut("", 0) == 0);
+    /* scopy truncation backs off to a character boundary */
+    scopy(out, sizeof out, "abcdef\xc3\xa8", (size_t)-1); /* 7 bytes fit, the 2-byte è does not */
+    CHECK_STR(out, "abcdef");
+    scopy(out, sizeof out, "ab\xf0\x9f\x98\x80\xf0\x9f\x98\x80", (size_t)-1);
+    CHECK_STR(out, "ab\xf0\x9f\x98\x80");
+    scopy(out, sizeof out, "abc\xc3\xa8xy", (size_t)-1); /* fits exactly: 7 bytes */
+    CHECK_STR(out, "abc\xc3\xa8xy");
+    /* jr_str: raw UTF-8 is never split when the output is too small */
+    CHECK(jr_root("\"ab\xc3\xa8\xc3\xa8\"", 8, &v) == 0 && jr_str(&v, out, 4) == 0);
+    CHECK_STR(out, "ab"); /* "ab" + half an è would be 3 bytes */
+    CHECK(jr_root("\"\xf0\x9f\x98\x80\xf0\x9f\x98\x80\"", 10, &v) == 0 && jr_str(&v, out, 8) == 0);
+    CHECK_STR(out, "\xf0\x9f\x98\x80");
+    CHECK(jr_root("\"\\ud83d\\ude00\\ud83d\\ude00\"", 26, &v) == 0 && jr_str(&v, out, 8) == 0);
+    CHECK_STR(out, "\xf0\x9f\x98\x80");
+    /* exactly at the limit: 2000 bytes fit MSG_TEXT_MAX, one more character does not */
+    o = 0;
+    json[o++] = '"';
+    for (i = 0; i < 500; i++) {
+        memcpy(json + o, "\xf0\x9f\x9a\x97", 4); /* 🚗 raw */
+        o += 4;
+    }
+    json[o++] = '"';
+    {
+        char *text = malloc(MSG_TEXT_MAX);
+        CHECK(jr_root(json, o, &v) == 0 && jr_str(&v, text, MSG_TEXT_MAX) == 0);
+        CHECK(strlen(text) == 2000 && utf8_ok(text));
+        json[o - 1] = 'x'; /* 2001 bytes: the last character no longer fits */
+        json[o++] = '"';
+        CHECK(jr_root(json, o, &v) == 0 && jr_str(&v, text, MSG_TEXT_MAX) == 0);
+        CHECK(strlen(text) == 2000 && utf8_ok(text));
+        /* 'a' + 1000 x è = 2001 bytes: the cut falls inside an è */
+        o = 0;
+        json[o++] = '"';
+        json[o++] = 'a';
+        for (i = 0; i < 1000; i++) {
+            json[o++] = '\xc3';
+            json[o++] = '\xa8';
+        }
+        json[o++] = '"';
+        CHECK(jr_root(json, o, &v) == 0 && jr_str(&v, text, MSG_TEXT_MAX) == 0);
+        CHECK(strlen(text) == 1999 && utf8_ok(text));
+        free(text);
+    }
+}
+
+/* Messages from HA: 300 accented characters, 500 emoji (2000 bytes), escaped and raw, over the
+ * limit, and a messages.log of full-size lines (0.3.2: 512-byte buffer, 64 KB file cap). */
+static void test_messages_long(void)
+{
+    char p[] = "/tmp/hamib_ut_msgXXXXXX";
+    struct map *m = calloc(1, sizeof *m);
+    struct car *c = malloc(sizeof *c);
+    size_t cap = 160 * 1024, o, i;
+    char *resp = malloc(cap), *txt, acc[700], emo[2001], *line;
+    int fd = mkstemp(p);
+    close(fd);
+    unlink(p);
+    car_init(c, m);
+    scopy(c->messages_path, sizeof c->messages_path, p, (size_t)-1);
+    acc[0] = emo[0] = 0;
+    for (i = 0; i < 50; i++)
+        strcat(acc, "\xc3\xa0\xc3\xa8\xc3\xa9\xc3\xac\xc3\xb2\xc3\xb9"); /* àèéìòù x 50 = 300 chars */
+    for (i = 0; i < 500; i++)
+        memcpy(emo + 4 * i, "\xf0\x9f\x98\x80", 4);
+    emo[2000] = 0;
+    o = (size_t)snprintf(resp, cap, "{\"ok\":true,\"commands\":[{\"id\":\"acc\",\"type\":\"message\",\"text\":\"%s\"},"
+                                    "{\"id\":\"emo\",\"type\":\"message\",\"text\":\"", acc);
+    for (i = 0; i < 500; i++)
+        o += (size_t)snprintf(resp + o, cap - o, "\\ud83d\\ude00"); /* escaped like Python's json */
+    o += (size_t)snprintf(resp + o, cap - o, "\"},{\"id\":\"over\",\"type\":\"message\",\"text\":\"%s\\u00e8\"}", emo);
+    /* fill HA's queue: 17 more messages of 500 escaped emoji (~6 KB of JSON each) */
+    for (i = 0; i < 17; i++) {
+        size_t k;
+        o += (size_t)snprintf(resp + o, cap - o, ",{\"id\":\"q%02u\",\"type\":\"message\",\"text\":\"", (unsigned)i);
+        for (k = 0; k < 500; k++)
+            o += (size_t)snprintf(resp + o, cap - o, "\\ud83d\\ude97");
+        o += (size_t)snprintf(resp + o, cap - o, "\"}");
+    }
+    o += (size_t)snprintf(resp + o, cap - o, "]}");
+    CHECK(o > 100 * 1024 && o < cap);
+    CHECK(car_handle_response(c, resp, o, 7) == 20);
+    CHECK(c->nres == 20); /* all acked in one push (MAX_RES 32) */
+    txt = read_file(p, 1 << 20, NULL);
+    CHECK(txt != NULL && count_lines(txt) == 20 && utf8_ok(txt ? txt : ""));
+    if (txt) {
+        char want[2100];
+        snprintf(want, sizeof want, "7 acc %s\n", acc);
+        CHECK(strncmp(txt, want, strlen(want)) == 0);
+        snprintf(want, sizeof want, "7 emo %s\n", emo);
+        CHECK(strstr(txt, want) != NULL);
+        snprintf(want, sizeof want, "7 over %s\n", emo); /* the extra è is dropped, whole */
+        CHECK(strstr(txt, want) != NULL);
+    }
+    free(txt);
+
+    /* messages.log keeps 50 full-size lines (~104 KB) */
+    line = malloc(MSG_LINE_MAX);
+    for (i = 0; i < 60; i++) {
+        snprintf(line, MSG_LINE_MAX, "%u id%02u %s", (unsigned)i, (unsigned)i, emo);
+        CHECK(messages_append(p, 50, line) == 0);
+    }
+    txt = read_file(p, 1 << 20, NULL);
+    CHECK(txt && count_lines(txt) == 50 && strncmp(txt, "10 id10 ", 8) == 0 &&
+          strstr(txt, "59 id59 ") != NULL && utf8_ok(txt));
+    free(txt);
+    /* a file larger than the read cap (e.g. messages_keep lowered): the newest lines win */
+    for (i = 0; i < 3; i++) {
+        snprintf(line, MSG_LINE_MAX, "%u new%u %s", (unsigned)(100 + i), (unsigned)i, emo);
+        CHECK(messages_append(p, 5, line) == 0);
+    }
+    txt = read_file(p, 1 << 20, NULL);
+    CHECK(txt && count_lines(txt) == 5 && strstr(txt, "102 new2 ") != NULL && strstr(txt, "59 id59 ") != NULL &&
+          strstr(txt, "56 id56 ") == NULL);
+    free(txt);
+    free(line);
+    unlink(p);
+    free(resp);
+    free(c);
+    free(m);
+}
+
 /* ------------------------------------------------------------------ json */
 static void test_json(void)
 {
@@ -601,6 +787,16 @@ static void test_ws(void)
     CHECK(ws_decode(f, 5, 16384, &fin, &op, &pl, &pn) == 5 && op == WS_PING && pn == 3);
     f[0] = 0x09; /* fragmented control frame: protocol error */
     CHECK(ws_decode(f, 5, 16384, &fin, &op, &pl, &pn) == -1);
+
+    /* the tunnel's limit (PROTOCOL.md): op + channel + 16384 data bytes = 16387 per message;
+     * 0.3.2 capped the whole message at 16384 and HA's full DATA frames killed the tunnel */
+    CHECK(TUNNEL_MAX_DATA == 16384);
+    hdr[0] = MUX_DATA;
+    n = ws_encode(f, sizeof f, WS_BIN, hdr, 3, big, TUNNEL_MAX_DATA, mask);
+    CHECK(n == 4 + 4 + 16387);
+    CHECK(ws_decode(f, (size_t)n, 3 + TUNNEL_MAX_DATA, &fin, &op, &pl, &pn) == n && pn == 16387);
+    n = ws_encode(f, sizeof f, WS_BIN, hdr, 3, big, TUNNEL_MAX_DATA + 1, mask);
+    CHECK(ws_decode(f, (size_t)n, 3 + TUNNEL_MAX_DATA, &fin, &op, &pl, &pn) == -1);
 }
 
 /* ------------------------------------------------------------------ dns */
@@ -875,6 +1071,8 @@ int main(int argc, char **argv)
     test_captures(fx);
     test_push();
     test_messages_cap();
+    test_utf8();
+    test_messages_long();
     test_json();
     test_http();
     test_conf();

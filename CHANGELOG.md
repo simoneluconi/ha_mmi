@@ -38,6 +38,30 @@ supersedes the separate development repositories `hamib` (daemon) and `ha_integr
     built-in one; an existing duplicate is removed at setup.
   - Brand icon (`custom_components/ha_mmi/brand/`, original artwork), served locally by Home
     Assistant 2026.x.
+- **hamib 0.3.3** (daemon):
+  - Tunnel frames: up to 16384 data bytes + the 3-byte header (16387 bytes per WebSocket
+    message) are accepted, as the wire contract says. 0.3.2 capped the whole message at 16384
+    bytes, so the first full DATA frame of an scp/sftp upload ended the tunnel with
+    "WebSocket protocol error". The daemon now also sends full 16384-byte DATA frames.
+  - Close reasons: when hamib ends the tunnel it sends a close frame (1000) with the reason
+    `idle`, `ignition_off`, `tunnel_close` or `disabled` (Home Assistant then turns the switch
+    off instead of reopening the tunnel every 10 minutes), or `shutdown`, `no_response`,
+    `error`. The frame goes out behind the queued data and hamib waits for the reply (at most
+    1 s); an open aborted by the ignition going off is closed with `ignition_off` too.
+  - No more busy loop: a channel whose socket hung up (POLLHUP/POLLERR) while the WebSocket send
+    buffer was above 64 KB made `poll()` return at once, forever (100 % CPU until Home
+    Assistant read again). Such a channel now stays out of the poll set until the buffer
+    drains; its remaining data is then sent and the channel closed.
+  - Messages: text up to 2000 bytes (Home Assistant allows 500 characters, i.e. up to 2000
+    UTF-8 bytes; the old buffer took 511), every truncation (JSON strings, copies, log lines)
+    backs off to a UTF-8 character boundary, responses up to 128 KB (a full queue of 20 long
+    commands; a larger response failed the push and Home Assistant re-sent the same commands
+    forever), up to 32 pending results, `messages.log` keeps 50 full-size lines (it was read
+    with a 64 KB cap) and is read from the end.
+  - Release binary: `make qnx-dynamic` builds `out/hamib-dyn`, linked against the unit's
+    `libc.so.3` and `libsocket.so.3` (no QNX libc code inside; contents and licences in
+    [THIRD_PARTY.md](THIRD_PARTY.md)); `make_sd` uses it by default (`--static` / `-Static`
+    for the static build). No libm any more (own `floor`/`isfinite`).
 - **SD installer 0.1.1**: a failed hand-over from the RCC to the MMX (`on -f mmx`, any return
   code) now always ends with `FAILED: could not run on the MMX (...)`: the MMX run leaves a
   result marker on the card, and the RCC checks it. The final `FAILED:` line is now really

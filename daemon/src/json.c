@@ -316,7 +316,12 @@ int jr_str(const struct jv *v, char *out, size_t osz)
         char tmp[4];
         size_t tn = 0;
         if (*p != '\\') {
+            /* a raw UTF-8 sequence is copied as one unit, so truncation never splits it */
+            unsigned char b = (unsigned char)*p;
+            size_t len = b >= 0xF0 && b < 0xF8 ? 4 : b >= 0xE0 && b < 0xF0 ? 3 : b >= 0xC0 && b < 0xE0 ? 2 : 1;
             tmp[tn++] = *p++;
+            while (tn < len && p < e && ((unsigned char)*p & 0xC0) == 0x80)
+                tmp[tn++] = *p++;
         } else {
             p++;
             if (p >= e)

@@ -24,6 +24,22 @@ unsigned uptime_s(void)
     return (unsigned)(now_ms() / 1000);
 }
 
+size_t utf8_cut(const char *s, size_t n)
+{
+    size_t j = n, len;
+    unsigned char b;
+    /* back over up to 3 continuation bytes to the start of the last sequence */
+    while (j > 0 && n - j < 3 && ((unsigned char)s[j - 1] & 0xC0) == 0x80)
+        j--;
+    if (j == 0)
+        return n;
+    b = (unsigned char)s[j - 1];
+    if (b < 0xC0)
+        return n; /* ASCII (or a stray continuation byte): nothing to cut */
+    len = b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : 2;
+    return j - 1 + len > n ? j - 1 : n;
+}
+
 void scopy(char *dst, size_t dstsz, const char *src, size_t n)
 {
     if (!dstsz)
@@ -33,7 +49,7 @@ void scopy(char *dst, size_t dstsz, const char *src, size_t n)
     if (n == (size_t)-1)
         n = strlen(src);
     if (n >= dstsz)
-        n = dstsz - 1;
+        n = utf8_cut(src, dstsz - 1); /* truncated: never split a UTF-8 sequence */
     memcpy(dst, src, n);
     dst[n] = 0;
 }

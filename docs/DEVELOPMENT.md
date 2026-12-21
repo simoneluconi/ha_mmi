@@ -37,7 +37,8 @@ for the QNX cross-build. On Windows without make/gcc, the scripts run everything
 | `make test` | host build + unit tests + end-to-end tests |
 | `make test-quick` | unit tests + a smoke subset of the e2e tests with scaled timers |
 | `sh scripts/docker_test.sh` | `make test` inside the `gcc:14` image |
-| `make qnx` / `sh scripts/build_qnx.sh` | `out/hamib`: static, stripped QNX 6.5 armv7 binary |
+| `make qnx-dynamic` / `sh scripts/build_qnx.sh dynamic` | `out/hamib-dyn`: stripped QNX 6.5 armv7 binary, dynamically linked against the unit's `libc.so.3` and `libsocket.so.3`; **the release binary** (no QNX libc code inside, see [THIRD_PARTY.md](../THIRD_PARTY.md)) |
+| `make qnx` / `sh scripts/build_qnx.sh` | `out/hamib`: static, stripped QNX 6.5 armv7 binary (embeds QNX libc code: own use only, never published) |
 
 The QNX toolchain image is built once from
 [luka-dev/qnx65-armv7-toolchain](https://github.com/luka-dev/qnx65-armv7-toolchain):
@@ -111,11 +112,14 @@ hand-patched references `UNIT_LSD_SH_REF`, `UNIT_TRACE_REF`, `UNIT_USBL_REF` (se
 ### Building the SD card folder
 
 ```sh
-cd daemon && make qnx && cd ..          # or: sh daemon/scripts/build_qnx.sh
+cd daemon && make qnx-dynamic && cd ..  # or: sh daemon/scripts/build_qnx.sh dynamic
 sh sd_installer/make_sd.sh              # or: powershell -File sd_installer\make_sd.ps1
 ```
 
 Result: `dist/hamib`, `dist/sd_installer/` (ready to copy to a card) and `dist/sd_installer.zip`.
+By default `make_sd` takes the dynamic `daemon/out/hamib-dyn` (installed as `hamib` on the card);
+`make_sd.sh --static` / `make_sd.ps1 -Static` takes the static `daemon/out/hamib` instead (for
+your own unit only: it contains QNX libc code).
 `make_sd` refuses a binary that is not a 32-bit ARM ELF and text files with CR line endings, and
 never includes a `hamib.conf`.
 
@@ -177,7 +181,9 @@ a release:
 1. Update `CHANGELOG.md`, the versions (`daemon/src/util.h` `HAMIB_VERSION`,
    `custom_components/ha_mmi/manifest.json` `version`, `HA_MMI_VERSION` in
    `sd_installer/ha_mmi/scripts/lib.sh`), run all tests.
-2. Build: `sh daemon/scripts/build_qnx.sh`, then `sh sd_installer/make_sd.sh`.
+2. Build: `sh daemon/scripts/build_qnx.sh dynamic`, then `sh sd_installer/make_sd.sh` (never
+   `--static` for a release: the static binary contains QNX libc code). The build prints
+   NEEDED: only `libsocket.so.3` and `libc.so.3`, interpreter `/usr/lib/ldqnx.so.2`.
 3. Tag (`git tag v0.x.y`) and create a GitHub release for the tag; **attach `dist/sd_installer.zip`
    and `dist/hamib`** (users download the zip; HACS installs the integration from the tag).
    Add the SHA-256 of both files to the release notes.

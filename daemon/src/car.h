@@ -10,9 +10,13 @@
 #include <stdint.h>
 #include "map.h"
 
-#define MAX_RES 16          /* pending acks/results */
-#define DONE_RING 32        /* recently executed command ids */
+#define MAX_RES 32          /* pending acks/results (HA queues at most 20 commands) */
+#define DONE_RING 64        /* recently executed command ids */
 #define CMD_ID_MAX 64
+/* message text: HA allows 500 characters, i.e. at most 2000 UTF-8 bytes (+ NUL) */
+#define MSG_TEXT_MAX (2000 + 1)
+/* one messages.log line: "<uptime> <id> <text>" (+ NUL) */
+#define MSG_LINE_MAX (MSG_TEXT_MAX + CMD_ID_MAX + 16)
 
 struct sstate {
     struct value v;
