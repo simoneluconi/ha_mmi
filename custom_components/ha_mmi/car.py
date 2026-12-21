@@ -26,6 +26,7 @@ from .const import (
     MAX_INTERVAL,
     MIN_INTERVAL,
     SIGNAL_NEW_ENTITIES,
+    SIGNAL_REMOVED_ENTITIES,
     SIGNAL_UPDATE,
     STORAGE_KEY_PREFIX,
     STORAGE_SAVE_DELAY,
@@ -50,6 +51,12 @@ KEY_IGNITION = "__ignition__"
 KEY_LOCATION = "__location__"
 
 KIND_DEVICE_TRACKER = "device_tracker"
+
+# Schema ids that get no entity of their own because a built-in entity already
+# shows them: the daemon's map has an "ignition" sensor (terminal 15) and the
+# same state is the push's "ignition" field (binary_sensor.<car>_ignition).
+# The value is still stored (diagnostics).
+BUILTIN_IDS = frozenset({"ignition"})
 
 _RECENT_RESULTS = 200
 _RECENT_ACKED = 100
@@ -92,6 +99,7 @@ class AudiCar:
         self._recent_results: deque[str] = deque(maxlen=_RECENT_RESULTS)
         self._recent_acked: OrderedDict[str, str] = OrderedDict()
         self._car_id_warned = False
+        self._save_now = False
         self.tunnel = CarTunnel(hass, self)
         # Set by async_setup_entry from device_registry.async_get_or_create;
         # avoids identifier lookups (async_get_device is deprecated in 2026).
@@ -141,25 +149,48 @@ class AudiCar:
         return DeviceInfo(identifiers={(DOMAIN, self.car_id)})
 
     @callback
-    def _remove_entities(self, sensor_ids: list[str]) -> None:
-        """Remove the registry entries of data sensors no longer in the schema."""
+    def _remove_entities(self, items: list[tuple[str, str]], why: str) -> None:
+        """Remove the data entities (kind, sid) from the registry.
+
+        Removing the registry entry also removes the entity from Home
+        Assistant. The platforms are told as well, so that an id that comes
+        back later (same or other kind) gets a new entity.
+        """
         registry = er.async_get(self.hass)
-        for sid in sensor_ids:
+        for kind, sid in items:
+            unique_id = f"{self.unique_prefix}_data_{sid}"
+            entity_id = registry.async_get_entity_id(kind, DOMAIN, unique_id)
+            if entity_id is not None:
+                _LOGGER.info("%s: %s %s, removing %s", self.name, sid, why, entity_id)
+                registry.async_remove(entity_id)
+        async_dispatcher_send(
+            self.hass, SIGNAL_REMOVED_ENTITIES.format(self.entry.entry_id), items
+        )
+
+    def entity_ids_for(self, kind: str) -> list[str]:
+        """Return the schema ids that belong to a platform (built-in ids excluded)."""
+        return [
+            sid
+            for sid, item in self.schema.items()
+            if item.kind == kind and sid not in BUILTIN_IDS
+        ]
+
+    @callback
+    def async_remove_builtin_duplicates(self) -> None:
+        """Remove entities that earlier versions created for BUILTIN_IDS."""
+        registry = er.async_get(self.hass)
+        for sid in BUILTIN_IDS:
             unique_id = f"{self.unique_prefix}_data_{sid}"
             for platform in ("sensor", "binary_sensor"):
                 entity_id = registry.async_get_entity_id(platform, DOMAIN, unique_id)
                 if entity_id is not None:
                     _LOGGER.info(
-                        "%s: %s is no longer sent by the car, removing %s",
+                        "%s: removing %s (duplicate of the built-in %s entity)",
                         self.name,
-                        sid,
                         entity_id,
+                        sid,
                     )
                     registry.async_remove(entity_id)
-
-    def entity_ids_for(self, kind: str) -> list[str]:
-        """Return the schema ids that belong to a platform."""
-        return [sid for sid, item in self.schema.items() if item.kind == kind]
 
     # ----------------------------------------------------------------- storage
 
@@ -243,6 +274,14 @@ class AudiCar:
 
     # -------------------------------------------------------------------- push
 
+    async def async_process_push(self, push: Push) -> dict[str, Any]:
+        """Apply a push; persist at once when it started a new boot."""
+        response = self.async_handle_push(push)
+        if self._save_now:
+            self._save_now = False
+            await self.async_flush()
+        return response
+
     @callback
     def async_handle_push(self, push: Push) -> dict[str, Any]:
         """Apply an authenticated push and build the response body."""
@@ -278,6 +317,13 @@ class AudiCar:
             )
         else:
             dirty = True
+            if push.boot != self.last_boot:
+                # A new daemon run (its boot may even be lower: random when
+                # the daemon cannot persist it). Write it to disk before the
+                # car gets its answer: with only the delayed save, a crash
+                # would bring back the old boot and make every later push of
+                # this run look stale.
+                self._save_now = True
             self.last_boot, self.last_seq = push.boot, push.seq
             self.last_event = push.event
             self.uptime_s = push.uptime_s
@@ -291,23 +337,34 @@ class AudiCar:
                     # entities, otherwise the stored schema would recreate
                     # them with stale values after every HA restart.
                     keep = {item.id for item in push.schema}
-                    removed = [sid for sid in self.schema if sid not in keep]
-                    for sid in removed:
+                    removed = [
+                        (item.kind, sid)
+                        for sid, item in self.schema.items()
+                        if sid not in keep
+                    ]
+                    for _kind, sid in removed:
                         self.schema.pop(sid, None)
                         self.values.pop(sid, None)
                     if removed:
-                        self._remove_entities(removed)
+                        self._remove_entities(removed, "is no longer sent by the car")
                 for item in push.schema:
                     old = self.schema.get(item.id)
                     if old is None or old.kind != item.kind:
                         if old is not None:
+                            # Same unique id on another platform: the old
+                            # entity goes, a new one of the new kind follows.
                             _LOGGER.warning(
-                                "%s: %s changed kind %s -> %s; the old entity "
-                                "is no longer updated",
+                                "%s: %s changed kind %s -> %s; replacing the "
+                                "%s entity with a %s entity",
                                 self.name,
                                 item.id,
                                 old.kind,
                                 item.kind,
+                                old.kind,
+                                item.kind,
+                            )
+                            self._remove_entities(
+                                [(old.kind, item.id)], f"changed kind to {item.kind}"
                             )
                         new_items.append((item.kind, item.id))
                     if old != item:
@@ -349,6 +406,7 @@ class AudiCar:
         if dirty:
             self.schedule_save()
 
+        new_items = [(kind, sid) for kind, sid in new_items if sid not in BUILTIN_IDS]
         if new_items:
             async_dispatcher_send(
                 self.hass, SIGNAL_NEW_ENTITIES.format(self.entry.entry_id), new_items

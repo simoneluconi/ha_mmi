@@ -49,10 +49,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: AudiMmiConfigEntry) -> b
         model="MMI (hamib)",
     )
     car.device_id = device.id
+    car.async_remove_builtin_duplicates()
 
     entry.runtime_data = car
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    entry.async_on_unload(entry.add_update_listener(_async_options_updated))
     return True
+
+
+async def _async_options_updated(hass: HomeAssistant, entry: AudiMmiConfigEntry) -> None:
+    """Options (or the token) changed: apply them without a reload.
+
+    The push interval, idle timeout and token are read live; a running
+    tunnel listener is moved to the new bind/port.
+    """
+    await entry.runtime_data.tunnel.async_apply_options()
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: AudiMmiConfigEntry) -> bool:

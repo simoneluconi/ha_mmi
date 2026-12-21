@@ -297,6 +297,177 @@ async def test_diagnostics_redacted(
     assert diag["car"]["values"]["odometer"] == 170295
 
 
+def _startup(boot: int, **schema_changes) -> dict:
+    """A startup push of a new daemon run; schema_changes: id -> kind or None."""
+    payload = load_payload("startup")
+    payload["boot"] = boot
+    schema = []
+    for item in payload["schema"]:
+        if item["id"] in schema_changes:
+            kind = schema_changes[item["id"]]
+            if kind is None:
+                payload["sensors"].pop(item["id"], None)
+                continue
+            item = {**item, "kind": kind}
+        schema.append(item)
+    payload["schema"] = schema
+    return payload
+
+
+async def test_removed_id_comes_back(hass: HomeAssistant, client) -> None:
+    """An id dropped by a startup push and re-added later gets an entity again.
+
+    Before: the platform's `created` set still held the id, so no new entity
+    was made until the entry was reloaded.
+    """
+    ent_reg = er.async_get(hass)
+    await _push(client, _startup(17))
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.audi_a4_gear").state == "p"
+
+    await _push(client, _startup(18, gear=None))
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.audi_a4_gear") is None
+    assert ent_reg.async_get("sensor.audi_a4_gear") is None
+
+    await _push(client, _startup(19))
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.audi_a4_gear").state == "p"
+
+
+async def test_kind_change_replaces_entity(hass: HomeAssistant, client) -> None:
+    """sensor <-> binary_sensor: the old platform's entity goes, a new one comes."""
+    ent_reg = er.async_get(hass)
+    await _push(client, _startup(17))
+    await hass.async_block_till_done()
+    assert hass.states.get("binary_sensor.audi_a4_driver_door").state == STATE_OFF
+
+    await _push(client, _startup(18, door_driver="sensor"))
+    await hass.async_block_till_done()
+    assert ent_reg.async_get("binary_sensor.audi_a4_driver_door") is None
+    assert hass.states.get("binary_sensor.audi_a4_driver_door") is None
+    assert hass.states.get("sensor.audi_a4_driver_door").state == "off"
+
+    # ... and back: the binary sensor is created again, the sensor removed.
+    await _push(client, _startup(19))
+    await hass.async_block_till_done()
+    assert ent_reg.async_get("sensor.audi_a4_driver_door") is None
+    assert hass.states.get("sensor.audi_a4_driver_door") is None
+    assert hass.states.get("binary_sensor.audi_a4_driver_door").state == STATE_OFF
+
+    # A later update reaches the right entity only.
+    upd = load_payload("update")
+    upd["boot"], upd["sensors"] = 19, {"door_driver": True}
+    await _push(client, upd)
+    await hass.async_block_till_done()
+    assert hass.states.get("binary_sensor.audi_a4_driver_door").state == STATE_ON
+
+
+async def test_new_boot_saved_at_once(
+    hass: HomeAssistant, client, setup_integration, hass_storage
+) -> None:
+    """A startup with a new (even lower, random) boot is on disk before the
+    response, so a crash cannot make the rest of that run look stale."""
+    from custom_components.ha_mmi.car import storage_key
+    from custom_components.ha_mmi.protocol import is_stale
+
+    key = storage_key(setup_integration.entry_id)
+    await _push(client, _startup(17))
+    upd = load_payload("update")  # boot 17 seq 2: only the delayed save
+    await _push(client, upd)
+    assert hass_storage[key]["data"]["boot"] == 17
+
+    await _push(client, _startup(3))  # lower random boot of a new run
+    # No time has passed: the 15 s delayed save has not run.
+    stored = hass_storage[key]["data"]
+    assert (stored["boot"], stored["seq"]) == (3, 1)
+    # After a crash/restart HA would load this, and accept the run's updates.
+    assert not is_stale(stored["boot"], stored["seq"], 3, 2, "update")
+
+    upd["boot"], upd["sensors"] = 3, {"odometer": 170400}
+    status, _ = await _push(client, upd)
+    await hass.async_block_till_done()
+    assert status == 200
+    assert hass.states.get("sensor.audi_a4_odometer").state == "170400"
+
+
+async def test_long_message_text(hass: HomeAssistant, client) -> None:
+    """500 characters (the limit) of 4-byte emoji and accented text arrive intact."""
+    await _push(client, load_payload("startup"))
+    texts = ["è" * 300 + "😀" * 200, "😀" * 500]
+    for text in texts:
+        await hass.services.async_call(
+            DOMAIN, "send_message", {"text": text}, blocking=True
+        )
+    status, body = await _push(client, load_payload("update"))
+    assert status == 200
+    assert [c["text"] for c in body["commands"]] == texts
+    # 2000 UTF-8 bytes: what the daemon's message buffer is sized for.
+    assert len(texts[1].encode()) == 2000
+
+
+async def test_display_precision(hass: HomeAssistant, client) -> None:
+    """Schema "precision", else a default from the unit."""
+    payload = load_payload("startup")
+    payload["schema"].append(
+        {"id": "battery_v", "name": "Battery", "unit": "V", "device_class": "voltage",
+         "state_class": "measurement", "precision": 2, "kind": "sensor"}
+    )
+    payload["sensors"]["battery_v"] = 12.4
+    await _push(client, payload)
+    await hass.async_block_till_done()
+    ent_reg = er.async_get(hass)
+
+    def precision(entity_id: str):
+        entry = ent_reg.async_get(entity_id)
+        return entry.options.get("sensor", {}).get("suggested_display_precision")
+
+    assert precision("sensor.audi_a4_odometer") == 0  # km
+    assert precision("sensor.audi_a4_range") == 0
+    assert precision("sensor.audi_a4_outside_temperature") == 1  # °C
+    assert precision("sensor.audi_a4_battery") == 2  # from the schema
+    assert precision("sensor.audi_a4_fuel_level") is None  # %: HA default
+
+
+async def test_no_duplicate_ignition(
+    hass: HomeAssistant, config_entry
+) -> None:
+    """The map's "ignition" sensor gets no entity: the built-in one shows it.
+
+    An entity left by an earlier version is removed at setup.
+    """
+    from homeassistant.setup import async_setup_component
+
+    ent_reg = er.async_get(hass)
+    old = ent_reg.async_get_or_create(
+        "binary_sensor", DOMAIN, "a4b9_data_ignition", config_entry=config_entry
+    )
+    assert await async_setup_component(hass, "http", {})
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+    assert ent_reg.async_get(old.entity_id) is None
+
+    car = config_entry.runtime_data
+    payload = load_payload("startup")
+    payload["schema"].append(
+        {"id": "ignition", "name": "Ignition", "device_class": "power",
+         "kind": "binary_sensor"}
+    )
+    payload["sensors"]["ignition"] = True
+    from custom_components.ha_mmi.protocol import parse_push
+
+    await car.async_process_push(parse_push(payload))
+    await hass.async_block_till_done()
+    ignition = [
+        e.entity_id
+        for e in er.async_entries_for_config_entry(ent_reg, config_entry.entry_id)
+        if "ignition" in e.entity_id
+    ]
+    assert ignition == ["binary_sensor.audi_a4_ignition"]
+    assert hass.states.get("binary_sensor.audi_a4_ignition").state == STATE_ON
+    assert car.values["ignition"] is True
+
+
 async def test_unload_remove(hass: HomeAssistant, setup_integration) -> None:
     """Unload and remove the entry; the view answers 401 afterwards."""
     assert await hass.config_entries.async_remove(setup_integration.entry_id)

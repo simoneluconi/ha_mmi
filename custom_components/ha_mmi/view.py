@@ -108,7 +108,7 @@ class AudiMmiPushView(HomeAssistantView):
             _LOGGER.warning("%s: rejected push: %s", car.name, err)
             return _error(HTTPStatus.BAD_REQUEST, err.error)
 
-        return self.json(car.async_handle_push(push))
+        return self.json(await car.async_process_push(push))
 
 
 class AudiMmiTunnelView(HomeAssistantView):

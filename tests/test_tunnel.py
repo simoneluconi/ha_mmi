@@ -37,6 +37,7 @@ from custom_components.ha_mmi.protocol import (
     OP_OPEN,
     OP_OPEN_FAIL,
     OP_OPEN_OK,
+    TUNNEL_MAX_FRAME,
     TUNNEL_MAX_PAYLOAD,
     decode_frame,
     encode_frame,
@@ -74,11 +75,23 @@ class FakeCar:
         self.conns: dict[int, asyncio.StreamWriter] = {}
         self.tasks: set[asyncio.Task] = set()
         self.opened = 0
+        self.max_frame = 0
+        self.closed_by_ha: list[int] = []
+
+    async def flood(self, ch: int, total: int) -> int:
+        """Send `total` bytes of DATA to channel ch (as the car would)."""
+        chunk = os.urandom(TUNNEL_MAX_PAYLOAD)
+        sent = 0
+        while sent < total and ch in self.conns and not self.ws.closed:
+            await self.ws.send_bytes(encode_frame(OP_DATA, ch, chunk))
+            sent += len(chunk)
+        return sent
 
     async def run(self) -> None:
         async for msg in self.ws:
             if msg.type is not WSMsgType.BINARY:
                 continue
+            self.max_frame = max(self.max_frame, len(msg.data))
             op, ch, payload = decode_frame(msg.data)
             if op == OP_OPEN:
                 self.opened += 1
@@ -97,6 +110,7 @@ class FakeCar:
                 self.conns[ch].write(payload)
                 await self.conns[ch].drain()
             elif op == OP_CLOSE and (writer := self.conns.pop(ch, None)):
+                self.closed_by_ha.append(ch)
                 writer.close()
         self.close_all()
 
@@ -373,3 +387,190 @@ def test_frame_codec() -> None:
         decode_frame(b"\x09\x00\x01")
     with pytest.raises(ValueError):
         encode_frame(OP_DATA, 1, b"x" * (TUNNEL_MAX_PAYLOAD + 1))
+    # The 16 KB limit is the data per frame: a full frame is 3 + 16384 bytes
+    # (the daemon accepts exactly that much, see daemon/src/tunnel.h).
+    full = encode_frame(OP_DATA, 1, b"x" * TUNNEL_MAX_PAYLOAD)
+    assert len(full) == TUNNEL_MAX_FRAME == 16387
+    assert decode_frame(full)[2] == b"x" * TUNNEL_MAX_PAYLOAD
+    with pytest.raises(ValueError):
+        decode_frame(full + b"x")
+
+
+async def test_full_size_frames_burst(
+    hass: HomeAssistant, http, tunnel_entry, echo_port: int
+) -> None:
+    """A >1 MB upload in one burst uses full 3+16384-byte frames both ways."""
+    port = tunnel_entry.options[CONF_TUNNEL_PORT]
+    tunnel = tunnel_entry.runtime_data.tunnel
+    await _switch(hass, True)
+    car, car_task = await _connect_car(http, echo_port)
+    await _wait_for(lambda: tunnel.is_up)
+
+    big = os.urandom(1_500_000)
+    assert await _roundtrip(port, big) == big
+    assert car.max_frame == TUNNEL_MAX_FRAME  # HA -> car frames at the limit
+    assert tunnel.is_up and not car.ws.closed
+    await _switch(hass, False)
+    await asyncio.wait_for(car_task, 10)
+
+
+@pytest.mark.parametrize("reason", ["idle", "ignition_off"])
+async def test_car_closes_on_purpose(
+    hass: HomeAssistant, http, tunnel_entry, echo_port: int, reason: str
+) -> None:
+    """The car's close reason idle/ignition_off turns the switch off.
+
+    Before: HA kept the request on and re-offered tunnel_open in the next
+    push response, so the daemon's idle timeout reopened it every ~10 min.
+    """
+    events = async_capture_events(hass, EVENT_TUNNEL)
+    tunnel = tunnel_entry.runtime_data.tunnel
+    await _switch(hass, True)
+    car, car_task = await _connect_car(http, echo_port)
+    await _wait_for(lambda: tunnel.is_up)
+
+    await car.ws.close(code=1000, message=reason.encode())
+    await asyncio.wait_for(car_task, 10)
+    await _wait_for(lambda: not tunnel.is_up)
+    await hass.async_block_till_done()
+    assert hass.states.get(SWITCH).state == "off"
+    assert not tunnel.requested
+    resp = await http.post(PUSH, json=load_payload("update"), headers=auth())
+    assert [c["type"] for c in (await resp.json())["commands"]] == []
+    disconnected = [e.data for e in events if e.data["action"] == "disconnected"]
+    assert disconnected[-1]["reason"] == reason
+    cancelled = [e.data for e in events if e.data["action"] == "cancelled"]
+    assert cancelled and cancelled[-1]["reason"] == reason
+
+
+async def test_car_drop_without_reason_keeps_switch(
+    hass: HomeAssistant, http, tunnel_entry, echo_port: int
+) -> None:
+    """An unexplained drop (or an unknown reason) keeps the request on."""
+    tunnel = tunnel_entry.runtime_data.tunnel
+    await _switch(hass, True)
+    for message in (b"", b"websocket_closed"):
+        car, car_task = await _connect_car(http, echo_port)
+        await _wait_for(lambda: tunnel.is_up)
+        await car.ws.close(code=1000, message=message)
+        await asyncio.wait_for(car_task, 10)
+        await _wait_for(lambda: not tunnel.is_up)
+        await hass.async_block_till_done()
+        assert hass.states.get(SWITCH).state == "on"
+    resp = await http.post(PUSH, json=load_payload("update"), headers=auth())
+    assert [c["type"] for c in (await resp.json())["commands"]] == ["tunnel_open"]
+    await _switch(hass, False)
+
+
+async def test_stalled_client_does_not_block_others(
+    hass: HomeAssistant, http, tunnel_entry, echo_port: int
+) -> None:
+    """A LAN client that stops reading loses its channel, nothing else.
+
+    Before: HA awaited that client's drain() in the WebSocket receive loop
+    for up to 20 s, stalling every channel (and the WebSocket heartbeat).
+    """
+    events = async_capture_events(hass, EVENT_TUNNEL)
+    port = tunnel_entry.options[CONF_TUNNEL_PORT]
+    tunnel = tunnel_entry.runtime_data.tunnel
+    await _switch(hass, True)
+    car, car_task = await _connect_car(http, echo_port)
+    await _wait_for(lambda: tunnel.is_up)
+
+    # Client A: tiny receive buffer, never reads.
+    sock = socket.socket()
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    sock.setblocking(False)
+    await asyncio.get_running_loop().sock_connect(sock, ("127.0.0.1", port))
+    _reader_a, writer_a = await asyncio.open_connection(sock=sock)
+    await _wait_for(lambda: len(car.conns) == 1)
+    (ch_a,) = car.conns
+
+    # Client B works normally.
+    reader_b, writer_b = await asyncio.open_connection("127.0.0.1", port)
+    writer_b.write(b"hello")
+    assert await asyncio.wait_for(reader_b.readexactly(5), 5) == b"hello"
+
+    flood = asyncio.create_task(car.flood(ch_a, 32 * 1024 * 1024))
+    try:
+        # B keeps working while the car floods A.
+        for i in range(20):
+            msg = f"ping-{i}".encode()
+            writer_b.write(msg)
+            assert await asyncio.wait_for(reader_b.readexactly(len(msg)), 3) == msg
+            if ch_a in car.closed_by_ha:
+                break
+        await _wait_for(lambda: ch_a in car.closed_by_ha, 20)
+    finally:
+        await asyncio.wait_for(flood, 20)
+    assert flood.result() < 32 * 1024 * 1024  # stopped by the channel close
+    closes = [e.data for e in events if e.data["action"] == "channel_close"]
+    assert [c["reason"] for c in closes] == ["client_stalled"]
+
+    # The WebSocket and channel B are still fine.
+    assert tunnel.is_up and not car.ws.closed
+    assert tunnel.channel_count == 1
+    writer_b.write(b"after")
+    assert await asyncio.wait_for(reader_b.readexactly(5), 5) == b"after"
+    writer_a.close()
+    writer_b.close()
+    await _switch(hass, False)
+    await asyncio.wait_for(car_task, 10)
+
+
+async def test_options_move_listener(
+    hass: HomeAssistant, http, tunnel_entry, echo_port: int
+) -> None:
+    """New bind/port in the options apply to a running tunnel; the sensor
+    shows the address actually bound."""
+    old_port = tunnel_entry.options[CONF_TUNNEL_PORT]
+    tunnel = tunnel_entry.runtime_data.tunnel
+    await _switch(hass, True)
+    car, car_task = await _connect_car(http, echo_port)
+    await _wait_for(lambda: tunnel.is_up)
+    await hass.async_block_till_done()
+    assert hass.states.get(SENSOR).attributes["listen"] == f"127.0.0.1:{old_port}"
+
+    # An open session survives the move.
+    reader, writer = await asyncio.open_connection("127.0.0.1", old_port)
+    writer.write(b"one")
+    assert await asyncio.wait_for(reader.readexactly(3), 5) == b"one"
+
+    new_port = _free_port()
+    hass.config_entries.async_update_entry(
+        tunnel_entry, options={**tunnel_entry.options, CONF_TUNNEL_PORT: new_port}
+    )
+    await hass.async_block_till_done()
+    assert tunnel.listening_on == f"127.0.0.1:{new_port}"
+    assert hass.states.get(SENSOR).attributes["listen"] == f"127.0.0.1:{new_port}"
+    assert await _roundtrip(new_port, b"moved") == b"moved"
+    with pytest.raises(OSError):
+        await asyncio.open_connection("127.0.0.1", old_port)
+    writer.write(b"two")
+    assert await asyncio.wait_for(reader.readexactly(3), 5) == b"two"
+    assert tunnel.is_up and not car.ws.closed
+    writer.close()
+
+    # A port that cannot be bound: the old listener stays, and is reported.
+    blocker = socket.socket()
+    blocker.bind(("127.0.0.1", 0))
+    blocker.listen(1)
+    busy = blocker.getsockname()[1]
+    try:
+        hass.config_entries.async_update_entry(
+            tunnel_entry, options={**tunnel_entry.options, CONF_TUNNEL_PORT: busy}
+        )
+        await hass.async_block_till_done()
+        assert tunnel.listening_on == f"127.0.0.1:{new_port}"
+        assert hass.states.get(SENSOR).attributes["listen"] == f"127.0.0.1:{new_port}"
+        assert await _roundtrip(new_port, b"still") == b"still"
+    finally:
+        blocker.close()
+
+    await _switch(hass, False)
+    await asyncio.wait_for(car_task, 10)
+    # Down: the configured address is shown.
+    await _wait_for(
+        lambda: hass.states.get(SENSOR).attributes["listen"] == f"127.0.0.1:{busy}"
+    )
+    assert tunnel.listening_on is None

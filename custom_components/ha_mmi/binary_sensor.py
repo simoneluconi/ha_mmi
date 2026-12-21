@@ -14,7 +14,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .car import KEY_IGNITION, AudiCar, AudiMmiConfigEntry
-from .entity import AudiMmiEntity, async_setup_dynamic
+from .entity import AudiMmiDataEntity, AudiMmiEntity, async_setup_dynamic
 from .protocol import KIND_BINARY_SENSOR
 from .sensor import default_name
 from .tunnel import KEY_TUNNEL
@@ -91,14 +91,17 @@ class AudiMmiTunnelSensor(AudiMmiEntity, BinarySensorEntity):
         tunnel = self._car.tunnel
         self._attr_is_on = tunnel.is_up
         self._attr_extra_state_attributes = {
-            "listen": f"{tunnel.bind}:{tunnel.port}",
+            # the address actually bound while up, else the configured one
+            "listen": tunnel.listen,
             "channels": tunnel.channel_count,
             "connected_since": tunnel.connected_since,
         }
 
 
-class AudiMmiDataBinarySensor(AudiMmiEntity, BinarySensorEntity):
+class AudiMmiDataBinarySensor(AudiMmiDataEntity, BinarySensorEntity):
     """A binary sensor described by the car's schema."""
+
+    _kind = KIND_BINARY_SENSOR
 
     def __init__(self, car: AudiCar, sensor_id: str) -> None:
         """Initialise from a schema id."""

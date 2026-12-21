@@ -63,6 +63,7 @@ class SchemaItem:
     icon: str | None = None
     entity_category: str | None = None
     options: list[str] | None = None
+    precision: int | None = None
 
     def as_dict(self) -> dict[str, Any]:
         """Return a JSON serialisable dict (for the Store)."""
@@ -76,6 +77,7 @@ class SchemaItem:
             "icon": self.icon,
             "entity_category": self.entity_category,
             "options": list(self.options) if self.options is not None else None,
+            "precision": self.precision,
         }
 
     @classmethod
@@ -109,6 +111,7 @@ class SchemaItem:
             icon=_icon(raw.get("icon")),
             entity_category=_opt_str(raw.get("entity_category"), 32),
             options=options,
+            precision=_precision(raw.get("precision")),
         )
 
 
@@ -194,6 +197,16 @@ def _icon(value: Any) -> str | None:
     if value is None or ":" not in value:
         return None
     return value
+
+
+MAX_PRECISION = 6
+
+
+def _precision(value: Any) -> int | None:
+    """Optional display precision (decimals): an integer 0..MAX_PRECISION."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 0 <= value <= MAX_PRECISION else None
 
 
 def _finite(value: Any) -> float | None:
@@ -364,10 +377,15 @@ def is_stale(
     A repeated (boot, seq) is treated as stale too (a retry of a request that
     was already applied).
 
-    Exception: a "startup" push with a *different* boot is always accepted.
-    The daemon persists boot when it can, otherwise it picks a random one, so a
-    new boot may be numerically smaller than the previous one; without this
-    rule such a car would be ignored until its boot counter caught up.
+    Exception: a "startup" push with a *different* boot is always accepted,
+    and the integration then follows that boot. The daemon persists boot when
+    it can, otherwise it picks a random one, so a new boot may be numerically
+    smaller than the previous one; without this rule such a car would be
+    ignored until its boot counter caught up. (A startup of the *same* boot
+    with an older seq stays stale: it is a late copy of a request the daemon
+    already retried.) The integration writes a newly accepted boot to disk
+    before answering (AudiCar.async_process_push), so a restart cannot bring
+    back the previous boot and make the new run look stale.
     """
     if last_boot is None or last_seq is None:
         return False
@@ -391,7 +409,10 @@ def new_command_id() -> str:
 # v1.1 SSH tunnel multiplexing (binary WebSocket frames)
 #   byte 0    op
 #   bytes 1-2 channel id, big endian
-#   bytes 3.. payload (<= 16 KB)
+#   bytes 3.. payload: at most TUNNEL_MAX_PAYLOAD (16384) bytes, so a whole
+#             frame (WebSocket message) is at most 3 + 16384 = 16387 bytes.
+#             Both sides (this module and the daemon's tunnel.c) use this
+#             limit; see docs/PROTOCOL.md.
 
 OP_OPEN = 0x01  # HA -> car: open TCP to 127.0.0.1:22
 OP_DATA = 0x02  # both ways
@@ -401,10 +422,28 @@ OP_OPEN_FAIL = 0x05  # car -> HA
 TUNNEL_OPS = frozenset({OP_OPEN, OP_DATA, OP_CLOSE, OP_OPEN_OK, OP_OPEN_FAIL})
 
 TUNNEL_MAX_CHANNELS = 4
-TUNNEL_MAX_PAYLOAD = 16 * 1024
+TUNNEL_MAX_PAYLOAD = 16 * 1024  # data bytes per frame, header not included
 TUNNEL_HEADER_LEN = 3
+TUNNEL_MAX_FRAME = TUNNEL_HEADER_LEN + TUNNEL_MAX_PAYLOAD
 TUNNEL_HIGH_WATER = 64 * 1024
 TUNNEL_OPEN_TTL = 120
+
+# Reason in the WebSocket close frame the daemon sends when it ends the tunnel
+# on purpose. After these the integration turns the tunnel switch off (the car
+# would not, or should not, reconnect); any other close keeps the request on
+# and the next push response offers tunnel_open again.
+TUNNEL_CLOSE_IDLE = "idle"
+TUNNEL_CLOSE_IGNITION_OFF = "ignition_off"
+TUNNEL_CLOSE_REQUESTED = "tunnel_close"
+TUNNEL_CLOSE_DISABLED = "disabled"
+TUNNEL_FINAL_CLOSE_REASONS = frozenset(
+    {
+        TUNNEL_CLOSE_IDLE,
+        TUNNEL_CLOSE_IGNITION_OFF,
+        TUNNEL_CLOSE_REQUESTED,
+        TUNNEL_CLOSE_DISABLED,
+    }
+)
 
 
 def encode_frame(op: int, channel: int, payload: bytes = b"") -> bytes:
@@ -422,7 +461,7 @@ def decode_frame(frame: bytes) -> tuple[int, int, bytes]:
     """Split a tunnel frame into (op, channel, payload); ValueError if bad."""
     if len(frame) < TUNNEL_HEADER_LEN:
         raise ValueError("frame too short")
-    if len(frame) > TUNNEL_HEADER_LEN + TUNNEL_MAX_PAYLOAD:
+    if len(frame) > TUNNEL_MAX_FRAME:
         raise ValueError("frame too large")
     op = frame[0]
     if op not in TUNNEL_OPS:

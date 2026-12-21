@@ -40,8 +40,13 @@ In the examples, `https://ha.example.com` stands for your Home Assistant's publi
 ```
 - `schema`: sent on `startup` (and whenever the map changes; the daemon sends it in every
   `startup`). `kind` ∈ `sensor | binary_sensor`. Optional keys: `state_class`, `icon`,
-  `entity_category` (`diagnostic`), `options` (for enums). Unknown ids in `sensors` without a
-  schema become plain sensors named after the id.
+  `entity_category` (`diagnostic`), `options` (for enums), `precision` (integer 0–6: decimals
+  shown for a numeric sensor; without it the integration uses 0 for km/m/mi/kPa and 1 for
+  km/h, mph, km/L, L/100km, mpg, °C/°F, bar, psi, else Home Assistant's default). Unknown ids
+  in `sensors` without a schema become plain sensors named after the id. The id `ignition`
+  gets no entity of its own: the built-in `binary_sensor.<car>_ignition` (from the
+  `ignition` field) already shows it. A startup push that no longer lists an id removes its
+  entity; an id that changes `kind` gets a new entity of the new kind (the old one is removed).
 - `ignition`: `true`, `false`, or `null` while the daemon has not seen the ignition signal yet
   (it is only sent by the car on change).
 - `sensors`: only changed values (full set on `startup` and `ignition_off`). Values: number,
@@ -49,7 +54,9 @@ In the examples, `https://ha.example.com` stands for your Home Assistant's publi
 - `location`: optional; omitted until GPS is wired.
 - `ack`/`results`: command ids the daemon has received/executed since the last push.
 - `seq` increases per request within a boot; `boot` increases per daemon start (persisted if
-  possible, else random). The integration ignores requests with an older (boot, seq).
+  possible, else random). The integration ignores requests with an older (boot, seq), except a
+  `startup` with a different boot, which it always accepts and then follows (a random boot may
+  be lower). A newly accepted boot is written to disk before the response is sent.
 
 ## Response body
 ```json
@@ -78,6 +85,34 @@ In the examples, `https://ha.example.com` stands for your Home Assistant's publi
 Goal: reach the MMI's sshd (127.0.0.1:22 on the unit) from the home LAN while the car is on LTE,
 without opening router ports. Everything rides on the existing HTTPS endpoint.
 
+### Wire contract (both sides must agree)
+- **Frame size**: one tunnel frame = one binary WebSocket message = `op(1) | channel(2) | data`.
+  At most **16384 data bytes** per frame (`TUNNEL_MAX_PAYLOAD` in `protocol.py`,
+  `TUNNEL_MAX_DATA` in the daemon), so a whole frame is at most **16387 bytes**
+  (`TUNNEL_MAX_FRAME`). Both sides send frames up to that size and must accept them; a larger
+  message is a protocol error (Home Assistant rejects it via `max_msg_size`, the daemon via its
+  WebSocket decoder limit). Messages are not fragmented.
+- **Close by the car**: when the daemon ends the tunnel on purpose it sends a WebSocket close
+  frame with code **1000** and one of these UTF-8 reason strings:
+
+  | reason | daemon cause | Home Assistant |
+  |---|---|---|
+  | `idle` | no channel traffic for `tunnel_idle_s` | switch **off** |
+  | `ignition_off` | ignition switched off | switch **off** |
+  | `tunnel_close` | executed a `tunnel_close` command | switch **off** (already off) |
+  | `disabled` | `enabled=0` or `tunnel_allowed=0` in settings.conf | switch **off** |
+  | anything else, empty, or no close frame (e.g. `shutdown`, `no_response`, `error`, network loss) | | switch stays **on**: the next push response offers `tunnel_open` again |
+
+  "Switch off" = the request ends (`ha_mmi_tunnel` events `cancelled` and `disconnected` carry
+  the reason); a new session needs the switch again. Reasons are at most 64 bytes.
+- **Close by Home Assistant**: close code 1000 with the reason `switch`, `idle`, `ignition_off`,
+  `unload`, `replaced` or `listen_failed` (informational; the daemon only logs it). 1011 with
+  `listener failed` when the LAN listener cannot be bound.
+- **Buffering in Home Assistant**: data from the car towards a LAN client is queued per channel
+  (at most 1 MiB) and written by the channel's own task; a client that falls further behind, or
+  does not take data for 20 s, loses its channel (`client_stalled`, CLOSE sent to the car). The
+  WebSocket and the other channels are not affected.
+
 1. Home Assistant exposes a `switch.<car>_ssh_tunnel` (default off, never restored as on after
    a restart).
 2. While the switch is on, every push response includes the command
@@ -90,15 +125,18 @@ without opening router ports. Everything rides on the existing HTTPS endpoint.
 4. Multiplexing (binary frames): first byte = op, next 2 bytes = channel id (big endian),
    rest = payload. ops: 0x01 OPEN (HA→car: open a TCP connection to 127.0.0.1:22),
    0x02 DATA (both ways), 0x03 CLOSE (both ways), 0x04 OPEN_OK (car→HA), 0x05 OPEN_FAIL (car→HA).
-   At most 4 channels, frame payload ≤ 16 KB, flow control by TCP backpressure (stop reading
-   a socket while the WebSocket send buffer is above 64 KB).
+   At most 4 channels, ≤ 16384 data bytes per frame (see the wire contract above), flow control
+   by TCP backpressure on the car side (stop reading a socket while the WebSocket send buffer is
+   above 64 KB) and a bounded per-channel queue on the Home Assistant side.
 5. Home Assistant side: while a car WebSocket is connected, the integration listens on
    `<tunnel_bind>:<tunnel_port>` (options; default `0.0.0.0:2223`). **This listener must stay
    reachable from the LAN only** (firewall it, never forward it on the router, never proxy it).
    Each accepted TCP client → OPEN on a new channel; bytes are relayed.
 6. Teardown: switch off, `ignition_off`, WebSocket error, or 10 min without channel traffic
    (configurable) → the WebSocket is closed and the Home Assistant listener stops. The daemon
-   never reconnects the tunnel after ignition off.
+   never reconnects the tunnel after ignition off. Changing `tunnel_bind`/`tunnel_port` in the
+   options moves a running listener at once (open sessions stay up); the tunnel binary sensor's
+   `listen` attribute shows the address actually bound.
 7. Reverse proxy: the `/api/` location must pass WebSocket upgrades (Home Assistant's own
    `/api/websocket` needs that anyway).
 8. Security: only the car token can open the car side; the LAN listener only forwards to the

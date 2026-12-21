@@ -22,7 +22,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import dt as dt_util
 
 from .car import KEY_LAST_SEEN, AudiCar, AudiMmiConfigEntry
-from .entity import AudiMmiEntity, async_setup_dynamic
+from .entity import AudiMmiDataEntity, AudiMmiEntity, async_setup_dynamic
 from .protocol import KIND_SENSOR, SchemaItem
 
 _LOGGER = logging.getLogger(__name__)
@@ -62,6 +62,37 @@ class SensorDesc:
     entity_category: EntityCategory | None
     numeric: bool
     problems: list[str]
+    precision: int | None = None
+
+
+# Default display precision (decimals) by unit, for numeric sensors whose
+# schema has no "precision": whole km/m/miles, one decimal for speeds,
+# consumption, temperatures and pressures. Other units: Home Assistant's own
+# default (the value as sent).
+_PRECISION_BY_UNIT: dict[str, int] = {
+    "km": 0,
+    "m": 0,
+    "mi": 0,
+    "km/h": 1,
+    "mph": 1,
+    "m/s": 1,
+    "km/l": 1,
+    "l/100km": 1,
+    "mpg": 1,
+    "kwh/100km": 1,
+    "°c": 1,
+    "°f": 1,
+    "bar": 1,
+    "psi": 1,
+    "kpa": 0,
+}
+
+
+def default_precision(unit: str | None) -> int | None:
+    """Display precision suggested by the unit, or None."""
+    if unit is None:
+        return None
+    return _PRECISION_BY_UNIT.get(unit.strip().lower())
 
 
 def resolve_sensor_description(item: SchemaItem) -> SensorDesc:
@@ -130,6 +161,11 @@ def resolve_sensor_description(item: SchemaItem) -> SensorDesc:
     numeric = device_class not in NON_NUMERIC_DEVICE_CLASSES and (
         device_class is not None or state_class is not None or unit is not None
     )
+    precision: int | None = None
+    if numeric:
+        precision = item.precision if item.precision is not None else default_precision(unit)
+    elif item.precision is not None:
+        problems.append("precision ignored: not a numeric sensor")
     return SensorDesc(
         name=item.name or default_name(item.id),
         device_class=device_class,
@@ -140,6 +176,7 @@ def resolve_sensor_description(item: SchemaItem) -> SensorDesc:
         entity_category=entity_category,
         numeric=numeric,
         problems=problems,
+        precision=precision,
     )
 
 
@@ -202,8 +239,10 @@ async def async_setup_entry(
     async_setup_dynamic(hass, entry, KIND_SENSOR, AudiMmiDataSensor, async_add_entities)
 
 
-class AudiMmiDataSensor(AudiMmiEntity, SensorEntity):
+class AudiMmiDataSensor(AudiMmiDataEntity, SensorEntity):
     """A sensor described by the car's schema."""
+
+    _kind = KIND_SENSOR
 
     def __init__(self, car: AudiCar, sensor_id: str) -> None:
         """Initialise from a schema id."""
@@ -224,6 +263,7 @@ class AudiMmiDataSensor(AudiMmiEntity, SensorEntity):
         self._attr_state_class = desc.state_class
         self._attr_native_unit_of_measurement = desc.unit
         self._attr_options = desc.options
+        self._attr_suggested_display_precision = desc.precision
         self._attr_icon = desc.icon
         self._attr_entity_category = desc.entity_category
         if desc.problems and tuple(desc.problems) != self._reported:

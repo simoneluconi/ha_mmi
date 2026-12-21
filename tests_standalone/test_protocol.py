@@ -220,6 +220,23 @@ def test_queue_ttl_cap_and_persistence() -> None:
         raise AssertionError("bad type accepted")
 
 
+def test_schema_precision() -> None:
+    item = protocol.SchemaItem.from_dict({"id": "x", "precision": 2})
+    assert item.precision == 2 and item.as_dict()["precision"] == 2
+    for bad in (-1, 7, 1.5, True, "2"):
+        assert protocol.SchemaItem.from_dict({"id": "x", "precision": bad}).precision is None
+    assert protocol.SchemaItem.from_dict({"id": "x"}).precision is None
+
+
+def test_tunnel_frame_contract() -> None:
+    # 16 KB of DATA per frame, 3 header bytes on top (daemon: TUNNEL_MAX_FRAME).
+    assert protocol.TUNNEL_MAX_PAYLOAD == 16384
+    assert protocol.TUNNEL_MAX_FRAME == 16387
+    assert protocol.TUNNEL_FINAL_CLOSE_REASONS == {
+        "idle", "ignition_off", "tunnel_close", "disabled"
+    }
+
+
 def test_fixtures_have_no_vin() -> None:
     import re
 
