@@ -1,0 +1,1097 @@
+/*
+ * hamib: Audi MHI2 -> Home Assistant (audi_mmi integration) bridge.
+ *
+ *   hamib [-c CONFIG] [run]        daemon (default)
+ *   hamib [-c CONFIG] status       print the status file
+ *   hamib [-c CONFIG] enable       set enabled=1 in the settings file
+ *   hamib [-c CONFIG] disable      set enabled=0 in the settings file
+ *   hamib [-c CONFIG] check        one test push, print the HTTP result (network!)
+ *   hamib [-c CONFIG] [-m MAP] parse FILE   offline: run a capture through the map
+ *   hamib [-c CONFIG] record [DIR|--stop]   raw tracer recorder for test drives
+ *   hamib --version
+ *
+ * Power rules: no wake locks, no power-manager calls. On ignition-off one final
+ * push within final_timeout_s, then no network until ignition is on again.
+ */
+#include "car.h"
+#include "conf.h"
+#include "http.h"
+#include "log.h"
+#include "map.h"
+#include "net.h"
+#include "record.h"
+#include "tunnel.h"
+#include "util.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+extern const char hamib_ca_pem[];
+extern const size_t hamib_ca_pem_len;
+
+#define LBUF 16384
+#define BODY_MAX (64 * 1024)
+#define RESP_MAX (32 * 1024)
+
+enum { ST_OK, ST_OFFLINE, ST_DISABLED, ST_AUTH, ST_ERROR };
+static const char *const k_state[] = {"ok", "offline", "disabled", "auth_error", "error"};
+
+struct app {
+    struct conf conf;
+    struct settings set;
+    struct map map;
+    struct car car;
+    struct net *net;
+    char *ca_buf;
+    struct tunnel *tun;
+    int tun_open_req, tun_close_req, tun_connecting;
+    int64_t tun_refused_until;  /* ignore tunnel_open until then (after a refusal/failure) */
+    char tun_refused_why[64];
+    char tun_open_id[CMD_ID_MAX], tun_close_id[CMD_ID_MAX];
+
+    int dsi_fd;
+    char lbuf[LBUF];
+    size_t llen;
+    int ldiscard;
+    int64_t dsi_next_try;
+    int dsi_backoff_s;
+
+    struct tls_conn *conn;     /* kept-alive HTTPS connection (ignition on only) */
+    int64_t conn_last_use;
+    int64_t last_line_ms;      /* last line from the DSI stream (ignition_unknown=infer) */
+    int64_t dsi_connected_at;
+    int64_t off_confirm_at;    /* unconfirmed ignition-off (startup grace), 0 = none */
+    int ever_on;               /* the ignition was on at some point in this boot */
+    int last_net_rc;           /* NET_ERR_* of the last failed push */
+    int64_t final_next_try;    /* final push: next attempt (network retries) */
+    int final_attempts;
+    int64_t final_retry_until; /* final push: give up and park after this */
+
+    int64_t next_push_at;      /* regular interval: slow changes, heartbeat base */
+    int64_t hold_until;        /* first_push_delay after start / ignition on */
+    int64_t fast_due;          /* coalesced push for fast changes, 0 = none */
+    int64_t last_push_try;
+    int64_t backoff_until;
+    int net_backoff_s;
+    int parked;
+    int final_pending;
+    int64_t final_deadline;
+    int ign_on_pending;
+    int64_t *cur_deadline;
+
+    int state;
+    unsigned last_ok_s;
+    char last_error[160];
+    int status_dirty;
+    int64_t status_written;
+    int64_t next_settings_check;
+    int64_t next_state_save;
+
+    char body[BODY_MAX];
+    char resp[RESP_MAX];
+};
+
+static volatile sig_atomic_t g_stop;
+
+static void on_signal(int sig)
+{
+    (void)sig;
+    g_stop = 1;
+    net_abort();
+}
+
+/* ---------------- status file ---------------- */
+
+static int effective_interval(const struct app *a)
+{
+    if (a->set.interval_s > 0)
+        return a->set.interval_s;
+    if (a->car.interval_s_server > 0)
+        return a->car.interval_s_server;
+    return a->conf.interval_s;
+}
+
+static void set_state(struct app *a, int st, const char *err)
+{
+    if (a->state != st)
+        a->status_dirty = 1;
+    a->state = st;
+    if (err && strcmp(err, a->last_error) != 0) {
+        scopy(a->last_error, sizeof a->last_error, err, (size_t)-1);
+        sanitize(a->last_error);
+        a->status_dirty = 1;
+    }
+}
+
+static void status_write(struct app *a, int force)
+{
+    char buf[1024];
+    int n;
+    int64_t now = now_ms();
+    if (!a->conf.status_path[0] || (!a->status_dirty && !force))
+        return;
+    if (!force && now - a->status_written < 2000)
+        return;
+    n = snprintf(buf, sizeof buf,
+                 "state=%s\nlast_push_ok=%u\nlast_error=%s\npending_cmds=%d\nignition=%d\n"
+                 "version=%s\nenabled=%d\nsend_location=%d\nshow_popups=%d\ninterval_s=%d\n"
+                 "parked=%d\ndsi_connected=%d\nboot=%u\nseq=%u\nuptime=%u\ntunnel=%s\n"
+                 "tunnel_allowed=%d\nignition_known=%d\nconnection=%s\n",
+                 k_state[a->state], a->last_ok_s, a->last_error, a->car.nres,
+                 a->car.ignition == 1, HAMIB_VERSION, a->set.enabled, a->set.send_location,
+                 a->set.show_popups, effective_interval(a), a->parked, a->dsi_fd >= 0,
+                 a->car.boot, a->car.seq, uptime_s(),
+                 a->tun_connecting ? "connecting" : tunnel_state_name(a->tun), a->set.tunnel_allowed,
+                 a->car.ignition >= 0, a->conn ? "kept" : "none");
+    if (n > 0 && write_file_atomic(a->conf.status_path, buf, (size_t)n) == 0) {
+        a->status_dirty = 0;
+        a->status_written = now;
+    }
+}
+
+/* ---------------- DSI stream ---------------- */
+
+static void dsi_close(struct app *a)
+{
+    if (a->dsi_fd >= 0) {
+        close(a->dsi_fd);
+        a->dsi_fd = -1;
+        a->status_dirty = 1;
+    }
+    a->llen = 0;
+    a->ldiscard = 0;
+}
+
+static void dsi_schedule_retry(struct app *a)
+{
+    a->dsi_backoff_s = a->dsi_backoff_s ? a->dsi_backoff_s * 2 : 1;
+    if (a->dsi_backoff_s > 60)
+        a->dsi_backoff_s = 60;
+    a->dsi_next_try = now_ms() + (int64_t)a->dsi_backoff_s * 1000;
+}
+
+static void dsi_connect(struct app *a)
+{
+    struct sockaddr_in sin;
+    int fd = socket(AF_INET, SOCK_STREAM, 0), fl;
+    if (fd < 0) {
+        dsi_schedule_retry(a);
+        return;
+    }
+    memset(&sin, 0, sizeof sin);
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons((unsigned short)a->conf.dsi_port);
+    if (inet_pton(AF_INET, a->conf.dsi_host, &sin.sin_addr) != 1 ||
+        connect(fd, (struct sockaddr *)&sin, sizeof sin) != 0) {
+        LOGD("DSI %s:%d: %s", a->conf.dsi_host, a->conf.dsi_port, strerror(errno));
+        close(fd);
+        dsi_schedule_retry(a);
+        if (a->dsi_backoff_s == 60)
+            LOGW("DSI stream %s:%d unavailable, retrying every 60 s", a->conf.dsi_host, a->conf.dsi_port);
+        return;
+    }
+    fl = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    a->dsi_fd = fd;
+    a->dsi_connected_at = now_ms();
+    a->status_dirty = 1;
+    LOGI("DSI stream connected (%s:%d)", a->conf.dsi_host, a->conf.dsi_port);
+}
+
+/* A confirmed switch-off: close the tunnel, schedule the one final push. */
+static void ignition_off_now(struct app *a)
+{
+    int64_t now = now_ms();
+    a->status_dirty = 1;
+    if (tunnel_state(a->tun) != TUN_OFF)
+        tunnel_close(a->tun, "ignition off");
+    if (a->parked || a->final_pending)
+        return;
+    a->final_pending = 1;
+    a->final_deadline = now + (int64_t)a->conf.final_timeout_s * 1000;
+    a->final_next_try = now;
+    a->final_attempts = 0;
+    /* network retries (DNS/connect, e.g. LTE not up yet right after boot): until
+     * max(final_timeout_s, 60 s) after the switch-off, never more than 90 s */
+    a->final_retry_until = now + (a->conf.final_timeout_s > 60 ? a->conf.final_timeout_s : 60) * 1000LL;
+    if (a->final_retry_until > now + 90000)
+        a->final_retry_until = now + 90000;
+    if (a->cur_deadline && *a->cur_deadline > a->final_deadline)
+        *a->cur_deadline = a->final_deadline; /* a push is running: pull its deadline in */
+    LOGI("ignition off: final push within %d s", a->conf.final_timeout_s);
+}
+
+/* prev = ignition state before this update (-1 unknown). */
+static void on_ignition(struct app *a, int prev)
+{
+    int64_t now = now_ms();
+    a->status_dirty = 1;
+    if (a->car.ignition == 0) {
+        /* Startup grace: an "off" as the very first value, or right after (re)connecting to
+         * the stream, may be an initial/stale notification (seen on the car: off, then on
+         * 0.4 s later). It only counts if it is still off after ignition_grace_ms. */
+        if (a->conf.ignition_grace_ms > 0 &&
+            (prev < 0 || now - a->dsi_connected_at < a->conf.ignition_grace_ms)) {
+            if (!a->off_confirm_at) {
+                a->off_confirm_at = now + a->conf.ignition_grace_ms;
+                LOGI("ignition off %s: waiting %d ms for confirmation",
+                     prev < 0 ? "as the first value" : "right after connecting",
+                     a->conf.ignition_grace_ms);
+            }
+            return;
+        }
+        ignition_off_now(a);
+    } else {
+        if (a->off_confirm_at) {
+            LOGI("ignition on again within the grace window: the off is ignored");
+            a->off_confirm_at = 0;
+        }
+        LOGI("ignition on%s", a->parked ? ": leaving parked mode" : "");
+        a->ever_on = 1;
+        a->tun_refused_until = 0; /* a refusal for "ignition off" no longer applies */
+        if (a->parked || a->final_pending) {
+            a->parked = 0;
+            a->final_pending = 0;
+        }
+        a->ign_on_pending = 1;
+        a->hold_until = now + (int64_t)a->conf.first_push_delay_s * 1000;
+        if (a->state != ST_AUTH) { /* a new drive: forget network backoff, keep the 401 pause */
+            a->backoff_until = 0;
+            a->net_backoff_s = 0;
+        }
+    }
+}
+
+static void handle_line(struct app *a, const char *line, size_t len)
+{
+    int prev = a->car.ignition;
+    int64_t now = now_ms();
+    int f;
+    a->car.now_ms = now; /* clock for hold:<ms> */
+    f = car_line(&a->car, line, len);
+    if (len)
+        a->last_line_ms = now;
+    /* event-driven: the first fast change opens a coalescing window; later changes ride along */
+    if ((f & CAR_FAST) && !a->fast_due)
+        a->fast_due = now + a->conf.coalesce_ms;
+    if (f & CAR_IGNITION) {
+        /* diagnosis aid: which tracer line flipped the ignition (the trigger is ClampSignal) */
+        LOGI("ignition %d -> %d from: %.*s", prev, a->car.ignition, (int)(len > 200 ? 200 : len), line);
+        on_ignition(a, prev);
+    }
+}
+
+/* Read what is available (bounded per call), split into lines. */
+static void dsi_read(struct app *a)
+{
+    int rounds;
+    for (rounds = 0; rounds < 16 && a->dsi_fd >= 0; rounds++) {
+        ssize_t r = read(a->dsi_fd, a->lbuf + a->llen, sizeof a->lbuf - a->llen);
+        size_t start = 0, i;
+        if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+            LOGW("DSI stream closed");
+            dsi_close(a);
+            a->dsi_backoff_s = 0;
+            dsi_schedule_retry(a);
+            return;
+        }
+        if (r < 0)
+            return;
+        a->dsi_backoff_s = 0;
+        for (i = a->llen; i < a->llen + (size_t)r; i++) {
+            if (a->lbuf[i] != '\n')
+                continue;
+            if (!a->ldiscard) {
+                size_t n = i - start;
+                if (n && a->lbuf[start + n - 1] == '\r')
+                    n--;
+                handle_line(a, a->lbuf + start, n);
+            }
+            a->ldiscard = 0;
+            start = i + 1;
+        }
+        a->llen += (size_t)r;
+        if (start) {
+            memmove(a->lbuf, a->lbuf + start, a->llen - start);
+            a->llen -= start;
+        }
+        if (a->llen == sizeof a->lbuf) { /* over-long line: drop it */
+            a->llen = 0;
+            a->ldiscard = 1;
+        }
+        if ((size_t)r < 4096)
+            return;
+    }
+}
+
+static void pump(void *ctx)
+{
+    dsi_read(ctx);
+}
+
+/* ---------------- push ---------------- */
+
+enum { PUSH_OK = 0, PUSH_AUTH = 1, PUSH_HTTP = 2, PUSH_NET = 3, PUSH_BUILD = 4 };
+
+static int do_push(struct app *a, const char *event, int full, int64_t *deadline)
+{
+    static struct push_snap snap;
+    char head[1024];
+    struct http_resp r;
+    int len, hlen, rc, n, keep, reused = a->conn != NULL;
+    int64_t t0 = now_ms();
+
+    /* ignition_unknown=infer: report "on" while the stream is alive and the sensor unseen */
+    a->car.ignition_assume_on = a->conf.ignition_infer && a->last_line_ms &&
+                                t0 - a->last_line_ms < 60000;
+    /* keep the connection only while driving; the ignition-off push always closes it */
+    keep = a->conf.keepalive && a->car.ignition != 0 && strcmp(event, "ignition_off") != 0;
+    len = car_build_push(&a->car, event, full, a->set.send_location, uptime_s(), a->body,
+                         sizeof a->body, &snap);
+    if (len < 0) {
+        LOGE("push body larger than %d bytes", BODY_MAX);
+        set_state(a, ST_ERROR, "push body too large");
+        return PUSH_BUILD;
+    }
+    if (a->conf.dry_run) {
+        LOGI("dry-run %s: %.900s", event, a->body);
+        car_push_ok(&a->car, &snap);
+        set_state(a, ST_OK, "");
+        a->last_ok_s = uptime_s();
+        return PUSH_OK;
+    }
+    hlen = http_request_head(head, sizeof head, a->conf.host, a->conf.port, a->conf.path,
+                             a->conf.car_token, (size_t)len, keep);
+    if (hlen < 0)
+        return PUSH_BUILD;
+    a->cur_deadline = deadline;
+    rc = net_request(a->net, &a->conn, keep, head, (size_t)hlen, a->body, (size_t)len, deadline,
+                     a->resp, sizeof a->resp, &r);
+    a->cur_deadline = NULL;
+    a->conn_last_use = now_ms();
+    if (!a->conn != !reused)
+        a->status_dirty = 1;
+    if (rc != NET_OK) {
+        char e[200];
+        snprintf(e, sizeof e, "%s", net_error(a->net));
+        LOGW("push %s (seq %u) failed: %s", event, a->car.seq, e);
+        set_state(a, (rc == NET_ERR_TLS || rc == NET_ERR_PIN) ? ST_ERROR : ST_OFFLINE, e);
+        a->last_net_rc = rc;
+        return PUSH_NET;
+    }
+    if (r.status == 401 || r.status == 403) {
+        char e[80];
+        snprintf(e, sizeof e, "HTTP %d: car_token rejected", r.status);
+        LOGE("push %s: %s; pausing pushes for 10 min", event, e);
+        set_state(a, ST_AUTH, e);
+        net_close(a->conn);
+        a->conn = NULL;
+        return PUSH_AUTH;
+    }
+    if (r.status < 200 || r.status > 299) {
+        char e[200];
+        snprintf(e, sizeof e, "HTTP %d: %.120s", r.status, a->resp + r.body_off);
+        sanitize(e);
+        LOGW("push %s failed: %s", event, e);
+        set_state(a, ST_ERROR, e);
+        return PUSH_HTTP;
+    }
+    car_push_ok(&a->car, &snap);
+    n = car_handle_response(&a->car, a->resp + r.body_off, r.body_len, uptime_s());
+    if (n < 0)
+        LOGW("push %s: response is not valid JSON", event);
+    LOGI("push %s seq %u ok (%d bytes, %lld ms, %s connection)%s", event, a->car.seq, len,
+         (long long)(now_ms() - t0), reused && a->conn ? "kept" : "new", n > 0 ? ", new commands" : "");
+    a->last_ok_s = uptime_s();
+    set_state(a, ST_OK, "");
+    a->status_dirty = 1;
+    return PUSH_OK;
+}
+
+static void after_push(struct app *a, int rc)
+{
+    int64_t now = now_ms();
+    if (rc == PUSH_OK) {
+        a->net_backoff_s = 0;
+        a->backoff_until = 0;
+    } else if (rc == PUSH_AUTH) {
+        a->backoff_until = now + 600 * 1000;
+    } else {
+        a->net_backoff_s = a->net_backoff_s ? a->net_backoff_s * 2 : 15;
+        if (a->net_backoff_s > 300)
+            a->net_backoff_s = 300;
+        a->backoff_until = now + (int64_t)a->net_backoff_s * 1000;
+    }
+}
+
+/* ---------------- tunnel commands ---------------- */
+
+static int cmd_hook(void *ctx, const char *id, const char *type)
+{
+    struct app *a = ctx;
+    if (strcmp(type, "tunnel_open") == 0) {
+        if (a->tun_refused_until && now_ms() < a->tun_refused_until) {
+            /* refused/failed less than 60 s ago: no new attempt; the ack rides on the next
+             * normal push (results never trigger a push by themselves) */
+            LOGD("tunnel_open %s ignored (refused recently: %s)", id, a->tun_refused_why);
+            car_add_result(&a->car, id, 0, a->tun_refused_why);
+            return 0;
+        }
+        if (a->tun_open_req && strcmp(a->tun_open_id, id) != 0)
+            car_add_result(&a->car, a->tun_open_id, 0, "superseded");
+        scopy(a->tun_open_id, sizeof a->tun_open_id, id, (size_t)-1);
+        a->tun_open_req = 1;
+        return 0;
+    }
+    if (strcmp(type, "tunnel_close") == 0) {
+        if (a->tun_close_req && strcmp(a->tun_close_id, id) != 0)
+            car_add_result(&a->car, a->tun_close_id, 1, "");
+        scopy(a->tun_close_id, sizeof a->tun_close_id, id, (size_t)-1);
+        a->tun_close_req = 1;
+        return 0;
+    }
+    return -1;
+}
+
+/* A real tunnel state change: deliver the ack promptly (plain refusals wait for a push). */
+static void tunnel_changed(struct app *a)
+{
+    if (!a->fast_due)
+        a->fast_due = now_ms() + a->conf.coalesce_ms;
+    a->status_dirty = 1;
+}
+
+static void tunnel_refused(struct app *a, const char *why)
+{
+    LOGI("tunnel_open refused: %s (further tunnel_open ignored for 60 s)", why);
+    car_add_result(&a->car, a->tun_open_id, 0, why);
+    scopy(a->tun_refused_why, sizeof a->tun_refused_why, why, (size_t)-1);
+    a->tun_refused_until = now_ms() + 60000;
+}
+
+static void tunnel_requests(struct app *a)
+{
+    int64_t now = now_ms();
+    if (a->tun_close_req) {
+        int was_on = tunnel_state(a->tun) != TUN_OFF;
+        a->tun_close_req = 0;
+        LOGI("tunnel_close %s", a->tun_close_id);
+        tunnel_close(a->tun, "closed by HA");
+        car_add_result(&a->car, a->tun_close_id, 1, "");
+        a->tun_refused_until = 0; /* the switch was cycled: a new open may follow */
+        if (was_on)
+            tunnel_changed(a);
+    }
+    if (a->tun_open_req) {
+        const char *why = NULL;
+        a->tun_open_req = 0;
+        LOGI("tunnel_open %s", a->tun_open_id);
+        if (!a->tun)
+            why = "tunnel not available";
+        else if (!a->set.enabled)
+            why = "disabled";
+        else if (!a->set.tunnel_allowed)
+            why = "tunnel_allowed=0";
+        else if (a->car.ignition == 0 || a->parked || a->final_pending)
+            why = "ignition off"; /* only a definite off refuses */
+        else if (a->car.ignition < 0 && !(a->last_line_ms && now - a->last_line_ms < 60000))
+            why = "ignition unknown and no data from the car";
+        if (why) {
+            tunnel_refused(a, why);
+        } else if (tunnel_state(a->tun) == TUN_UP) {
+            car_add_result(&a->car, a->tun_open_id, 1, "already up");
+        } else {
+            char err[200] = "";
+            int64_t dl = now + (int64_t)a->conf.tunnel_open_timeout_s * 1000;
+            int rc;
+            if (a->car.ignition < 0)
+                LOGI("tunnel_open with the ignition unknown (stream alive): allowed");
+            a->tun_connecting = 1;
+            status_write(a, 1);
+            rc = tunnel_open(a->tun, &dl, err, sizeof err);
+            a->tun_connecting = 0;
+            if (rc == 0) {
+                car_add_result(&a->car, a->tun_open_id, 1, "");
+                a->tun_refused_until = 0;
+                tunnel_changed(a);
+            } else {
+                tunnel_refused(a, err);
+            }
+        }
+        a->status_dirty = 1;
+    }
+}
+
+static void save_state(struct app *a)
+{
+    if (a->conf.state_path[0] && car_state_save(&a->car, a->conf.state_path))
+        LOGW("cannot write state file %s", a->conf.state_path);
+    a->next_state_save = now_ms() + (int64_t)a->conf.state_save_s * 1000;
+}
+
+static unsigned random_boot(void)
+{
+    unsigned v = 0;
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd >= 0) {
+        if (read(fd, &v, sizeof v) != (ssize_t)sizeof v)
+            v = 0;
+        close(fd);
+    }
+    if (!v)
+        v = (unsigned)now_ms() ^ ((unsigned)getpid() << 16);
+    return (v & 0x3fffffffu) | 1u;
+}
+
+/* ---------------- setup ---------------- */
+
+static int load_common(struct app *a, const char *cfg, int need_conf)
+{
+    char err[300];
+    conf_defaults(&a->conf);
+    if (access(cfg, R_OK) == 0) {
+        if (conf_load(&a->conf, cfg, err, sizeof err)) {
+            fprintf(stderr, "hamib: %s\n", err);
+            return -1;
+        }
+    } else if (need_conf) {
+        fprintf(stderr, "hamib: cannot read config %s\n", cfg);
+        return -1;
+    }
+    return 0;
+}
+
+static int setup_net(struct app *a)
+{
+    struct net_opts o;
+    char err[300];
+    memset(&o, 0, sizeof o);
+    o.host = a->conf.host;
+    o.port = a->conf.port;
+    o.server_ip = a->conf.server_ip;
+    o.pins = (const unsigned char(*)[32])a->conf.pins;
+    o.npins = a->conf.npins;
+    o.dns_ttl_s = a->conf.dns_ttl_s;
+    o.dns_server = a->conf.dns_server;
+    if (a->conf.ca_file[0]) {
+        size_t len;
+        a->ca_buf = read_file(a->conf.ca_file, 256 * 1024, &len);
+        if (!a->ca_buf) {
+            LOGE("cannot read ca_file %s", a->conf.ca_file);
+            return -1;
+        }
+        o.ca_pem = a->ca_buf;
+        o.ca_len = len + 1;
+    } else {
+        o.ca_pem = hamib_ca_pem;
+        o.ca_len = hamib_ca_pem_len;
+    }
+    if (net_new(&a->net, &o, err, sizeof err)) {
+        LOGE("TLS init: %s", err);
+        return -1;
+    }
+    net_set_pump(a->net, &a->dsi_fd, pump, a);
+    {
+        struct tunnel_cfg tc;
+        memset(&tc, 0, sizeof tc);
+        tc.host = a->conf.host;
+        tc.port = a->conf.port;
+        tc.path = a->conf.tunnel_path;
+        tc.token = a->conf.car_token;
+        tc.target_port = a->conf.tunnel_target_port;
+        tc.idle_s = a->conf.tunnel_idle_s;
+        tc.ping_s = 30;
+        a->tun = tunnel_new(a->net, &tc);
+    }
+    return 0;
+}
+
+static int setup_run(struct app *a, const char *cfg)
+{
+    char err[300];
+    if (load_common(a, cfg, 1))
+        return -1;
+    if (conf_finish(&a->conf, err, sizeof err)) {
+        fprintf(stderr, "hamib: %s\n", err);
+        return -1;
+    }
+    log_open(a->conf.log_path, a->conf.log_max, a->conf.log_level);
+    if (map_load(&a->map, a->conf.map_path, a->conf.ignition_sensor, err, sizeof err)) {
+        LOGE("%s", err);
+        fprintf(stderr, "hamib: %s\n", err);
+        return -1;
+    }
+    car_init(&a->car, &a->map);
+    a->car.cmd_hook = cmd_hook;
+    a->car.cmd_ctx = a;
+    scopy(a->car.car_id, sizeof a->car.car_id, a->conf.car_id, (size_t)-1);
+    scopy(a->car.messages_path, sizeof a->car.messages_path, a->conf.messages_path, (size_t)-1);
+    a->car.messages_keep = a->conf.messages_keep;
+    if (a->map.ign < 0)
+        LOGW("map has no ignition sensor: no final push on ignition-off, no tunnel");
+    else
+        LOGI("ignition trigger: sensor '%s'", a->map.s[a->map.ign].id);
+    if (a->conf.state_path[0] && car_state_load(&a->car, a->conf.state_path) == 0)
+        a->car.boot++;
+    else
+        a->car.boot = random_boot();
+    if (a->conf.state_path[0])
+        save_state(a); /* persist the boot counter now */
+    settings_defaults(&a->set);
+    settings_check(&a->set, a->conf.settings_path);
+    if (!a->conf.dry_run && setup_net(a))
+        return -1;
+    return 0;
+}
+
+/* ---------------- daemon ---------------- */
+
+#define NEVER INT64_MAX
+
+/* When should the next push start? NEVER if nothing is due.
+ *  - startup / ignition_on: after first_push_delay_s (hold_until);
+ *  - fast changes (non-@slow sensors, command results): at the end of the coalescing window;
+ *  - slow changes and location: at the regular interval;
+ *  - heartbeat: heartbeat_s after the last push.
+ * Always at least min_gap_ms after the previous push start, after hold_until and after any
+ * network/401 backoff. Never while parked. */
+static int64_t push_time(struct app *a)
+{
+    int64_t t = NEVER, gate;
+    if (a->parked || a->final_pending) /* the final push has its own schedule */
+        return NEVER;
+    if (!a->car.startup_done || a->ign_on_pending)
+        t = a->hold_until;
+    if (a->fast_due && a->fast_due < t)
+        t = a->fast_due;
+    if (a->next_push_at < t && car_has_changes(&a->car, a->set.send_location))
+        t = a->next_push_at;
+    if (a->conf.heartbeat_s > 0) {
+        int64_t hb = a->last_push_try + (int64_t)a->conf.heartbeat_s * 1000;
+        if (hb < t)
+            t = hb;
+    }
+    if (t == NEVER)
+        return NEVER;
+    gate = a->last_push_try + a->conf.min_gap_ms;
+    if (a->hold_until > gate)
+        gate = a->hold_until;
+    if (a->backoff_until > gate)
+        gate = a->backoff_until;
+    return t > gate ? t : gate;
+}
+
+static int run(struct app *a)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_signal;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+    sa.sa_handler = SIG_IGN;
+    sigaction(SIGPIPE, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
+
+    a->dsi_fd = -1;
+    a->state = ST_OFFLINE;
+    scopy(a->last_error, sizeof a->last_error, "no push yet", (size_t)-1);
+    a->hold_until = a->next_push_at = now_ms() + (int64_t)a->conf.first_push_delay_s * 1000;
+    a->status_dirty = 1;
+    LOGI("hamib %s started: %d sensors, boot %u, push to %s:%s%s%s", HAMIB_VERSION, a->map.n,
+         a->car.boot, a->conf.host, a->conf.port, a->conf.dry_run ? " (dry run)" : "",
+         a->set.enabled ? "" : " (disabled by settings)");
+
+    while (!g_stop) {
+        int64_t now = now_ms(), wake;
+        int timeout;
+        struct pollfd pf[8];
+
+        if (now >= a->next_settings_check) {
+            int was = a->set.enabled;
+            if (settings_check(&a->set, a->conf.settings_path)) {
+                LOGI("settings: enabled=%d send_location=%d interval_s=%d show_popups=%d tunnel_allowed=%d",
+                     a->set.enabled, a->set.send_location, a->set.interval_s, a->set.show_popups,
+                     a->set.tunnel_allowed);
+                a->status_dirty = 1;
+                if (!a->set.enabled || !a->set.tunnel_allowed)
+                    tunnel_close(a->tun, "disabled by settings");
+                if (was && !a->set.enabled) {
+                    dsi_close(a);
+                    a->final_pending = 0;
+                    net_close(a->conn);
+                    a->conn = NULL;
+                } else if (!was && a->set.enabled) {
+                    a->dsi_next_try = 0;
+                    a->dsi_backoff_s = 0;
+                    a->hold_until = now + (int64_t)a->conf.first_push_delay_s * 1000;
+                }
+            }
+            a->next_settings_check = now + 1000;
+        }
+
+        if (!a->set.enabled) {
+            set_state(a, ST_DISABLED, "disabled by settings");
+            status_write(a, 0);
+            poll(NULL, 0, 1000);
+            continue;
+        }
+        if (a->state == ST_DISABLED)
+            set_state(a, a->last_ok_s ? ST_OK : ST_OFFLINE, "");
+
+        if (a->dsi_fd < 0 && now >= a->dsi_next_try)
+            dsi_connect(a);
+
+        { /* hold:<ms> debounce: rest values whose hold expired (e.g. blinker stopped) */
+            int hf;
+            a->car.now_ms = now;
+            hf = car_tick(&a->car);
+            if ((hf & CAR_FAST) && !a->fast_due)
+                a->fast_due = now + a->conf.coalesce_ms;
+        }
+
+        if (a->off_confirm_at && now >= a->off_confirm_at) {
+            a->off_confirm_at = 0;
+            if (a->car.ignition == 0) {
+                LOGI("ignition off confirmed after the grace window");
+                ignition_off_now(a);
+            }
+        }
+
+        if (a->final_pending && now >= a->final_next_try) {
+            /* first attempt: the final_timeout_s window; network retries: net_timeout_s each,
+             * never beyond final_retry_until */
+            int64_t dl = a->final_attempts == 0 ? a->final_deadline
+                                                : now + (int64_t)a->conf.net_timeout_s * 1000;
+            int rc = -1;
+            if (dl > a->final_retry_until)
+                dl = a->final_retry_until;
+            if (!a->ever_on && !a->last_ok_s)
+                LOGI("ignition off, never on and nothing pushed in this boot: no final push "
+                     "(nothing changed since the last switch-off)");
+            else if (a->state == ST_AUTH && now < a->backoff_until)
+                LOGW("ignition off during the 401 pause: no final push");
+            else if (now < dl) {
+                a->final_attempts++;
+                rc = do_push(a, "ignition_off", 1, &dl);
+            } else
+                LOGW("ignition-off window passed before the final push could start");
+            if (rc == PUSH_NET && a->last_net_rc != NET_ERR_TLS && a->last_net_rc != NET_ERR_PIN &&
+                a->car.ignition == 0 && now_ms() + 1000 < a->final_retry_until) {
+                /* DNS/connect/timeout (e.g. LTE not up yet after boot): retry, bounded */
+                a->final_next_try = now_ms() + 5000;
+                LOGW("final push failed on the network: retrying in 5 s (gives up %lld s from now)",
+                     (long long)((a->final_retry_until - now_ms()) / 1000));
+                a->last_push_try = now;
+                a->status_dirty = 1;
+                continue;
+            }
+            if (rc != PUSH_OK && rc != -1)
+                after_push(a, rc);
+            a->last_push_try = now;
+            a->final_pending = 0;
+            /* The ignition may have come back while the final push was in flight (the pump
+             * handled it): re-check the current value instead of parking blindly. */
+            if (a->car.ignition == 1) {
+                LOGI("ignition back on during the final push: not parking");
+                a->parked = 0;
+                a->ign_on_pending = 1;
+                a->status_dirty = 1;
+                continue;
+            }
+            a->parked = 1;
+            a->fast_due = 0;
+            net_close(a->conn); /* normally already closed by the ignition_off push */
+            a->conn = NULL;
+            tunnel_close(a->tun, "ignition off");
+            tunnel_requests(a); /* refuses any tunnel_open: ignition is off */
+            a->last_push_try = now;
+            save_state(a);
+            LOGI("parked: no network activity until ignition on");
+            a->status_dirty = 1;
+            status_write(a, 1);
+            continue;
+        }
+
+        if (now >= push_time(a)) {
+            const char *ev = !a->car.startup_done ? "startup"
+                             : a->ign_on_pending  ? "ignition_on"
+                                                  : "update";
+            int64_t dl = now + (int64_t)a->conf.net_timeout_s * 1000;
+            int rc = do_push(a, ev, !a->car.startup_done, &dl);
+            after_push(a, rc);
+            if (rc == PUSH_OK)
+                a->ign_on_pending = 0;
+            a->last_push_try = now;
+            a->next_push_at = now + (int64_t)effective_interval(a) * 1000;
+            /* changes that arrived during the push (or a failed push) open a new window */
+            a->fast_due = car_has_fast_changes(&a->car) ? now_ms() + a->conf.coalesce_ms : 0;
+            tunnel_requests(a); /* after fast_due: a real tunnel change may schedule a push */
+            continue; /* re-evaluate: ignition may have gone off meanwhile */
+        }
+
+        /* idle kept-alive connection: close it (the server would after ~65 s anyway) */
+        if (a->conn && now - a->conn_last_use >= (int64_t)a->conf.keepalive_idle_s * 1000) {
+            LOGD("closing idle HTTPS connection");
+            net_close(a->conn);
+            a->conn = NULL;
+            a->status_dirty = 1;
+        }
+
+        if (a->conf.state_path[0] && a->conf.state_save_s > 0 && now >= a->next_state_save &&
+            a->car.changed_since_save)
+            save_state(a);
+        status_write(a, 0);
+
+        /* sleep until the next thing to do (max 1 s for the settings check) */
+        wake = now + 1000;
+        {
+            int64_t t = push_time(a);
+            if (t < wake)
+                wake = t;
+            if (a->conn && a->conn_last_use + (int64_t)a->conf.keepalive_idle_s * 1000 < wake)
+                wake = a->conn_last_use + (int64_t)a->conf.keepalive_idle_s * 1000;
+            if (a->off_confirm_at && a->off_confirm_at < wake)
+                wake = a->off_confirm_at;
+            if (a->final_pending && a->final_next_try < wake)
+                wake = a->final_next_try;
+            {
+                int64_t h = car_next_hold(&a->car);
+                if (h && h < wake)
+                    wake = h;
+            }
+        }
+        if (a->dsi_fd < 0 && a->dsi_next_try < wake)
+            wake = a->dsi_next_try;
+        if (a->status_dirty && a->status_written + 2000 < wake)
+            wake = a->status_written + 2000;
+        {
+            int tt = tunnel_timeout_ms(a->tun);
+            if (tt >= 0 && now + tt < wake)
+                wake = now + tt;
+        }
+        timeout = (int)(wake - now);
+        if (timeout < 0)
+            timeout = 0;
+        {
+            int np = 0, nt, rc, tun_state = tunnel_state(a->tun);
+            if (a->dsi_fd >= 0) {
+                pf[0].fd = a->dsi_fd;
+                pf[0].events = POLLIN;
+                pf[0].revents = 0;
+                np = 1;
+            }
+            nt = tunnel_pollfds(a->tun, pf + np, (int)(sizeof pf / sizeof pf[0]) - np);
+            rc = poll(np + nt ? pf : NULL, (nfds_t)(np + nt), timeout);
+            if (rc > 0 && np && pf[0].revents)
+                dsi_read(a);
+            if (nt && tunnel_state(a->tun) == TUN_UP)
+                tunnel_service(a->tun, pf + np, nt);
+            if (tunnel_state(a->tun) != tun_state)
+                a->status_dirty = 1;
+        }
+    }
+
+    LOGI("stopping");
+    net_close(a->conn);
+    a->conn = NULL;
+    tunnel_close(a->tun, "daemon stopping");
+    save_state(a);
+    status_write(a, 1);
+    dsi_close(a);
+    net_free(a->net);
+    return 0;
+}
+
+/* ---------------- CLI helpers ---------------- */
+
+static int cmd_status(struct app *a)
+{
+    char *s = read_file(a->conf.status_path, 8192, NULL);
+    if (!s) {
+        fprintf(stderr, "hamib: no status file at %s (daemon not running?)\n", a->conf.status_path);
+        return 1;
+    }
+    fputs(s, stdout);
+    free(s);
+    return 0;
+}
+
+static int cmd_enable(struct app *a, int on)
+{
+    if (settings_write_key(a->conf.settings_path, "enabled", on ? "1" : "0")) {
+        fprintf(stderr, "hamib: cannot write %s\n", a->conf.settings_path);
+        return 1;
+    }
+    printf("enabled=%d (%s)\n", on, a->conf.settings_path);
+    return 0;
+}
+
+static int cmd_parse(struct app *a, const char *mapfile, const char *capture)
+{
+    char err[300], line[LBUF];
+    FILE *f;
+    int i;
+    struct push_snap *snap;
+    if (map_load(&a->map, mapfile ? mapfile : a->conf.map_path, a->conf.ignition_sensor, err, sizeof err)) {
+        fprintf(stderr, "hamib: %s\n", err);
+        return 1;
+    }
+    car_init(&a->car, &a->map);
+    scopy(a->car.car_id, sizeof a->car.car_id, a->conf.car_id, (size_t)-1);
+    f = fopen(capture, "rb");
+    if (!f) {
+        fprintf(stderr, "hamib: cannot open %s\n", capture);
+        return 1;
+    }
+    while (fgets(line, sizeof line, f)) {
+        size_t n = strlen(line);
+        int fl;
+        while (n && (line[n - 1] == '\n' || line[n - 1] == '\r'))
+            line[--n] = 0;
+        {   /* offline: the tracer timestamps are the clock (hold:<ms>) */
+            struct dsi_line l;
+            if (dsi_parse_line(line, n, &l) == 0) {
+                a->car.now_ms = l.ms;
+                car_tick(&a->car);
+            }
+        }
+        fl = car_line(&a->car, line, n);
+        if (fl & CAR_IGNITION) {
+            struct dsi_line l;
+            long ms = dsi_parse_line(line, n, &l) == 0 ? l.ms : -1;
+            printf("ignition %s at %ld ms\n", a->car.ignition ? "on" : "off", ms);
+        }
+    }
+    a->car.now_ms += 600000; /* end of capture: let pending holds expire */
+    car_tick(&a->car);
+    fclose(f);
+    printf("lines %ld, malformed %ld\n", a->car.lines_seen, a->car.lines_bad);
+    for (i = 0; i < a->map.n; i++) {
+        const struct sstate *s = &a->car.st[i];
+        printf("sensor %s = %s%s%s\n", a->map.s[i].id,
+               s->v.t == JT_NONE ? "(no data)" : s->v.t == JT_NULL ? "null" : s->v.s,
+               a->map.s[i].unit[0] ? " " : "", a->map.s[i].unit);
+    }
+    snap = malloc(sizeof *snap);
+    if (snap && car_build_push(&a->car, "startup", 1, 1, 0, a->body, sizeof a->body, snap) > 0)
+        printf("body %s\n", a->body);
+    free(snap);
+    return 0;
+}
+
+static int cmd_check(struct app *a)
+{
+    char err[300], head[1024];
+    struct http_resp r;
+    int64_t dl;
+    int rc, len;
+    if (conf_finish(&a->conf, err, sizeof err)) {
+        fprintf(stderr, "hamib: %s\n", err);
+        return 1;
+    }
+    log_open("-", 0, a->conf.log_level);
+    map_init(&a->map);
+    car_init(&a->car, &a->map);
+    scopy(a->car.car_id, sizeof a->car.car_id, a->conf.car_id, (size_t)-1);
+    a->car.boot = 0; /* boot 0: never newer than a real daemon boot */
+    a->car.startup_done = 1;
+    a->dsi_fd = -1;
+    if (setup_net(a))
+        return 1;
+    {
+        struct push_snap *snap = malloc(sizeof *snap);
+        len = snap ? car_build_push(&a->car, "update", 0, 0, uptime_s(), a->body, sizeof a->body, snap) : -1;
+        free(snap);
+    }
+    if (len < 0)
+        return 1;
+    http_request_head(head, sizeof head, a->conf.host, a->conf.port, a->conf.path, a->conf.car_token,
+                      (size_t)len, 0);
+    dl = now_ms() + (int64_t)a->conf.net_timeout_s * 1000;
+    rc = net_exchange(a->net, head, strlen(head), a->body, (size_t)len, &dl, a->resp, sizeof a->resp, &r);
+    if (rc != NET_OK) {
+        printf("FAIL %s\n", net_error(a->net));
+        return 2;
+    }
+    printf("HTTP %d\n%s\n", r.status, a->resp + r.body_off);
+    return r.status >= 200 && r.status < 300 ? 0 : 3;
+}
+
+static void usage(void)
+{
+    fprintf(stderr,
+            "usage: hamib [-c CONFIG] [run|status|enable|disable|check]\n"
+            "       hamib [-c CONFIG] [-m MAP] parse CAPTURE\n"
+            "       hamib [-c CONFIG] record [DIR]     raw tracer recorder (default rec_dir)\n"
+            "       hamib [-c CONFIG] record --stop\n"
+            "       hamib --version\n"
+            "default CONFIG: " HAMIB_DIR "/hamib.conf\n");
+}
+
+int main(int argc, char **argv)
+{
+    static struct app app; /* large buffers: keep off the stack */
+    const char *cfg = HAMIB_DIR "/hamib.conf", *mapfile = NULL, *cmd = "run";
+    int i;
+
+    for (i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) {
+            cfg = argv[++i];
+        } else if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) {
+            mapfile = argv[++i];
+        } else if (strcmp(argv[i], "--version") == 0 || strcmp(argv[i], "-V") == 0) {
+            printf("hamib %s\n", HAMIB_VERSION);
+            return 0;
+        } else if (argv[i][0] == '-') {
+            usage();
+            return 2;
+        } else {
+            cmd = argv[i];
+            break;
+        }
+    }
+    app.dsi_fd = -1;
+
+    if (strcmp(cmd, "run") == 0) {
+        if (setup_run(&app, cfg))
+            return 1;
+        return run(&app);
+    }
+    if (strcmp(cmd, "parse") == 0) {
+        if (i + 1 >= argc) {
+            usage();
+            return 2;
+        }
+        if (load_common(&app, cfg, 0))
+            return 1;
+        return cmd_parse(&app, mapfile, argv[i + 1]);
+    }
+    if (load_common(&app, cfg, strcmp(cmd, "check") == 0))
+        return 1;
+    if (strcmp(cmd, "record") == 0) {
+        const char *arg = i + 1 < argc ? argv[i + 1] : NULL;
+        if (arg && strcmp(arg, "--stop") == 0)
+            return record_stop(&app.conf);
+        return record_main(&app.conf, arg);
+    }
+    if (strcmp(cmd, "status") == 0)
+        return cmd_status(&app);
+    if (strcmp(cmd, "enable") == 0)
+        return cmd_enable(&app, 1);
+    if (strcmp(cmd, "disable") == 0)
+        return cmd_enable(&app, 0);
+    if (strcmp(cmd, "check") == 0)
+        return cmd_check(&app);
+    usage();
+    return 2;
+}

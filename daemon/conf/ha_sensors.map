@@ -1,0 +1,173 @@
+# ha_sensors.map - DSITracer -> Home Assistant sensor mapping
+# Audi A4 B9 2.0 TDI, MHI2, K3346. Grammar and transform list: README.md, "Sensor map".
+#
+# <interface-short>#<method> <field-path>[?<guard>] <sensor_id> <transforms> <unit|-> <device_class|-> <icon|-> <name...>
+#
+#   field-path  dot separated 0-based indices into the FIRST argument; "-" = the argument itself
+#   guard       cond[&cond...], cond = <path>=<v>[,<v>...]; all must hold, else the sensor
+#               is "unavailable" (used for value-state and unit fields)
+#   transforms  step[|step...], applied left to right: raw int bool float_bits double_bits
+#               scale:<f> offset:<f> recip:<k> round:<n> neg_if:<path>=<v> enum:<a=b,c=d>
+#               na_le:<f> na_ge:<f> (hamib: value <= / >= f becomes unavailable)
+#               hold:<ms> (hamib: a change to 0/off/false waits <ms> after the last other
+#               value; debounces a blinker)
+#   @slow       optional last token after the name (hamib): changes wait for the regular push
+#               interval instead of triggering an immediate push
+#   Several lines may share one sensor_id: the first line whose guard holds wins.
+#   A trailing validity argument other than int:1, or a "$" first argument, makes every
+#   sensor of that line unavailable.
+#   Confidence tags in the comments: [verified] [likely] [unknown]. Details in README.md.
+
+# ======================================================================== power state
+# Ignition = terminal 15 from DSIPowerManagement (tracer: DSIPowerManagement=full).
+# ClampSignal {clampS, clamp15, clampX, clamp50} (field names from lsd.jxe). Observed in
+# capture6: off = 0:0:0:0, on = 1:1:0:0. [verified] This is THE ignition trigger of hamib
+# (sensor id "ignition"); it replaces the BCViewOptions heuristic below.
+DSIPowerManagementListener#updateClampSignal 1 ignition bool - power mdi:key Ignition
+DSIPowerManagementListener#updateClampSignal 0 clamp_s bool - - mdi:key-variant Key inserted (terminal S)
+# updatePowerManagementState(int state, int, int): POWERSTATE_* (lsd.jxe). Observed: 2|7|1 at
+# ignition off, 1|7|1 on. [verified] (the third int is a parameter that hamib, like any update*,
+# reads as the validity flag: fine as long as it stays 1)
+DSIPowerManagementListener#updatePowerManagementState - mmi_power_state enum:0=off,1=on,2=standby,3=critical_temperature,4=standby_restricted,5=on_diag,6=customer_swdl,7=on_tel,8=on_swdl,9=standby_power_save,10=on_delay - enum mdi:power MMI power state
+# updateBEMState(int bem, int validity): battery energy management level BEMSTATE_0..3; source of
+# the "battery low, system off in 3 min" popup. Subscribed, not yet seen in a capture. [likely]
+DSIPowerManagementListener#updateBEMState - battery_energy_state int - - mdi:car-battery Battery energy management level
+# Former heuristic (kept as reference): BCViewOptions.totalDistance {state, reason}: state 2 with
+# ignition on, state 1 + reason 2 (VIEWOPTIONREASON_KL15) at ignition off. [likely]
+#DSICarKombiListener#updateBCViewOptions 4.0?4.0=1,2 ignition enum:2=ON,1=OFF - power mdi:key Ignition
+DSICarKombiListener#updateBCViewOptions 4.1 ignition_reason enum:0=normal,1=error,2=kl15_off,5=bus_not_active,6=system_off - enum mdi:car-info Ignition state reason
+# KeyData.activeKey: 1 with ignition on, 0 at the same ms as the KL15 view options. [likely]
+# Probably the number of the recognised key (personalisation), 0 = none.
+DSICarVehicleStatesListener#updateKeyData 2 active_key int - - mdi:key-wireless Active key
+
+# ======================================================================== odometer, range, fuel
+# "@slow" (hamib extension, after the name): changes wait for the regular push interval
+# instead of triggering an immediate push. Used for values that tick while driving.
+DSICarKombiListener#updateBCTotalDistance 1?0=1&2=0 odometer double_bits|round:0 km distance mdi:counter Odometer @slow
+DSICarKombiListener#updateBCCurrentRange1 1?0=1&2=0 range int km distance mdi:gas-station Range @slow
+# tankLevelValue: % (owner: cluster shows 60 %; 60 l would exceed the 54-58 l tank). [verified]
+DSICarKombiListener#updateBCTankLevel1 1?0=1 fuel_level int % - mdi:fuel Fuel level
+
+# ======================================================================== trip computer
+# short term = Audi "since start" memory, long term = "long-term" memory.
+# distance [verified], avg speed [verified], time in minutes [verified: distance/time = avg speed]
+DSICarKombiListener#updateBCShortTermGeneral 0.1?0.0=1&0.2=0 trip_short_distance double_bits|round:1 km distance mdi:map-marker-distance Trip since start distance @slow
+DSICarKombiListener#updateBCShortTermGeneral 1.1?1.0=1&1.2=0 trip_short_avg_speed float_bits|round:1 km/h speed mdi:speedometer Trip since start average speed @slow
+DSICarKombiListener#updateBCShortTermGeneral 2.1?2.0=1 trip_short_time int min duration mdi:timer-outline Trip since start driving time @slow
+DSICarKombiListener#updateBCLongTermGeneral 0.1?0.0=1&0.2=0 trip_long_distance double_bits|round:1 km distance mdi:map-marker-distance Trip long-term distance @slow
+DSICarKombiListener#updateBCLongTermGeneral 1.1?1.0=1&1.2=0 trip_long_avg_speed float_bits|round:1 km/h speed mdi:speedometer Trip long-term average speed @slow
+DSICarKombiListener#updateBCLongTermGeneral 2.1?2.0=1 trip_long_time int min duration mdi:timer-outline Trip long-term driving time @slow
+# Average consumption, published in km/l (the unit the owner set in the MMI). The value is sent
+# in the MMI's display unit: unit 1 = KMPL is passed through, unit 0 = LP100KM is converted. [verified]
+DSICarKombiListener#updateBCShortTermAverageConsumption1 1?0=1&2=1 trip_short_avg_consumption float_bits|round:1 km/L - mdi:fuel Trip since start average consumption @slow
+DSICarKombiListener#updateBCShortTermAverageConsumption1 1?0=1&2=0 trip_short_avg_consumption float_bits|recip:100|round:1 km/L - mdi:fuel Trip since start average consumption @slow
+DSICarKombiListener#updateBCLongTermAverageConsumption1 1?0=1&2=1 trip_long_avg_consumption float_bits|round:1 km/L - mdi:fuel Trip long-term average consumption @slow
+DSICarKombiListener#updateBCLongTermAverageConsumption1 1?0=1&2=0 trip_long_avg_consumption float_bits|recip:100|round:1 km/L - mdi:fuel Trip long-term average consumption @slow
+# Same sensors in L/100km instead (enable these and disable the four above if preferred):
+#DSICarKombiListener#updateBCShortTermAverageConsumption1 1?0=1&2=0 trip_short_avg_consumption float_bits|round:1 L/100km - mdi:fuel Trip since start average consumption
+#DSICarKombiListener#updateBCShortTermAverageConsumption1 1?0=1&2=1 trip_short_avg_consumption float_bits|recip:100|round:1 L/100km - mdi:fuel Trip since start average consumption
+#DSICarKombiListener#updateBCLongTermAverageConsumption1 1?0=1&2=0 trip_long_avg_consumption float_bits|round:1 L/100km - mdi:fuel Trip long-term average consumption
+#DSICarKombiListener#updateBCLongTermAverageConsumption1 1?0=1&2=1 trip_long_avg_consumption float_bits|recip:100|round:1 L/100km - mdi:fuel Trip long-term average consumption
+
+# ======================================================================== service intervals (SIA)
+# SIAOilInspection = oil change service, SIAServiceData = inspection. [likely]
+# status 2 = SERVICE_IN (due in), 3 = SERVICE_AGO (overdue) [verified, firmware constants];
+# published as a signed number, negative = overdue. distance in km (unit 0 = KM) [verified],
+# time in days [likely: no unit field; VAG SIA counts days].
+DSICarKombiListener#updateSIAOilInspection 1?0=2,3&2=0 oil_change_due_km int|neg_if:0=3 km distance mdi:oil Oil change due in distance @slow
+DSICarKombiListener#updateSIAOilInspection 4?3=2,3 oil_change_due_days int|neg_if:3=3 d duration mdi:oil Oil change due in time
+DSICarKombiListener#updateSIAServiceData 1?0=2,3&2=0 inspection_due_km int|neg_if:0=3 km distance mdi:wrench-clock Inspection due in distance @slow
+DSICarKombiListener#updateSIAServiceData 4?3=2,3 inspection_due_days int|neg_if:3=3 d duration mdi:wrench-clock Inspection due in time
+
+# ======================================================================== engine oil
+# warnings enum [verified names]; level 8 with status OK: scale unknown (bargraph segments?) [unknown]
+DSICarVehicleStatesListener#updateOilLevelData 2 oil_level_status enum:0=min,1=underfill,2=overfill,3=sensor_error,4=ok,5=check_oil,6=tilt,7=not_hot_enough,8=engine_running,9=not_defined,10=not_available,11=system_error - enum mdi:oil-level Oil level status
+DSICarVehicleStatesListener#updateOilLevelData 0 oil_level int - - mdi:oil-level Oil level (raw bargraph)
+
+# ======================================================================== drivetrain and lights
+# DynamicVehicleInfoMidFrequent: field names from the firmware [verified]; values seen only at
+# standstill. Arrives on HMI listener 1 at an unknown rate while driving: rate-limit it.
+# Field 1 briefly reads -58 after start (capture3): <= -50 is treated as not available.
+DSICarVehicleStatesListener#updateDynamicVehicleInfoMidFrequent 1 gearbox_oil_temperature int|na_le:-50 °C temperature mdi:thermometer Gearbox oil temperature @slow
+# Field 9 automaticGearShiftTransMode: capture5 (selector moved with the brake pressed) gave
+# 1,4,3,2,3,4,5,1 = P,D,N,R,N,D,S,P with the firmware enum. [verified]
+DSICarVehicleStatesListener#updateDynamicVehicleInfoMidFrequent 9 gear_selector enum:0=none,1=P,2=R,3=N,4=D,5=S,6=M,7=M,8=E,9=B,10=MS,11=S+,12=MS+,13=offroad - enum mdi:car-shift-pattern Gear selector
+# Field 7 driverIsBraking: 1 while shifting in capture5. [verified] @slow: braking changes all the
+# time while driving; it rides along with the other pushes instead of triggering its own.
+DSICarVehicleStatesListener#updateDynamicVehicleInfoMidFrequent 7 brake_pressed bool - - mdi:car-brake-alert Brake pressed @slow
+# Field 2 blinkingState (firmware enum 0 off, 1 left, 2 right, 3 both): drive1 toggles 0 <-> 2
+# every 400 ms with the indicator on. [verified] hold:1500 keeps it on "right"/"left" while
+# blinking and turns it "off" 1.5 s after the last blink (hamib debounce, not a value step).
+DSICarVehicleStatesListener#updateDynamicVehicleInfoMidFrequent 2 turn_signal enum:0=off,1=left,2=right,3=hazard|hold:1500 - enum mdi:arrow-left-right Turn signals
+# Field 3 currentGear: 1 -> 2 -> 4 -> 3 ... while driving (drive1/3), 0 at a stop or in neutral;
+# field 9 (selector) reads 0 while moving. [verified] @slow: changes with every shift.
+DSICarVehicleStatesListener#updateDynamicVehicleInfoMidFrequent 3 current_gear int - - mdi:numeric Current gear @slow
+# DISABLED: capture3_lights.txt was taken with low beam, high beam and fog lights ON and these
+# fields stayed 0 (owner confirmed); ACC never seen. Not the light/ACC states on this car (or
+# they need another subscription). Better no sensor than a wrong "off".
+#DSICarVehicleStatesListener#updateDynamicVehicleInfoMidFrequent 17 low_beam bool - light mdi:car-light-dimmed Low beam
+#DSICarVehicleStatesListener#updateDynamicVehicleInfoMidFrequent 18 high_beam bool - light mdi:car-light-high High beam
+#DSICarVehicleStatesListener#updateDynamicVehicleInfoMidFrequent 19 fog_light_front bool - light mdi:car-light-fog Front fog lights
+#DSICarVehicleStatesListener#updateDynamicVehicleInfoMidFrequent 20 fog_light_rear bool - light mdi:car-light-fog Rear fog light
+#DSICarVehicleStatesListener#updateDynamicVehicleInfoMidFrequent 21 daytime_running_lights bool - light mdi:car-light-dimmed Daytime running lights
+#DSICarVehicleStatesListener#updateDynamicVehicleInfoMidFrequent 8 acc_active bool - running mdi:car-cruise-control Adaptive cruise control active
+# batteryVoltage is 0.0 at standstill; check while driving before enabling. [unknown]
+#DSICarVehicleStatesListener#updateDynamicVehicleInfoMidFrequent 16 battery_voltage float_bits|round:1 V voltage mdi:car-battery Battery voltage @slow
+
+# ======================================================================== general vehicle states
+# DSIGeneralVehicleStates (tracer: DSIGeneralVehicleStates=full).
+# updateDisplayDayNightDesign(boolean night, int): the MMI switches to night design when the
+# headlights are switched on (capture5/6: toggles with the light switch). An APPROXIMATION of
+# "lights on": no low/high/fog distinction (the explicit light flags of
+# DynamicVehicleInfoMidFrequent are always 0 on this car). [verified behaviour]
+DSIGeneralVehicleStatesListener#updateDisplayDayNightDesign - lights_on bool - light mdi:car-light-dimmed Lights on (night design)
+# Subscribed but not yet seen in a capture (signatures from lsd.jxe): [unknown]
+DSIGeneralVehicleStatesListener#updateDimmedHeadlight - dimmed_headlight bool - light mdi:car-light-dimmed Dimmed headlight
+DSIGeneralVehicleStatesListener#updateReverseGear - reverse_gear bool - - mdi:car-back Reverse gear
+DSIGeneralVehicleStatesListener#updateVehicleStandstill - standstill bool - - mdi:car-brake-hold Vehicle standstill
+# updateCarVelocityThreshold(boolean): true above the HMI's speed threshold (several
+# *VelocityThreshold siblings flip at the same time: BT bonding, browser, TV ...). [verified drive1]
+DSIGeneralVehicleStatesListener#updateCarVelocityThreshold - speed_above_threshold bool - - mdi:speedometer Speed above threshold
+DSIGeneralVehicleStatesListener#updateParkingBrake - parking_brake bool - - mdi:car-brake-parking Parking brake
+# TankInfo {fuelWarning, fuelLevelState, fuelWarningSecondary}
+DSIGeneralVehicleStatesListener#updateTankInfo 0 fuel_warning bool - problem mdi:gas-station-off Fuel reserve warning
+DSIGeneralVehicleStatesListener#updateTankInfo 1 fuel_level_state int - - mdi:fuel Fuel level state (raw)
+DSIGeneralVehicleStatesListener#updateTankInfo 2 fuel_warning_secondary bool - problem mdi:gas-station-off Fuel reserve warning (secondary)
+
+# ======================================================================== climate, drive select, tyres
+# Climatronic on/off (row 1 = front). [verified: true/false both seen] Set temperatures are only
+# reported while the MMI climate screen is open.
+DSICarAirConditionListener#updateAirconSystemOnOffRow1 - climate_on bool - running mdi:air-conditioner Climate control
+DSICarAirConditionListener#updateAirconAC - climate_ac bool - running mdi:snowflake A/C
+# Audi drive select profile (CHARISMAPROFILES_*). 2 = AUTO_NORMAL seen. [likely]
+DSICarDrivingCharacteristicsListener#updateCharismaActiveProfile - drive_select enum:1=comfort,2=auto,3=dynamic,4=offroad_allroad,5=efficiency,6=sport_race,7=individual,8=range,9=lift,10=offroad_2,11=offroad_3,12=offroad_4,255=none - enum mdi:steering Audi drive select
+# Tyre pressure monitoring, summary state (RDKWHEELSTATE_*). 1 = not displayed seen. [likely]
+DSICarComfortListener#updateRDKTireDisplay 0.5 tyre_state enum:0=ok,1=not_displayed,2=low_warning,3=hard_warning,4=breakdown,5=unknown,6=wheel_changed,14=not_ok,18=learning_required,19=learning,21=over_temperature,22=over_pressure,24=sensor_battery_low - enum mdi:car-tire-alert Tyre pressure system
+# RDKTireDisplayData {WheelStates, WheelPressures, WheelPressures(2nd set), WheelTemperatures};
+# seen in drive1 when the owner opened the tyre menu (only sent while the HMI is subscribed, so
+# the values keep the last reading): states 0:0:0:0:5:0 (FL FR RL RR spare -), pressures
+# 0:28:28:26:26:32768 (field 0 unit: 0 = bar, values in 0.1 bar, 32768 = n/a), temperatures
+# 0:16:15:14:14:-60 (deg C, -60 = n/a). Order FL, FR, RL, RR per the owner. [verified]
+DSICarComfortListener#updateRDKTireDisplay 1.1?1.0=0 tyre_pressure_fl int|na_ge:32768|scale:0.1|round:1 bar pressure mdi:car-tire-alert Tyre pressure front left @slow
+DSICarComfortListener#updateRDKTireDisplay 1.2?1.0=0 tyre_pressure_fr int|na_ge:32768|scale:0.1|round:1 bar pressure mdi:car-tire-alert Tyre pressure front right @slow
+DSICarComfortListener#updateRDKTireDisplay 1.3?1.0=0 tyre_pressure_rl int|na_ge:32768|scale:0.1|round:1 bar pressure mdi:car-tire-alert Tyre pressure rear left @slow
+DSICarComfortListener#updateRDKTireDisplay 1.4?1.0=0 tyre_pressure_rr int|na_ge:32768|scale:0.1|round:1 bar pressure mdi:car-tire-alert Tyre pressure rear right @slow
+DSICarComfortListener#updateRDKTireDisplay 3.1 tyre_temp_fl int|na_le:-50 °C temperature mdi:thermometer Tyre temperature front left @slow
+DSICarComfortListener#updateRDKTireDisplay 3.2 tyre_temp_fr int|na_le:-50 °C temperature mdi:thermometer Tyre temperature front right @slow
+DSICarComfortListener#updateRDKTireDisplay 3.3 tyre_temp_rl int|na_le:-50 °C temperature mdi:thermometer Tyre temperature rear left @slow
+DSICarComfortListener#updateRDKTireDisplay 3.4 tyre_temp_rr int|na_le:-50 °C temperature mdi:thermometer Tyre temperature rear right @slow
+DSICarComfortListener#updateRDKTireDisplay 0.0 tyre_state_fl enum:0=ok,1=not_displayed,2=low_warning,3=hard_warning,4=breakdown,5=unknown,6=wheel_changed,14=not_ok,18=learning_required,19=learning,21=over_temperature,22=over_pressure,24=sensor_battery_low - enum mdi:car-tire-alert Tyre state front left @slow
+DSICarComfortListener#updateRDKTireDisplay 0.1 tyre_state_fr enum:0=ok,1=not_displayed,2=low_warning,3=hard_warning,4=breakdown,5=unknown,6=wheel_changed,14=not_ok,18=learning_required,19=learning,21=over_temperature,22=over_pressure,24=sensor_battery_low - enum mdi:car-tire-alert Tyre state front right @slow
+DSICarComfortListener#updateRDKTireDisplay 0.2 tyre_state_rl enum:0=ok,1=not_displayed,2=low_warning,3=hard_warning,4=breakdown,5=unknown,6=wheel_changed,14=not_ok,18=learning_required,19=learning,21=over_temperature,22=over_pressure,24=sensor_battery_low - enum mdi:car-tire-alert Tyre state rear left @slow
+DSICarComfortListener#updateRDKTireDisplay 0.3 tyre_state_rr enum:0=ok,1=not_displayed,2=low_warning,3=hard_warning,4=breakdown,5=unknown,6=wheel_changed,14=not_ok,18=learning_required,19=learning,21=over_temperature,22=over_pressure,24=sensor_battery_low - enum mdi:car-tire-alert Tyre state rear right @slow
+
+# ======================================================================== candidates (disabled)
+# Subscribed by the HMI but never valid in the engine-off captures, or never subscribed.
+# Enable after a capture while DRIVING confirms value and scale (README "Open questions").
+#DSICarKombiListener#updateBCOutsideTemperature 1?0=1&2=0 outside_temperature float_bits|round:1 °C temperature mdi:thermometer Outside temperature @slow
+#DSICarKombiListener#updateBCOilTemperatureValue 1?0=1&2=0 oil_temperature float_bits|round:0 °C temperature mdi:oil-temperature Engine oil temperature @slow
+#DSICarKombiListener#updateBCCurrentConsumption1 1?0=1&2=1 current_consumption float_bits|round:1 km/L - mdi:fuel Current consumption @slow
+#DSICarKombiListener#updateBCRefuelVolume1 1?0=1&2=2 refuel_volume int L volume mdi:gas-station Refuel volume
+#DSICarVehicleStatesListener#updateDynamicVehicleInfoSCR 0?1=0 adblue_range int km distance mdi:water AdBlue range
+#DSICarAirConditionListener#updateAirconTempZone1 0 climate_temp_left int - - mdi:thermometer Climate set temperature left
+#DSICarParkingSystemListener#updatePDCDistanceValuesRear 1 pdc_rear_left_middle int - - mdi:car-back Parking sensor rear left-middle

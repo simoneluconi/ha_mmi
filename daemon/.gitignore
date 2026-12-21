@@ -1,0 +1,10 @@
+build/
+__pycache__/
+*.pyc
+# real configs carry the car_token: never commit them
+conf/private/
+*.conf
+!conf/*.example.conf
+!conf/settings.example.conf
+# raw captures contain the VIN; only masked fixtures go in tests/fixtures
+*.raw.txt

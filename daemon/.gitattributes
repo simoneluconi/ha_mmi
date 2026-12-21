@@ -1,0 +1,4 @@
+* text=auto eol=lf
+tests/fixtures/*.txt -text
+out/hamib binary
+third_party/** -text

@@ -1,0 +1,889 @@
+/* hamib unit tests: parser, map, transforms, payloads, JSON, HTTP, WebSocket, persistence.
+ * Usage: unit_tests <fixtures dir>   (run from the repo root: uses conf/ha_sensors.map) */
+#include "car.h"
+#include "conf.h"
+#include "dns.h"
+#include "dsi.h"
+#include "http.h"
+#include "json.h"
+#include "log.h"
+#include "map.h"
+#include "util.h"
+#include "ws.h"
+
+#include <arpa/inet.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static int g_fail, g_count;
+
+#define CHECK(c) do { g_count++; if (!(c)) { g_fail++; fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
+#define CHECK_STR(a, b) do { const char *a_ = (a), *b_ = (b); g_count++; \
+    if (strcmp(a_, b_) != 0) { g_fail++; fprintf(stderr, "FAIL %s:%d: \"%s\" != \"%s\"\n", __FILE__, __LINE__, a_, b_); } } while (0)
+
+static struct map g_map;
+static struct car g_car;
+
+static void feed(struct car *c, const char *line)
+{
+    car_line(c, line, strlen(line));
+}
+
+static const char *val(struct car *c, const char *id)
+{
+    int i;
+    for (i = 0; i < c->map->n; i++)
+        if (strcmp(c->map->s[i].id, id) == 0)
+            return c->st[i].v.t == JT_NONE ? "(none)" : c->st[i].v.t == JT_NULL ? "null" : c->st[i].v.s;
+    return "(no such sensor)";
+}
+
+/* ------------------------------------------------------------------ dsi */
+static void test_dsi(void)
+{
+    const char *l1 = "27#org.dsi.ifc.carkombi.DSICarKombiListener#updateBCShortTermGeneral#140401|"
+                     "{org.dsi.ifc.carkombi.BCShortTermGeneralData:{org.dsi.ifc.global.CarBCDistance:1:4624971637328130867:0}:"
+                     "{org.dsi.ifc.global.CarBCSpeed:1:1090519040:0}:{org.dsi.ifc.global.CarBCTime:1:123}}|int:1";
+    struct dsi_line l;
+    struct dsi_val v;
+    int path[4];
+    CHECK(dsi_parse_line(l1, strlen(l1), &l) == 0);
+    CHECK(l.nargs == 2 && l.valid && l.ms == 140401);
+    CHECK(l.iface_short.n == 19 && memcmp(l.iface_short.p, "DSICarKombiListener", 19) == 0);
+    path[0] = 1; path[1] = 1;
+    CHECK(dsi_path(l.arg[0], path, 2, &v) == 0 && v.kind == DSI_SCALAR && v.v.n == 10 &&
+          memcmp(v.v.p, "1090519040", 10) == 0);
+    path[0] = 2; path[1] = 1;
+    CHECK(dsi_path(l.arg[0], path, 2, &v) == 0 && v.v.n == 3 && memcmp(v.v.p, "123", 3) == 0);
+    path[0] = 3;
+    CHECK(dsi_path(l.arg[0], path, 1, &v) == -1);
+    path[0] = 0;
+    CHECK(dsi_path(l.arg[0], path, 1, &v) == 0 && v.kind == DSI_BLOCK);
+
+    CHECK(dsi_parse_line("TelnetAppender v1.0 (1 active connections)", 42, &l) == -1);
+    CHECK(dsi_parse_line("", 0, &l) == -1);
+    {
+        const char *s = "5#x.DSIFooListener#updateBar#1|$|int:2";
+        CHECK(dsi_parse_line(s, strlen(s), &l) == 0 && !l.valid);
+    }
+    {
+        const char *s = "5#x.DSIFooListener#updateBar#1|{a.B:1:{c.D:2";
+        CHECK(dsi_parse_line(s, strlen(s), &l) == -1); /* truncated */
+    }
+    {
+        const char *s = "0#x.DSIFoo#setNotification#47003|{int[]:12:13}|int:5";
+        CHECK(dsi_parse_line(s, strlen(s), &l) == 0 && l.valid && l.nargs == 2);
+        path[0] = 1;
+        CHECK(dsi_path(l.arg[0], path, 1, &v) == 0 && v.v.n == 2 && memcmp(v.v.p, "13", 2) == 0);
+        CHECK(dsi_path(l.arg[1], path, 0, &v) == 0 && v.kind == DSI_SCALAR && v.type.n == 3);
+    }
+    {
+        int p[DSI_MAX_DEPTH];
+        CHECK(dsi_parse_path("-", p, DSI_MAX_DEPTH) == 0);
+        CHECK(dsi_parse_path("0.12.3", p, DSI_MAX_DEPTH) == 3 && p[1] == 12);
+        CHECK(dsi_parse_path("1.x", p, DSI_MAX_DEPTH) == -1);
+    }
+}
+
+/* ------------------------------------------------------------------ map + transforms */
+static void test_map(void)
+{
+    struct map *m = malloc(sizeof *m);
+    struct car *c = malloc(sizeof *c);
+    char err[200];
+    map_init(m);
+    CHECK(map_add_line(m, "# comment", err, sizeof err) == 0);
+    CHECK(map_add_line(m, "   ", err, sizeof err) == 0);
+    CHECK(map_add_line(m, "DSICarKombiListener#updateBCTankLevel1 1?0=1 fuel int % - mdi:fuel Fuel level", err, sizeof err) == 1);
+    CHECK(map_add_line(m, "DSICarKombiListener#updateX 1 a float_bits|recip:100|round:1 km/L - - Cons", err, sizeof err) == 1);
+    CHECK(map_add_line(m, "DSICarKombiListener#updateY 1?0=2,3 due int|neg_if:0=3 km distance - Due", err, sizeof err) == 1);
+    CHECK(map_add_line(m, "DSICarKombiListener#updateZ 0 sel enum:1=P,2=R - enum - Gear", err, sizeof err) == 1);
+    CHECK(map_add_line(m, "DSICarKombiListener#updateZ 1 lamp bool - light - Lamp", err, sizeof err) == 1);
+    CHECK(map_add_line(m, "DSICarKombiListener#updateW 0?1=1 multi int - - - Multi", err, sizeof err) == 1);
+    CHECK(map_add_line(m, "DSICarKombiListener#updateW 0?1=0 multi int|scale:10 - - - Multi", err, sizeof err) == 1);
+    CHECK(map_add_line(m, "DSICarKombiListener#updateV 4.0?4.0=1,2 ign enum:2=ON,1=OFF - power - Ignition", err, sizeof err) == 1);
+    CHECK(map_add_line(m, "DSICarKombiListener#updateD 0 dbl double_bits|offset:-0.5|scale:2 - - - D", err, sizeof err) == 1);
+    CHECK(map_add_line(m, "DSICarKombiListener#updateB - b bool - - - B", err, sizeof err) == 1);
+    /* errors */
+    CHECK(map_add_line(m, "DSICarVehicleStatesListener#updateVINData - vin raw - - - VIN", err, sizeof err) == -1);
+    CHECK(map_add_line(m, "Foo#bar 1 x nope - - - X", err, sizeof err) == -1);
+    CHECK(map_add_line(m, "Foo#bar 1 x int", err, sizeof err) == -1);
+    CHECK(map_add_line(m, "Foo#bar 1?0 x int - - - X", err, sizeof err) == -1);
+    CHECK(map_add_line(m, "Foo#bar 1 x-y int - - - X", err, sizeof err) == -1);
+    map_finish(m, "ign");
+    CHECK(m->n == 9 && m->nd == 10);
+    CHECK(m->ign >= 0 && strcmp(m->s[m->ign].id, "ign") == 0);
+    CHECK(m->s[m->ign].binary && m->s[4].binary && !m->s[3].binary && m->s[3].is_enum);
+
+    car_init(c, m);
+    feed(c, "27#a.DSICarKombiListener#updateBCTankLevel1#1|{a.BCTankLevel:1:60}|int:1");
+    CHECK_STR(val(c, "fuel"), "60");
+    feed(c, "27#a.DSICarKombiListener#updateBCTankLevel1#1|{a.BCTankLevel:0:60}|int:1");
+    CHECK_STR(val(c, "fuel"), "null"); /* guard fails, no other line: unavailable */
+    feed(c, "27#a.DSICarKombiListener#updateBCTankLevel1#1|{a.BCTankLevel:1:59}|int:2");
+    CHECK_STR(val(c, "fuel"), "null"); /* invalid update */
+    feed(c, "27#a.DSICarKombiListener#updateBCTankLevel1#1|{a.BCTankLevel:1:59}|int:1");
+    CHECK_STR(val(c, "fuel"), "59");
+    /* 15.2 km/l as l/100km: float bits of 6.5789 */
+    feed(c, "1#a.DSICarKombiListener#updateX#1|{a.X:1:1087541084:0}|int:1"); /* 6.58 -> 15.2 */
+    CHECK_STR(val(c, "a"), "15.2");
+    feed(c, "1#a.DSICarKombiListener#updateX#1|{a.X:1:0:0}|int:1");         /* 0 -> recip: null */
+    CHECK_STR(val(c, "a"), "null");
+    feed(c, "1#a.DSICarKombiListener#updateY#1|{a.Y:3:800:0}|int:1");
+    CHECK_STR(val(c, "due"), "-800");
+    feed(c, "1#a.DSICarKombiListener#updateY#1|{a.Y:2:800:0}|int:1");
+    CHECK_STR(val(c, "due"), "800");
+    feed(c, "1#a.DSICarKombiListener#updateZ#1|{a.Z:2:1}|int:1");
+    CHECK_STR(val(c, "sel"), "R");
+    CHECK_STR(val(c, "lamp"), "true");
+    feed(c, "1#a.DSICarKombiListener#updateZ#1|{a.Z:9:0}|int:1");
+    CHECK_STR(val(c, "sel"), "9"); /* unmapped enum passes through */
+    CHECK_STR(val(c, "lamp"), "false");
+    CHECK(c->st[3].v.t == JT_NUM || c->st[3].v.t == JT_STR);
+    feed(c, "1#a.DSICarKombiListener#updateW#1|{a.W:7:1}|int:1");
+    CHECK_STR(val(c, "multi"), "7");
+    feed(c, "1#a.DSICarKombiListener#updateW#1|{a.W:7:0}|int:1");
+    CHECK_STR(val(c, "multi"), "70");
+    feed(c, "1#a.DSICarKombiListener#updateW#1|{a.W:7:5}|int:1");
+    CHECK_STR(val(c, "multi"), "null");
+    /* double bits 170295.0 -> (x-0.5)*2 */
+    feed(c, "1#a.DSICarKombiListener#updateD#1|{a.D:4685091304483323904}|int:1");
+    CHECK_STR(val(c, "dbl"), "340589");
+    feed(c, "1#a.DSICarKombiListener#updateB#1|boolean:1|int:1");
+    CHECK_STR(val(c, "b"), "true");
+    feed(c, "1#a.DSICarKombiListener#updateB#1|$|int:1");
+    CHECK_STR(val(c, "b"), "null");
+
+    /* ignition from view options */
+    CHECK(c->ignition == -1);
+    {
+        const char *on = "1#a.DSICarKombiListener#updateV#1|{a.V:0:0:0:0:{g.O:2:0}}|int:1";
+        CHECK(car_line(c, on, strlen(on)) & CAR_IGNITION);
+        CHECK(c->ignition == 1);
+    }
+    {
+        const char *off = "1#a.DSICarKombiListener#updateV#1|{a.V:0:0:0:0:{g.O:1:2}}|int:1";
+        CHECK(car_line(c, off, strlen(off)) & CAR_IGNITION);
+        CHECK(c->ignition == 0);
+        CHECK((car_line(c, off, strlen(off)) & CAR_IGNITION) == 0); /* no change */
+    }
+    {
+        const char *odd = "1#a.DSICarKombiListener#updateV#1|{a.V:0:0:0:0:{g.O:0:0}}|int:1";
+        car_line(c, odd, strlen(odd));
+        CHECK(c->ignition == 0); /* null does not flip the ignition */
+    }
+    free(c);
+    free(m);
+}
+
+static void test_value_truth(void)
+{
+    struct value v;
+    v.t = JT_STR;
+    strcpy(v.s, "ON");
+    CHECK(value_truth(&v) == 1);
+    strcpy(v.s, "OFF");
+    CHECK(value_truth(&v) == 0);
+    strcpy(v.s, "maybe");
+    CHECK(value_truth(&v) == -1);
+    v.t = JT_NUM;
+    strcpy(v.s, "0");
+    CHECK(value_truth(&v) == 0);
+    v.t = JT_NULL;
+    v.s[0] = 0;
+    CHECK(value_truth(&v) == -1);
+}
+
+/* ------------------------------------------------------------------ captures + real map */
+static int feed_file(struct car *c, const char *path, int *ign_changes)
+{
+    FILE *f = fopen(path, "rb");
+    char *line = malloc(65536);
+    *ign_changes = 0;
+    if (!f || !line) {
+        fprintf(stderr, "cannot open %s\n", path);
+        free(line);
+        if (f)
+            fclose(f);
+        return -1;
+    }
+    while (fgets(line, 65536, f)) {
+        size_t n = strlen(line);
+        while (n && (line[n - 1] == '\n' || line[n - 1] == '\r'))
+            line[--n] = 0;
+        if (car_line(c, line, n) & CAR_IGNITION)
+            (*ign_changes)++;
+    }
+    fclose(f);
+    free(line);
+    return 0;
+}
+
+static void test_captures(const char *dir)
+{
+    char path[512], err[300];
+    int ch;
+    CHECK(map_load(&g_map, "conf/ha_sensors.map", "", err, sizeof err) == 0);
+    if (g_map.n == 0) {
+        fprintf(stderr, "map: %s\n", err);
+        return;
+    }
+    CHECK(g_map.ign >= 0 && strcmp(g_map.s[g_map.ign].id, "ignition") == 0);
+
+    car_init(&g_car, &g_map);
+    snprintf(path, sizeof path, "%s/capture1.txt", dir);
+    CHECK(feed_file(&g_car, path, &ch) == 0);
+    CHECK(ch == 0 && g_car.ignition == -1); /* no DSIPowerManagement in the early captures */
+    CHECK_STR(val(&g_car, "odometer"), "170295");
+    CHECK_STR(val(&g_car, "range"), "520");
+    CHECK_STR(val(&g_car, "fuel_level"), "60");
+    CHECK_STR(val(&g_car, "trip_short_distance"), "15.6");
+    CHECK_STR(val(&g_car, "trip_long_avg_speed"), "38");
+    CHECK_STR(val(&g_car, "trip_short_avg_consumption"), "15.2");
+    CHECK_STR(val(&g_car, "oil_change_due_km"), "-800");
+    CHECK_STR(val(&g_car, "inspection_due_km"), "11200");
+    CHECK_STR(val(&g_car, "gear_selector"), "P");
+    CHECK_STR(val(&g_car, "ignition"), "(none)");
+    CHECK_STR(val(&g_car, "climate_ac"), "null");
+    CHECK(g_car.lines_bad <= 1); /* the banner */
+
+    car_init(&g_car, &g_map);
+    snprintf(path, sizeof path, "%s/capture_long.txt", dir);
+    CHECK(feed_file(&g_car, path, &ch) == 0);
+    CHECK(g_car.ignition == -1);
+    CHECK_STR(val(&g_car, "ignition_reason"), "kl15_off");
+
+    car_init(&g_car, &g_map);
+    snprintf(path, sizeof path, "%s/capture2_engine.txt", dir);
+    CHECK(feed_file(&g_car, path, &ch) == 0);
+    CHECK(ch == 0);
+    CHECK_STR(val(&g_car, "fuel_level"), "59");
+
+    /* DSIPowerManagement ClampSignal: ignition off -> on inside capture6 */
+    car_init(&g_car, &g_map);
+    snprintf(path, sizeof path, "%s/capture6_lightswitch.txt", dir);
+    CHECK(feed_file(&g_car, path, &ch) == 0);
+    CHECK(ch == 2 && g_car.ignition == 1); /* unknown -> off -> on */
+    CHECK_STR(val(&g_car, "ignition"), "true");
+    CHECK_STR(val(&g_car, "clamp_s"), "true");
+    CHECK_STR(val(&g_car, "mmi_power_state"), "on");
+    CHECK_STR(val(&g_car, "lights_on"), "false");
+
+    /* night design = lights, selector and brake from capture5 */
+    car_init(&g_car, &g_map);
+    snprintf(path, sizeof path, "%s/capture5_lights.txt", dir);
+    CHECK(feed_file(&g_car, path, &ch) == 0);
+    CHECK_STR(val(&g_car, "lights_on"), "true");
+    CHECK_STR(val(&g_car, "gear_selector"), "S");
+    CHECK_STR(val(&g_car, "brake_pressed"), "true");
+    CHECK_STR(val(&g_car, "climate_on"), "true");
+    {
+        int i, binary = -1;
+        for (i = 0; i < g_map.n; i++)
+            if (strcmp(g_map.s[i].id, "lights_on") == 0)
+                binary = g_map.s[i].binary;
+        CHECK(binary == 1);
+    }
+}
+
+/* ------------------------------------------------------------------ push body + commands */
+static int hook_calls;
+static int test_hook(void *ctx, const char *id, const char *type)
+{
+    (void)ctx;
+    (void)id;
+    hook_calls++;
+    return strcmp(type, "tunnel_open") == 0 ? 0 : -1;
+}
+
+static void test_push(void)
+{
+    struct map *m = malloc(sizeof *m);
+    struct car *c = malloc(sizeof *c);
+    struct push_snap *snap = malloc(sizeof *snap);
+    char err[200], buf[4096];
+    int n;
+    char msgpath[] = "/tmp/hamib_ut_msgXXXXXX";
+    int fd = mkstemp(msgpath);
+    close(fd);
+    unlink(msgpath);
+
+    map_init(m);
+    map_add_line(m, "K#updateA - fuel int % - mdi:fuel Fuel level", err, sizeof err);
+    map_add_line(m, "K#updateB - _ignition bool - - - Ign", err, sizeof err);
+    map_add_line(m, "K#updateC 0 mode enum:1=eco,2=sport - enum - Mode \"quoted\"", err, sizeof err);
+    map_add_line(m, "K#updateG 0 _gps_lat raw - - - lat", err, sizeof err);
+    map_add_line(m, "K#updateG 1 _gps_lon raw - - - lon", err, sizeof err);
+    map_finish(m, "");
+    car_init(c, m);
+    scopy(c->car_id, sizeof c->car_id, "a4b9", (size_t)-1);
+    scopy(c->messages_path, sizeof c->messages_path, msgpath, (size_t)-1);
+    c->boot = 7;
+    c->cmd_hook = test_hook;
+
+    feed(c, "1#x.K#updateA#1|int:60|int:1");
+    feed(c, "1#x.K#updateB#1|boolean:1|int:1");
+    CHECK(c->ignition == 1);
+    CHECK(car_has_changes(c, 0));
+    n = car_build_push(c, "startup", 1, 0, 42, buf, sizeof buf, snap);
+    CHECK(n > 0);
+    CHECK_STR(buf, "{\"v\":1,\"car_id\":\"a4b9\",\"seq\":1,\"boot\":7,\"uptime_s\":42,\"event\":\"startup\","
+                   "\"ignition\":true,\"schema\":[{\"id\":\"fuel\",\"name\":\"Fuel level\",\"kind\":\"sensor\","
+                   "\"unit\":\"%\",\"state_class\":\"measurement\",\"icon\":\"mdi:fuel\"},"
+                   "{\"id\":\"mode\",\"name\":\"Mode \\\"quoted\\\"\",\"kind\":\"sensor\",\"device_class\":\"enum\","
+                   "\"options\":[\"eco\",\"sport\"]}],\"sensors\":{\"fuel\":60}}");
+    /* not accepted yet: same changes again (seq increments) */
+    n = car_build_push(c, "startup", 1, 0, 43, buf, sizeof buf, snap);
+    CHECK(strstr(buf, "\"seq\":2") != NULL);
+    car_push_ok(c, snap);
+    CHECK(c->startup_done && !car_has_changes(c, 1));
+
+    feed(c, "1#x.K#updateA#1|int:55|int:1");
+    feed(c, "1#x.K#updateC#1|{x.C:2}|int:1");
+    feed(c, "1#x.K#updateG#1|{x.G:44.5:11.25}|int:1");
+    CHECK(car_has_changes(c, 0));
+    n = car_build_push(c, "update", 0, 1, 50, buf, sizeof buf, snap);
+    CHECK_STR(buf, "{\"v\":1,\"car_id\":\"a4b9\",\"seq\":3,\"boot\":7,\"uptime_s\":50,\"event\":\"update\","
+                   "\"ignition\":true,\"sensors\":{\"fuel\":55,\"mode\":\"sport\"},"
+                   "\"location\":{\"lat\":44.5,\"lon\":11.25}}");
+    /* a change during the push must survive car_push_ok */
+    feed(c, "1#x.K#updateA#1|int:54|int:1");
+    car_push_ok(c, snap);
+    CHECK(car_has_changes(c, 1));
+    n = car_build_push(c, "update", 0, 0, 51, buf, sizeof buf, snap);
+    CHECK(strstr(buf, "\"sensors\":{\"fuel\":54}}") != NULL);
+    car_push_ok(c, snap);
+    CHECK(!car_has_changes(c, 1));
+
+    /* response with commands */
+    {
+        const char *resp = "{\"ok\":true,\"interval_s\":5,\"commands\":["
+                           "{\"id\":\"c1\",\"type\":\"message\",\"text\":\"Cancello aperto \\u00e8\\n!\",\"ttl_s\":600},"
+                           "{\"id\":\"c2\",\"type\":\"noop\"},"
+                           "{\"id\":\"c3\",\"type\":\"reboot\"},"
+                           "{\"id\":\"t1\",\"type\":\"tunnel_open\",\"ttl_s\":120}]}";
+        char *txt;
+        CHECK(car_handle_response(c, resp, strlen(resp), 99) == 4);
+        CHECK(c->interval_s_server == 10); /* clamped */
+        CHECK(c->nres == 3 && hook_calls == 2);
+        CHECK(car_handle_response(c, resp, strlen(resp), 100) == 0); /* re-delivered: ignored */
+        car_add_result(c, "t1", 0, "ignition off");
+        n = car_build_push(c, "update", 0, 0, 60, buf, sizeof buf, snap);
+        CHECK(strstr(buf, "\"ack\":[\"c1\",\"c2\",\"c3\",\"t1\"]") != NULL);
+        CHECK(strstr(buf, "\"results\":{\"c1\":{\"ok\":true,\"msg\":\"\"},\"c2\":{\"ok\":true,\"msg\":\"\"},"
+                          "\"c3\":{\"ok\":false,\"msg\":\"unsupported\"},\"t1\":{\"ok\":false,\"msg\":\"ignition off\"}}") != NULL);
+        car_push_ok(c, snap);
+        CHECK(c->nres == 0);
+        txt = read_file(msgpath, 4096, NULL);
+        CHECK(txt && strcmp(txt, "99 c1 Cancello aperto \xc3\xa8 !\n") == 0);
+        free(txt);
+        CHECK(car_handle_response(c, "not json", 8, 1) == -1);
+        CHECK(car_handle_response(c, "{}", 2, 1) == 0);
+    }
+    unlink(msgpath);
+
+    /* persistence round trip */
+    {
+        char sp[] = "/tmp/hamib_ut_stateXXXXXX";
+        struct car *c2 = malloc(sizeof *c2);
+        int sfd = mkstemp(sp);
+        close(sfd);
+        feed(c, "1#x.K#updateA#1|int:50|int:1"); /* unsent change */
+        CHECK(car_state_save(c, sp) == 0);
+        car_init(c2, m);
+        CHECK(car_state_load(c2, sp) == 0);
+        CHECK(c2->boot == 7);
+        CHECK_STR(val(c2, "fuel"), "50");
+        CHECK_STR(val(c2, "mode"), "sport");
+        CHECK(c2->st[m->ign].v.t == JT_NONE); /* ignition is never restored */
+        CHECK(car_has_changes(c2, 0));        /* the unsent change is still pending */
+        n = car_build_push(c2, "update", 0, 0, 1, buf, sizeof buf, snap);
+        CHECK(strstr(buf, "\"sensors\":{\"fuel\":50}") != NULL);
+        unlink(sp);
+        free(c2);
+    }
+    free(snap);
+    free(c);
+    free(m);
+}
+
+static void test_messages_cap(void)
+{
+    char p[] = "/tmp/hamib_ut_capXXXXXX";
+    char line[32], *txt;
+    int i, fd = mkstemp(p), lines = 0;
+    close(fd);
+    unlink(p);
+    for (i = 0; i < 60; i++) {
+        snprintf(line, sizeof line, "line %d", i);
+        CHECK(messages_append(p, 50, line) == 0);
+    }
+    txt = read_file(p, 65536, NULL);
+    CHECK(txt != NULL);
+    if (txt) {
+        char *q;
+        for (q = txt; *q; q++)
+            lines += *q == '\n';
+        CHECK(lines == 50);
+        CHECK(strncmp(txt, "line 10\n", 8) == 0);
+        CHECK(strstr(txt, "line 59\n") != NULL);
+    }
+    free(txt);
+    unlink(p);
+}
+
+/* ------------------------------------------------------------------ json */
+static void test_json(void)
+{
+    const char *doc = " { \"a\" : [1, {\"b\":\"x\\\"y\\u0041\\ud83d\\ude00\"}, true, null, -2.5e1 ], \"c\":{} } ";
+    struct jv root, a, e, s;
+    const char *it = NULL;
+    char out[64];
+    double d;
+    int b, k = 0;
+    CHECK(jr_root(doc, strlen(doc), &root) == 0);
+    CHECK(jr_get(&root, "a", &a) == 0 && jr_type(&a) == '[');
+    while (jr_next(&a, &it, &e) == 1) {
+        if (k == 1) {
+            CHECK(jr_get(&e, "b", &s) == 0 && jr_str(&s, out, sizeof out) == 0);
+            CHECK_STR(out, "x\"yA\xf0\x9f\x98\x80");
+        }
+        if (k == 2)
+            CHECK(jr_bool(&e, &b) == 0 && b == 1);
+        if (k == 3)
+            CHECK(jr_type(&e) == 'z');
+        if (k == 4)
+            CHECK(jr_num(&e, &d) == 0 && d == -25);
+        k++;
+    }
+    CHECK(k == 5);
+    CHECK(jr_get(&root, "zz", &e) == -1);
+    CHECK(jr_root("{\"a\":1", 6, &root) == -1);
+    CHECK(jr_root("{\"a\":1} x", 9, &root) == -1);
+    CHECK(jr_root("[1,2,]", 6, &root) == -1);
+    {
+        char wb[64];
+        struct jw w;
+        jw_init(&w, wb, sizeof wb);
+        jw_obj_open(&w);
+        jw_kv_str(&w, "k", "a\"b\\c\n\x01");
+        jw_obj_close(&w);
+        CHECK(!w.err);
+        CHECK_STR(wb, "{\"k\":\"a\\\"b\\\\c\\n\\u0001\"}");
+        jw_init(&w, wb, 8);
+        jw_kv_str(&w, "long", "overflowing");
+        CHECK(w.err);
+    }
+}
+
+/* ------------------------------------------------------------------ http */
+static void test_http(void)
+{
+    char b[512];
+    struct http_resp r;
+    int n = http_request_head(b, sizeof b, "smart.example", "443", "/api/ha_mmi/push", "TOKEN", 12, 1);
+    CHECK(n > 0 && strstr(b, "POST /api/ha_mmi/push HTTP/1.1\r\nHost: smart.example\r\n") == b);
+    CHECK(strstr(b, "Authorization: Bearer TOKEN\r\n") && strstr(b, "Content-Length: 12\r\n"));
+    CHECK(strstr(b, "Connection: keep-alive\r\n") != NULL);
+    http_request_head(b, sizeof b, "localhost", "8443", "/p", "T", 0, 0);
+    CHECK(strstr(b, "Host: localhost:8443\r\n") != NULL && strstr(b, "Connection: close\r\n") != NULL);
+
+    strcpy(b, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\ncontent-length: 11\r\n\r\n{\"ok\":true}");
+    CHECK(http_parse(b, strlen(b), 0, &r) == 1 && r.status == 200 && r.body_len == 11);
+    CHECK(!r.conn_close && r.total == strlen(b));
+    strcpy(b, "HTTP/1.1 200 OK\r\nConnection: Close\r\nContent-Length: 2\r\n\r\n{}");
+    CHECK(http_parse(b, strlen(b), 0, &r) == 1 && r.conn_close);
+    strcpy(b, "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+    CHECK(http_parse(b, strlen(b), 0, &r) == 1 && r.conn_close);
+    strcpy(b, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n");
+    CHECK(http_parse(b, strlen(b), 0, &r) == 0); /* final CRLF missing: keep reading */
+    strcat(b, "\r\n");
+    CHECK(http_parse(b, strlen(b), 0, &r) == 1 && r.body_len == 2 && r.total == strlen(b));
+    strcpy(b, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\ncontent-length: 11\r\n\r\n{\"ok\":true}");
+    CHECK(http_parse(b, strlen(b) - 3, 0, &r) == 0);
+    CHECK(http_parse(b, 20, 0, &r) == 0);
+    strcpy(b, "HTTP/1.1 401 Unauthorized\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"ok\"\r\n7\r\n:false}\r\n0\r\n\r\n");
+    CHECK(http_parse(b, strlen(b) - 10, 0, &r) == 0);
+    CHECK(http_parse(b, strlen(b), 0, &r) == 1 && r.status == 401 && r.body_len == 12 &&
+          memcmp(b + r.body_off, "{\"ok\":false}", 12) == 0);
+    strcpy(b, "HTTP/1.1 200 OK\r\n\r\nabc");
+    CHECK(http_parse(b, strlen(b), 0, &r) == 0);
+    CHECK(http_parse(b, strlen(b), 1, &r) == 1 && r.body_len == 3);
+    strcpy(b, "garbage\r\n\r\n");
+    CHECK(http_parse(b, strlen(b), 0, &r) == -1);
+}
+
+/* ------------------------------------------------------------------ conf + settings */
+static void test_conf(void)
+{
+    char h[64], p[8], path[64], err[200];
+    struct conf *c = malloc(sizeof *c);
+    struct settings s;
+    char sp[] = "/tmp/hamib_ut_setXXXXXX";
+    int fd;
+    CHECK(parse_url("https://smart.example/api/ha_mmi/push", h, sizeof h, p, sizeof p, path, sizeof path) == 0);
+    CHECK_STR(h, "smart.example");
+    CHECK_STR(p, "443");
+    CHECK_STR(path, "/api/ha_mmi/push");
+    CHECK(parse_url("https://localhost:8443/x", h, sizeof h, p, sizeof p, path, sizeof path) == 0);
+    CHECK_STR(p, "8443");
+    CHECK(parse_url("http://insecure/x", h, sizeof h, p, sizeof p, path, sizeof path) == -1);
+
+    conf_defaults(c);
+    CHECK(conf_set(c, "push_url", "https://smart.example/api/ha_mmi/push", err, sizeof err) == 0);
+    CHECK(conf_set(c, "car_token", "abc", err, sizeof err) == 0);
+    CHECK(conf_set(c, "pin_sha256", "UnrXFUNWi1OPpyNxW2ZifPyZIDzKmAwhgzPIYwtwP6w=, WZHjJJrn1RBRRqGx/b41y7HAVA6pqDmSd5TOAy4k40c=", err, sizeof err) == 0);
+    CHECK(c->npins == 2);
+    CHECK(conf_set(c, "pin_sha256", "short", err, sizeof err) == -1);
+    CHECK(conf_set(c, "final_timeout_s", "11", err, sizeof err) == -1); /* hard cap 10 s */
+    CHECK(conf_set(c, "bogus", "1", err, sizeof err) == -1);
+    CHECK(conf_finish(c, err, sizeof err) == 0);
+    CHECK_STR(c->tunnel_path, "/api/ha_mmi/tunnel");
+    free(c);
+
+    settings_defaults(&s);
+    CHECK(s.enabled && s.send_location && s.tunnel_allowed && s.interval_s == 0);
+    settings_parse(&s, "enabled=0\n# x\nsend_location = 0\ninterval_s=5\nshow_popups=0\ntunnel_allowed=0\n");
+    CHECK(!s.enabled && !s.send_location && s.interval_s == 10 && !s.show_popups && !s.tunnel_allowed);
+
+    fd = mkstemp(sp);
+    if (write(fd, "# hmi\nsend_location=0\nenabled=1\n", 32) != 32)
+        CHECK(0);
+    close(fd);
+    settings_defaults(&s);
+    CHECK(settings_check(&s, sp) == 1 && s.enabled && !s.send_location);
+    CHECK(settings_check(&s, sp) == 0);
+    CHECK(settings_write_key(sp, "enabled", "0") == 0);
+    CHECK(settings_check(&s, sp) == 1 && !s.enabled && !s.send_location);
+    {
+        char *t = read_file(sp, 4096, NULL);
+        CHECK(t && strcmp(t, "# hmi\nsend_location=0\nenabled=0\n") == 0);
+        free(t);
+    }
+    CHECK(settings_write_key(sp, "tunnel_allowed", "0") == 0);
+    CHECK(settings_check(&s, sp) == 1 && !s.tunnel_allowed);
+    unlink(sp);
+    CHECK(settings_check(&s, sp) == 1 && s.enabled && s.tunnel_allowed); /* vanished: defaults */
+}
+
+/* ------------------------------------------------------------------ websocket */
+static void test_ws(void)
+{
+    char acc[64];
+    unsigned char f[70000], *pl;
+    unsigned char mask[4] = {1, 2, 3, 4}, hdr[3] = {MUX_DATA, 0, 7};
+    unsigned char big[66000];
+    size_t pn;
+    int fin, op, n;
+    CHECK(ws_accept("dGhlIHNhbXBsZSBub25jZQ==", acc, sizeof acc) == 0); /* RFC 6455 example */
+    CHECK_STR(acc, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+
+    n = ws_encode(f, sizeof f, WS_BIN, hdr, 3, (const unsigned char *)"hello", 5, mask);
+    CHECK(n == 2 + 4 + 8 && f[0] == 0x82 && f[1] == (0x80 | 8));
+    CHECK(ws_decode(f, (size_t)n - 1, 16384, &fin, &op, &pl, &pn) == 0);
+    CHECK(ws_decode(f, (size_t)n, 16384, &fin, &op, &pl, &pn) == n);
+    CHECK(fin && op == WS_BIN && pn == 8 && pl[0] == MUX_DATA && pl[2] == 7 && memcmp(pl + 3, "hello", 5) == 0);
+
+    memset(big, 'x', sizeof big);
+    n = ws_encode(f, sizeof f, WS_BIN, NULL, 0, big, 300, mask);
+    CHECK(n == 4 + 4 + 300 && f[1] == (0x80 | 126));
+    CHECK(ws_decode(f, (size_t)n, 16384, &fin, &op, &pl, &pn) == n && pn == 300 && pl[299] == 'x');
+    n = ws_encode(f, sizeof f, WS_BIN, NULL, 0, big, 66000, mask);
+    CHECK(n == 10 + 4 + 66000 && f[1] == (0x80 | 127));
+    CHECK(ws_decode(f, (size_t)n, 16384, &fin, &op, &pl, &pn) == -1); /* larger than allowed */
+    CHECK(ws_encode(f, 10, WS_BIN, NULL, 0, big, 100, mask) == -1);
+    /* unmasked server frame */
+    f[0] = 0x89;
+    f[1] = 3;
+    memcpy(f + 2, "abc", 3);
+    CHECK(ws_decode(f, 5, 16384, &fin, &op, &pl, &pn) == 5 && op == WS_PING && pn == 3);
+    f[0] = 0x09; /* fragmented control frame: protocol error */
+    CHECK(ws_decode(f, 5, 16384, &fin, &op, &pl, &pn) == -1);
+}
+
+/* ------------------------------------------------------------------ dns */
+static void test_dns(void)
+{
+    struct sockaddr_in s[DNS_MAX_SERVERS];
+    unsigned char q[512];
+    struct in_addr a;
+    unsigned ttl = 0;
+    int n;
+    char hp[] = "/tmp/hamib_ut_hostsXXXXXX";
+    int fd;
+
+    /* QNX confstr(_CS_RESOLVE) format */
+    n = dns_parse_servers("nameserver_127.0.0.1 nameserver_10.1.2.3 domain_mibhigh.net", s, DNS_MAX_SERVERS);
+    CHECK(n == 2 && s[0].sin_addr.s_addr == htonl(0x7f000001) && ntohs(s[0].sin_port) == 53 &&
+          s[1].sin_addr.s_addr == htonl(0x0a010203));
+    /* resolv.conf style, override list with port, duplicates, junk */
+    n = dns_parse_servers("# comment 9.9.9.9\nnameserver 1.1.1.1\nsearch lan\n", s, DNS_MAX_SERVERS);
+    CHECK(n == 1 && s[0].sin_addr.s_addr == htonl(0x01010101));
+    n = dns_parse_servers("127.0.0.1:5353, 127.0.0.1:5353, 8.8.8.8", s, DNS_MAX_SERVERS);
+    CHECK(n == 2 && ntohs(s[0].sin_port) == 5353);
+    CHECK(dns_parse_servers("nothing here", s, DNS_MAX_SERVERS) == 0);
+    CHECK(dns_system_servers(s, DNS_MAX_SERVERS) >= 1);
+
+    n = dns_build_query(q, sizeof q, 0xBEEF, "smart.example.com");
+    CHECK(n == 12 + 19 + 4 && q[0] == 0xBE && q[1] == 0xEF && q[2] == 0x01 && q[5] == 1 &&
+          q[12] == 5 && memcmp(q + 13, "smart", 5) == 0 && q[18] == 7 && q[n - 3] == 1);
+    CHECK(dns_build_query(q, sizeof q, 1, "a..b") == -1);
+    CHECK(dns_build_query(q, sizeof q, 1, "") == -1);
+
+    {   /* response: CNAME (compressed) then A */
+        static const unsigned char resp[] = {
+            0xBE, 0xEF, 0x81, 0x80, 0, 1, 0, 2, 0, 0, 0, 0,
+            5, 's', 'm', 'a', 'r', 't', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 0, 1, 0, 1,
+            0xC0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 6, 3, 'w', 'w', 'w', 0xC0, 18,
+            0xC0, 47, 0, 1, 0, 1, 0, 0, 1, 44, 0, 4, 95, 243, 132, 81};
+        unsigned char tmp[sizeof resp];
+        CHECK(dns_parse_answer(resp, sizeof resp, 0xBEEF, &a, &ttl) == 0);
+        CHECK(a.s_addr == htonl((95u << 24) | (243u << 16) | (132u << 8) | 81u) && ttl == 300);
+        CHECK(dns_parse_answer(resp, sizeof resp, 0xBEEE, &a, &ttl) == -1); /* other id */
+        CHECK(dns_parse_answer(resp, sizeof resp - 3, 0xBEEF, &a, &ttl) == -1); /* truncated */
+        memcpy(tmp, resp, sizeof resp);
+        tmp[3] = 0x83; /* NXDOMAIN */
+        CHECK(dns_parse_answer(tmp, sizeof tmp, 0xBEEF, &a, &ttl) == 1);
+        memcpy(tmp, resp, sizeof resp);
+        tmp[2] = 0x01; /* a query, not a response */
+        CHECK(dns_parse_answer(tmp, sizeof tmp, 0xBEEF, &a, &ttl) == -1);
+    }
+
+    fd = mkstemp(hp);
+    {
+        const char *h = "127.0.0.1 localhost\n# x\n10.0.0.5  car.lan Car # c\n";
+        if (write(fd, h, strlen(h)) != (ssize_t)strlen(h))
+            CHECK(0);
+    }
+    close(fd);
+    CHECK(dns_hosts_lookup(hp, "car", &a) == 0 && a.s_addr == htonl(0x0a000005));
+    CHECK(dns_hosts_lookup(hp, "CAR.lan", &a) == 0);
+    CHECK(dns_hosts_lookup(hp, "nope", &a) == -1);
+    unlink(hp);
+}
+
+/* ------------------------------------------------------------------ @slow, na_le, ignition */
+static void test_events(const char *dir)
+{
+    struct map *m = malloc(sizeof *m);
+    struct car *c = malloc(sizeof *c);
+    struct push_snap *snap = malloc(sizeof *snap);
+    char err[200], buf[2048], path[512];
+    int f, ch;
+    map_init(m);
+    CHECK(map_add_line(m, "K#updateA - fast int - - - Fast one", err, sizeof err) == 1);
+    CHECK(map_add_line(m, "K#updateB - temp int|na_le:-50 °C temperature - Temp @slow", err, sizeof err) == 1);
+    CHECK(map_add_line(m, "K#updateC - _ignition bool - - - Ign", err, sizeof err) == 1);
+    CHECK(map_add_line(m, "K#updateD - word int - - - Name ends with@slow", err, sizeof err) == 1);
+    map_finish(m, "");
+    CHECK(!m->s[0].slow && m->s[1].slow && !m->s[3].slow);
+    CHECK(strcmp(m->s[1].name, "Temp") == 0 && strcmp(m->s[3].name, "Name ends with@slow") == 0);
+    car_init(c, m);
+#define LINE(c, s) car_line((c), (s), strlen(s))
+    f = LINE(c, "1#x.K#updateB#1|int:-58|int:1");
+    CHECK(!(f & CAR_FAST));
+    CHECK_STR(val(c, "temp"), "null");
+    f = LINE(c, "1#x.K#updateB#1|int:36|int:1");
+    CHECK((f & CAR_CHANGED) && !(f & CAR_FAST));
+    CHECK_STR(val(c, "temp"), "36");
+    CHECK(car_has_changes(c, 0) && !car_has_fast_changes(c));
+    f = LINE(c, "1#x.K#updateA#1|int:5|int:1");
+    CHECK((f & CAR_FAST) && car_has_fast_changes(c));
+
+    /* ignition: null while unknown, never false; optionally assumed on */
+    car_build_push(c, "update", 0, 0, 1, buf, sizeof buf, snap);
+    CHECK(strstr(buf, "\"ignition\":null") != NULL);
+    c->ignition_assume_on = 1;
+    car_build_push(c, "update", 0, 0, 1, buf, sizeof buf, snap);
+    CHECK(strstr(buf, "\"ignition\":true") != NULL);
+    LINE(c, "1#x.K#updateC#1|boolean:0|int:1");
+    car_build_push(c, "update", 0, 0, 1, buf, sizeof buf, snap);
+    CHECK(c->ignition == 0 && strstr(buf, "\"ignition\":false") != NULL); /* real value wins */
+
+    /* the capture with the lights on: gearbox temperature -58 -> null, then 36 */
+    car_init(&g_car, &g_map);
+    snprintf(path, sizeof path, "%s/capture3_lights.txt", dir);
+    CHECK(feed_file(&g_car, path, &ch) == 0);
+    CHECK_STR(val(&g_car, "gearbox_oil_temperature"), "36");
+    CHECK_STR(val(&g_car, "low_beam"), "(no such sensor)"); /* disabled in the snapshot */
+    CHECK_STR(val(&g_car, "turn_signal"), "off"); /* field 2 = 0: re-enabled after the drive */
+    {
+        struct dsi_line l;
+        const char *s = "1#org.dsi.ifc.carvehiclestates.DSICarVehicleStatesListener#updateDynamicVehicleInfoMidFrequent#1|"
+                        "{org.dsi.ifc.carvehiclestates.DynamicVehicleInfoMidFrequent:0:-58:0:0:0:0:0:0:0:1:0:0:0:0:0:0:0:0:0:0:0:0}|int:1";
+        CHECK(dsi_parse_line(s, strlen(s), &l) == 0);
+        car_feed(&g_car, &l);
+        CHECK_STR(val(&g_car, "gearbox_oil_temperature"), "null");
+    }
+    {
+        int i, nslow = 0;
+        for (i = 0; i < g_map.n; i++)
+            nslow += g_map.s[i].slow;
+        /* odometer, range, 6 trip, 2 consumption, 2 SIA km, gearbox temp, brake, current gear,
+         * 4 tyre pressures, 4 tyre temperatures, 4 tyre states */
+        CHECK(nslow == 27);
+    }
+    free(snap);
+    free(c);
+    free(m);
+}
+
+/* ------------------------------------------------------------------ hold:<ms> + drive captures */
+static void test_hold(void)
+{
+    struct map *m = malloc(sizeof *m);
+    struct car *c = malloc(sizeof *c);
+    char err[200];
+    int f;
+    map_init(m);
+    CHECK(map_add_line(m, "K#updateT - blink enum:0=off,1=left,2=right|hold:1500 - enum - Blink", err, sizeof err) == 1);
+    CHECK(map_add_line(m, "K#updateU - bad int|hold:x - - - Bad", err, sizeof err) == -1);
+    CHECK(map_add_line(m, "K#updateU - bad hold:100 - - - Only hold", err, sizeof err) == -1);
+    map_finish(m, "");
+    CHECK(m->s[0].hold_ms == 1500 && m->s[0].is_enum && !m->s[0].binary);
+    car_init(c, m);
+    c->now_ms = 1000;
+    f = LINE(c, "1#x.K#updateT#1|int:0|int:1");
+    CHECK_STR(val(c, "blink"), "off");              /* first value: applied */
+    c->now_ms = 2000;
+    f = LINE(c, "1#x.K#updateT#1|int:2|int:1");
+    CHECK((f & CAR_FAST) && strcmp(val(c, "blink"), "right") == 0);
+    c->now_ms = 2400;
+    f = LINE(c, "1#x.K#updateT#1|int:0|int:1");     /* blink pause: held */
+    CHECK(f == 0 && strcmp(val(c, "blink"), "right") == 0 && car_next_hold(c) == 3500);
+    c->now_ms = 2800;
+    LINE(c, "1#x.K#updateT#1|int:2|int:1");          /* blinking again: pending off cancelled */
+    CHECK(car_next_hold(c) == 0);
+    c->now_ms = 3200;
+    LINE(c, "1#x.K#updateT#1|int:0|int:1");          /* last blink at 2800 -> off at 4300 */
+    c->now_ms = 4299;
+    CHECK(car_tick(c) == 0 && strcmp(val(c, "blink"), "right") == 0);
+    c->now_ms = 4300;
+    f = car_tick(c);
+    CHECK((f & CAR_FAST) && strcmp(val(c, "blink"), "off") == 0 && car_next_hold(c) == 0);
+    c->now_ms = 9000;
+    LINE(c, "1#x.K#updateT#1|int:1|int:1");
+    c->now_ms = 20000;                               /* a late rest after a long blink-free gap */
+    LINE(c, "1#x.K#updateT#1|int:0|int:1");
+    CHECK_STR(val(c, "blink"), "off");              /* hold already expired: immediate */
+    LINE(c, "1#x.K#updateT#1|$|int:1");
+    CHECK_STR(val(c, "blink"), "null");
+    free(c);
+    free(m);
+}
+
+/* feed a capture using the tracer timestamps as the clock; record changes of one sensor */
+static void feed_timed(struct car *c, const char *path, const char *watch, char *seq, size_t seqsz)
+{
+    FILE *f = fopen(path, "rb");
+    char *line = malloc(65536);
+    char last[VAL_MAX] = "";
+    seq[0] = 0;
+    if (!f || !line) {
+        CHECK(0);
+        free(line);
+        if (f)
+            fclose(f);
+        return;
+    }
+    while (fgets(line, 65536, f)) {
+        struct dsi_line l;
+        size_t n = strlen(line);
+        while (n && (line[n - 1] == '\n' || line[n - 1] == '\r'))
+            line[--n] = 0;
+        if (dsi_parse_line(line, n, &l) == 0) {
+            c->now_ms = l.ms;
+            car_tick(c);
+        }
+        car_line(c, line, n);
+        if (strcmp(val(c, watch), last) != 0) {
+            scopy(last, sizeof last, val(c, watch), (size_t)-1);
+            snprintf(seq + strlen(seq), seqsz - strlen(seq), "%s%s", seq[0] ? "," : "", last);
+        }
+    }
+    c->now_ms += 600000;
+    car_tick(c);
+    if (strcmp(val(c, watch), last) != 0)
+        snprintf(seq + strlen(seq), seqsz - strlen(seq), ",%s", val(c, watch));
+    fclose(f);
+    free(line);
+}
+
+static void test_drive(const char *dir)
+{
+    char path[512], seq[512];
+    /* drive1: indicator on while pulling away, then driving */
+    car_init(&g_car, &g_map);
+    snprintf(path, sizeof path, "%s/drive1.txt", dir);
+    feed_timed(&g_car, path, "turn_signal", seq, sizeof seq);
+    /* 0/2 toggles every 400 ms for ~6 s: one "right" period instead of ~15 flaps */
+    CHECK_STR(seq, "(none),off,right,off");
+    CHECK_STR(val(&g_car, "speed_above_threshold"), "true");
+    CHECK_STR(val(&g_car, "gear_selector"), "none"); /* reads 0 while moving */
+    car_init(&g_car, &g_map);
+    feed_timed(&g_car, path, "current_gear", seq, sizeof seq);
+    CHECK(strncmp(seq, "(none),0,1,2", 12) == 0); /* 1 -> 2 while accelerating */
+
+    /* drive3: tyre menu opened, speed back under the threshold at the end */
+    car_init(&g_car, &g_map);
+    snprintf(path, sizeof path, "%s/drive3_15min.txt", dir);
+    feed_timed(&g_car, path, "speed_above_threshold", seq, sizeof seq);
+    CHECK(strstr(seq, "false") != NULL);
+    CHECK_STR(val(&g_car, "tyre_pressure_fl"), "2.8");
+    CHECK_STR(val(&g_car, "tyre_pressure_fr"), "2.8");
+    CHECK_STR(val(&g_car, "tyre_pressure_rl"), "2.6");
+    CHECK_STR(val(&g_car, "tyre_pressure_rr"), "2.6");
+    CHECK_STR(val(&g_car, "tyre_temp_fl"), "16");
+    CHECK_STR(val(&g_car, "tyre_temp_fr"), "15");
+    CHECK_STR(val(&g_car, "tyre_temp_rr"), "14");
+    CHECK_STR(val(&g_car, "tyre_state_fl"), "ok");
+    CHECK_STR(val(&g_car, "tyre_state_rr"), "ok");
+    {   /* the spare wheel's n/a markers never leak as values */
+        struct dsi_line l;
+        const char *s = "1#org.dsi.ifc.carcomfort.DSICarComfortListener#updateRDKTireDisplay#1|"
+                        "{org.dsi.ifc.carcomfort.RDKTireDisplayData:{org.dsi.ifc.carcomfort.RDKWheelStates:0:0:0:0:5:0}:"
+                        "{org.dsi.ifc.carcomfort.RDKWheelPressures:0:32768:28:26:26:32768}:"
+                        "{org.dsi.ifc.carcomfort.RDKWheelPressures:0:0:0:0:0:0}:"
+                        "{org.dsi.ifc.carcomfort.RDKWheelTemperatures:0:-60:15:14:14:-60}}|int:1";
+        CHECK(dsi_parse_line(s, strlen(s), &l) == 0);
+        car_feed(&g_car, &l);
+        CHECK_STR(val(&g_car, "tyre_pressure_fl"), "null");
+        CHECK_STR(val(&g_car, "tyre_temp_fl"), "null");
+    }
+}
+
+static void test_b64(void)
+{
+    unsigned char out[32];
+    char enc[32];
+    CHECK(b64_decode("TUFTS0VE", 8, out, sizeof out) == 6 && memcmp(out, "MASKED", 6) == 0);
+    CHECK(b64_decode("YQ==", 4, out, sizeof out) == 1 && out[0] == 'a');
+    CHECK(b64_decode("@@", 2, out, sizeof out) == -1);
+    CHECK(b64_encode((const unsigned char *)"ab", 2, enc, sizeof enc) == 4);
+    CHECK_STR(enc, "YWI=");
+}
+
+int main(int argc, char **argv)
+{
+    const char *fx = argc > 1 ? argv[1] : "tests/fixtures";
+    log_open("-", 0, LOG_ERR);
+    test_dsi();
+    test_map();
+    test_value_truth();
+    test_captures(fx);
+    test_push();
+    test_messages_cap();
+    test_json();
+    test_http();
+    test_conf();
+    test_ws();
+    test_dns();
+    test_events(fx);
+    test_hold();
+    test_drive(fx);
+    test_b64();
+    printf("unit tests: %d checks, %d failed\n", g_count, g_fail);
+    return g_fail ? 1 : 0;
+}
