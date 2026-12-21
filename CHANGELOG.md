@@ -4,7 +4,11 @@ All notable changes to this repository. Versions: the repository/release version
 versions of its three parts: the daemon `hamib`, the Home Assistant integration `ha_mmi`
 (`manifest.json`) and the SD installer.
 
-## Unreleased: code review fixes
+## v0.3.3 (2026-12-21): first release
+
+Release assets: `hamib` (daemon, dynamically linked against the head unit's `libc.so.3` and
+`libsocket.so.3`) and `sd_installer.zip`. The dynamic daemon was run on the car (MHI2,
+K3346): pushes over LTE, tunnel restart and close on ignition off.
 
 This repository (`ha_mmi`) is now the only source of truth: the integration in
 `custom_components/ha_mmi`, the daemon in `daemon/`, the SD installer in `sd_installer/`. It
