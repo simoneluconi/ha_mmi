@@ -27,7 +27,11 @@ SCRIPTS=${0%/*}
 # The HMI files and /mnt/ota live on the MMX. M.I.B. may run us on the RCC: forward.
 if [ -z "${HA_MMI_ROOT:-}" ] && [ ! -d /mnt/app/eso/hmi/lsd ] && [ -d /net/mmx/mnt/app/eso/hmi/lsd ]; then
     echo "ha_mmi: forwarding to the MMX"
-    exec on -f mmx /bin/ksh "$0" "$CARD"
+    on -f mmx /bin/ksh "$0" "$CARD"
+    rc=$?
+    # 0/1 = the script ran on the MMX and printed its own result line
+    [ "$rc" -le 1 ] || echo "FAILED: could not run the installer on the MMX (on -f mmx: rc $rc)"
+    exit $rc
 fi
 
 # ---------------------------------------------------------------- the card

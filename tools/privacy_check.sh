@@ -23,7 +23,7 @@ PATTERNS='192\.168\.[0-9]+\.[0-9]+ ## LAN IP 192.168.x.x
 eyJ[A-Za-z0-9_-]{20,}\. ## JWT (Home Assistant long-lived token)
 car_token=[A-Za-z0-9_-]{20,} ## car_token value
 [Tt]oken[^a-z]{0,4}[:=][ ]*["]?[A-Za-z0-9_-]{30,} ## token value
-[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z]{2,} ## email address
+[A-Za-z0-9][A-Za-z0-9._%+-]*@[A-Za-z0-9-]+\.[A-Za-z]{2,} ## email address
 (^|[^A-Za-z0-9])(WAU|WUA|WA1|TRU|WVW|WVG|WV1|WV2)[A-HJ-NPR-Z0-9]{14}([^A-Za-z0-9]|$) ## VIN
 (^|[^0-9A-Fa-f:])([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}([^0-9A-Fa-f:]|$) ## MAC address
 (^|[^0-9])[0-9]{15}([^0-9]|$) ## 15-digit number (IMEI/IMSI?)
@@ -55,7 +55,8 @@ done
 if git rev-parse HEAD >/dev/null 2>&1; then
     echo "== git history ($(git rev-list --all | grep -c .) commits: file contents and messages)"
     LOG=$(mktemp)
-    git log --all -p --format='commit %H%n%an%n%B' -- . ':!daemon/third_party' > "$LOG"
+    # file contents and commit messages (author names/emails are listed separately below)
+    git log --all -p --format='commit %H%n%B' -- . ':!daemon/third_party' > "$LOG"
     echo "$PATTERNS" | while IFS= read -r line; do
         pat=${line%% ## *}; desc=${line#* ## }
         [ -n "$pat" ] || continue
