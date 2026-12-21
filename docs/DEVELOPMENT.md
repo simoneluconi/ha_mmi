@@ -71,6 +71,22 @@ python -m pytest          # tests/, tests_standalone/ and tools/decoder/ (see py
 
 `python tests_standalone/test_protocol.py` runs the protocol tests anywhere (no Home Assistant).
 
+### Brand images
+
+`custom_components/ha_mmi/brand/` holds the integration's icon (`icon.png` 256×256,
+`icon@2x.png` 512×512 and `dark_` variants for dark themes). Home Assistant 2026.x serves the
+`brand/` folder of a custom integration itself (`logo.png` falls back to `icon.png`), so the
+device and integration pages show it without the central brands repository. The artwork is
+original (a house with a generic car, no car-maker marks) and is drawn by
+`tools/make_brand_icons.py` (Pillow); change the script, not the PNGs.
+
+Older Home Assistant versions only load brand images from
+[home-assistant/brands](https://github.com/home-assistant/brands). To submit them there once the
+repository is public: fork it, add `custom_integrations/ha_mmi/icon.png`, `icon@2x.png`,
+`dark_icon.png`, `dark_icon@2x.png` (same files; PNG, transparent background, trimmed, square
+icons 256/512 px), check them with the repository's own validation (`script/validate` or its CI),
+and open a pull request titled "Add ha_mmi (MMI Bridge)". The domain must match `manifest.json`.
+
 ## The SD installer
 
 The scripts run on the head unit's `/bin/ksh` (pdksh): POSIX subset, no `local`, no arrays, no
