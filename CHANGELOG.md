@@ -4,6 +4,45 @@ All notable changes to this repository. Versions: the repository/release version
 versions of its three parts: the daemon `hamib`, the Home Assistant integration `ha_mmi`
 (`manifest.json`) and the SD installer.
 
+## Unreleased: code review fixes
+
+This repository (`ha_mmi`) is now the only source of truth: the integration in
+`custom_components/ha_mmi`, the daemon in `daemon/`, the SD installer in `sd_installer/`. It
+supersedes the separate development repositories `hamib` (daemon) and `ha_integration`
+(integration), which are no longer updated.
+
+- **ha_mmi 0.2.1** (integration):
+  - Tunnel frame size: the 16 KB protocol limit is the data per frame (16384 bytes), so a frame
+    is at most 3 + 16384 = 16387 bytes; documented as the wire contract in
+    [docs/PROTOCOL.md](docs/PROTOCOL.md) (the daemon used to reject full-size frames from Home
+    Assistant and close the tunnel, which broke scp/sftp uploads).
+  - The car's WebSocket close reason (`idle`, `ignition_off`, `tunnel_close`, `disabled`) turns
+    the tunnel switch off; before, a daemon idle timeout looked like a drop and the tunnel was
+    reopened every ~10 minutes. Unexplained drops still keep the switch on.
+  - Data towards LAN clients goes through a bounded queue per channel (1 MiB) written by the
+    channel's own task: a stalled client loses only its channel instead of blocking the
+    WebSocket receive loop for up to 20 s (which could also trip aiohttp's heartbeat and drop
+    every channel).
+  - The tunnel teardown always completes (it is shielded from aiohttp's handler cancellation);
+    the `disconnected` event and the sensor state no longer get lost when a channel was open.
+  - Changing `tunnel_bind`/`tunnel_port` in the options moves a running listener at once; the
+    tunnel binary sensor's `listen` attribute shows the address actually bound.
+  - An id dropped by a startup push and sent again later gets its entity back (no reload
+    needed); an id that changes kind (sensor ↔ binary_sensor) gets its old entity removed and
+    a new one of the new kind.
+  - A newly accepted daemon boot is written to disk before the push is answered (it was only
+    saved after 15 s: a crash in between made every later push of that run look stale).
+  - Display precision: optional schema key `precision`, else 0 decimals for km/m/mi and 1 for
+    speeds, consumption, temperatures and pressures (no more "170,300.00 km").
+  - The map's `ignition` sensor no longer creates a second "Ignition" entity next to the
+    built-in one; an existing duplicate is removed at setup.
+  - Brand icon (`custom_components/ha_mmi/brand/`, original artwork), served locally by Home
+    Assistant 2026.x.
+- **SD installer 0.1.1**: a failed hand-over from the RCC to the MMX (`on -f mmx`, any return
+  code) now always ends with `FAILED: could not run on the MMX (...)`: the MMX run leaves a
+  result marker on the card, and the RCC checks it. The final `FAILED:` line is now really
+  the last line.
+
 ## 0.1.0 (unreleased): first public layout
 
 First version of the combined repository. Status: **experimental, tested on one Audi A4 B9 with
