@@ -249,6 +249,37 @@ check "check: ALL OK with the fake binary" '[ $RESULT = ok ]'
 run frobnicate
 check "unknown action fails" '[ $RESULT = failed ] && grep -q "unknown action" $SB/out.txt'
 
+# ================================================================== RCC -> MMX hand-over
+echo "== forwarding to the MMX (on -f mmx)"
+lastline() { awk 'NF { l = $0 } END { print l }' "$SB/out.txt"; }
+run_fwd() {    # run_fwd ACTION: as run, but through the RCC -> MMX forwarding path
+    printf '%s\n' "$1" > "$C/ha_mmi/action.txt"
+    ( cd "$SB" && HA_MMI_FORCE_FORWARD=1 HA_MMI_ROOT=$U HA_MMI_PATH_PREFIX=$SHIMS HA_MMI_KSH=$SH \
+        VOLUME=$C "$SH" "$C/mod/command.sh" ) > "$SB/out.txt" 2>&1
+}
+cp "$SHIMS/on" "$SB/on.fail"
+# a working "on -f mmx /bin/ksh SCRIPT ARGS": runs SCRIPT with our shell, as the MMX would
+printf '#!/bin/sh\n[ "$1" = -f ] || exit 2\nshift 3\nunset HA_MMI_FORCE_FORWARD\nexec "$HA_MMI_KSH" "$@"\n' > "$SHIMS/on"
+chmod 755 "$SHIMS/on"
+run_fwd status
+check "forwarded run: the MMX result is the final line (ALL OK)" '[ "$(lastline)" = "ALL OK." ] && grep -q "forwarding to the MMX" $SB/out.txt'
+check "forwarded run: result marker written by the MMX run" 'awk "{ exit !(\$2 == 0) }" $C/ha_mmi/.result'
+run_fwd frobnicate
+check "forwarded run that fails: its own FAILED line is the final one" \
+    'lastline | grep -q "^FAILED: unknown action" && ! grep -q "could not run on the MMX" $SB/out.txt'
+# "on" fails without running anything (rc 1, like a missing node): a stale marker must not count
+cp "$SB/on.fail" "$SHIMS/on"
+run_fwd status
+check "hand-over failed (rc 1): final line FAILED: could not run on the MMX" \
+    'lastline | grep -q "^FAILED: could not run on the MMX (on -f mmx: rc 1"'
+# "on" runs the script, but it dies before printing its result
+printf '#!/bin/sh\necho "ha_mmi 0.x: status (log: ha_mmi/log.txt)"\nexit 1\n' > "$SHIMS/on"
+run_fwd status
+check "MMX run died early: final line FAILED: could not run on the MMX" \
+    'lastline | grep -q "^FAILED: could not run on the MMX"'
+cp "$SB/on.fail" "$SHIMS/on"
+rm -f "$C/ha_mmi/.result"
+
 # ================================================================== uninstall
 echo "== uninstall"
 run uninstall; show

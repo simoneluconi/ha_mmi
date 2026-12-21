@@ -20,19 +20,40 @@ export PATH
 unset LD_PRELOAD
 
 CARD=${1:-}
+# Set when the RCC forwarded us to the MMX: written to the card's result marker at the end.
+RESULT_TOKEN=${2:-}
 SCRIPTS=${0%/*}
 [ "$SCRIPTS" = "$0" ] && SCRIPTS=.
 [ -n "$CARD" ] || CARD=${SCRIPTS%/ha_mmi/scripts}
 
 # The HMI files and /mnt/ota live on the MMX. M.I.B. may run us on the RCC: forward.
-if [ -z "${HA_MMI_ROOT:-}" ] && [ ! -d /mnt/app/eso/hmi/lsd ] && [ -d /net/mmx/mnt/app/eso/hmi/lsd ]; then
+# (HA_MMI_FORCE_FORWARD: tests/sandbox_test.sh exercises this path with a fake "on".)
+if [ -n "${HA_MMI_FORCE_FORWARD:-}" ] ||
+   { [ -z "${HA_MMI_ROOT:-}" ] && [ ! -d /mnt/app/eso/hmi/lsd ] && [ -d /net/mmx/mnt/app/eso/hmi/lsd ]; }; then
     echo "ha_mmi: forwarding to the MMX"
-    on -f mmx /bin/ksh "$0" "$CARD"
+    # The MMX run writes "<token> <rc>" to ha_mmi/.result on the card when it has printed its
+    # final ALL OK / FAILED line. No marker with our token = it never got that far (on -f
+    # failed, ksh missing, killed ...): then this line is the final one.
+    tok=$$.${RANDOM:-0}
+    rm -f "$CARD/ha_mmi/.result" 2>/dev/null
+    on -f mmx /bin/ksh "$0" "$CARD" "$tok"
     rc=$?
-    # 0/1 = the script ran on the MMX and printed its own result line
-    [ "$rc" -le 1 ] || echo "FAILED: could not run the installer on the MMX (on -f mmx: rc $rc)"
+    got=$(awk 'NR == 1 { print $1; exit }' "$CARD/ha_mmi/.result" 2>/dev/null)
+    if [ "$got" != "$tok" ]; then
+        echo "FAILED: could not run on the MMX (on -f mmx: rc $rc, no result from the MMX run)"
+        [ "$rc" = 0 ] && rc=1
+    fi
     exit $rc
 fi
+
+# result_exit RC: leave the marker for a forwarding RCC run, then exit.
+result_exit() {
+    if [ -n "$RESULT_TOKEN" ] && [ -n "${OUT:-}" ]; then
+        echo "$RESULT_TOKEN $1" > "$OUT/.result" 2>/dev/null
+        sync
+    fi
+    exit "$1"
+}
 
 # ---------------------------------------------------------------- the card
 can_write() { : > "$1/ha_mmi/.write_test" 2>/dev/null && rm -f "$1/ha_mmi/.write_test"; }
@@ -53,8 +74,8 @@ WORK=$OUT/work
 LOG=$OUT/log.txt
 mkdir -p "$WORK" "$OUT/backup" || { echo "FAILED: cannot create $WORK"; exit 1; }
 
-. "$OUT/scripts/lib.sh" || { echo "FAILED: $OUT/scripts/lib.sh missing"; exit 1; }
-. "$OUT/scripts/extras.sh" || { echo "FAILED: $OUT/scripts/extras.sh missing"; exit 1; }
+. "$OUT/scripts/lib.sh" || { echo "FAILED: $OUT/scripts/lib.sh missing"; result_exit 1; }
+. "$OUT/scripts/extras.sh" || { echo "FAILED: $OUT/scripts/extras.sh missing"; result_exit 1; }
 
 # Run counter instead of a timestamp (the unit has no date command and its clock says 1970).
 RUN=$(awk '{ print $1 + 1; exit }' "$OUT/.runs" 2>/dev/null)
@@ -563,8 +584,8 @@ if [ "$FAILS" = 0 ]; then
         *)
             say "ALL OK." ;;
     esac
-    exit 0
+    result_exit 0
 fi
-say "FAILED: $FIRST_FAIL"
 say "($FAILS problem(s); details in ha_mmi/log.txt. Nothing was left half-written.)"
-exit 1
+say "FAILED: $FIRST_FAIL"
+result_exit 1

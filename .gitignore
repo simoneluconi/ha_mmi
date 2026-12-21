@@ -36,6 +36,7 @@ sd_installer/ha_mmi/status.txt
 sd_installer/ha_mmi/diag.txt
 sd_installer/ha_mmi/check.txt
 sd_installer/ha_mmi/.runs
+sd_installer/ha_mmi/.result
 sd_installer/ha_mmi/work/
 sd_installer/ha_mmi/backup/
 

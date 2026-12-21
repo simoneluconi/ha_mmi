@@ -6,7 +6,7 @@
 # tar, which, curl, wget, nc, openssl, reboot. Never pipe data into a backgrounded command,
 # never rename() across /tmp (= /dev/shmem): work files live on the SD card.
 
-HA_MMI_VERSION=0.1.0
+HA_MMI_VERSION=0.1.1
 
 # Every unit path goes through $R so the scripts can run against a sandbox copy of the unit
 # (tests/sandbox_test.sh sets HA_MMI_ROOT). On the unit R is empty.
