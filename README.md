@@ -25,8 +25,26 @@ over the MMI's own LTE connection. No OBD dongle, no cloud service, no Audi acco
 
 ## Screenshots
 
-*(placeholder: Home Assistant device page with the car's sensors, the green-menu console after
-an install)*
+A Home Assistant dashboard built only from the entities this integration creates (the YAML is
+in [docs/HOME_ASSISTANT.md](docs/HOME_ASSISTANT.md#example-dashboard)). Real data from the test
+car, with an evening drive between about 22:00 and 22:30.
+
+**Overview:** ignition, last push, odometer, range, fuel level, drive select, gear, lights,
+climate, service intervals (this car is overdue for its oil change), gearbox oil temperature,
+trip computer and the SSH tunnel switch.
+
+![Dashboard overview](docs/images/dashboard_overview.png)
+
+**History:** fuel level and range, gearbox oil warming up during the drive, the trip distance
+counting up, and the ignition, lights and climate timeline.
+
+![Dashboard history graphs](docs/images/dashboard_history.png)
+
+**Device page** of the car in Home Assistant (*Settings → Devices & services → MMI Bridge*):
+
+![Home Assistant device page](docs/images/device_page.png)
+
+*(still to come: the green-menu console after an install)*
 
 ## Quick start
 

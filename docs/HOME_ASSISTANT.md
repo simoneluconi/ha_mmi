@@ -281,6 +281,275 @@ actions:
       message: "Command {{ trigger.event.data.type }} failed: {{ trigger.event.data.msg }}"
 ```
 
+## Example dashboard
+
+The dashboard in the README screenshots, made only of this integration's entities.
+To use it: **Settings → Dashboards → Add dashboard → New dashboard from scratch**, open
+it, then **⋮ → Edit dashboard → ⋮ → Raw configuration editor** and paste the YAML below.
+
+Entity IDs assume the name "Audi A4" and the sensor names of the default `hamib` map.
+Entity IDs are made from the entity names in the language Home Assistant used when the
+entities were created. With Home Assistant in another language, the three built-in
+entities get other IDs: in Italian they are `sensor.audi_a4_ultimo_contatto`,
+`binary_sensor.audi_a4_quadro_acceso` and `switch.audi_a4_tunnel_ssh`. Check the device
+page and adjust the IDs.
+
+`hours_to_show: 2` frames one drive, as in the screenshots. Use `24` or more for
+everyday use. TPMS values exist only while the car displays them and are `unknown` when
+parked, so the tyres have their own view.
+
+```yaml
+title: Audi A4 (MMI Bridge)
+views:
+  - title: Overview
+    path: overview
+    icon: mdi:car
+    type: sections
+    max_columns: 3
+    sections:
+      - type: grid
+        cards:
+          - type: heading
+            heading: Car status
+            icon: mdi:car-info
+          - type: tile
+            entity: binary_sensor.audi_a4_ignition
+            name: Ignition
+          - type: tile
+            entity: sensor.audi_a4_last_seen
+            name: Last seen
+            icon: mdi:access-point-network
+          - type: tile
+            entity: sensor.audi_a4_odometer
+            name: Odometer
+          - type: tile
+            entity: sensor.audi_a4_range
+            name: Range
+          - type: gauge
+            entity: sensor.audi_a4_fuel_level
+            name: Fuel level
+            min: 0
+            max: 100
+            needle: true
+            severity:
+              red: 0
+              yellow: 15
+              green: 30
+          - type: tile
+            entity: sensor.audi_a4_audi_drive_select
+            name: Drive select
+          - type: tile
+            entity: sensor.audi_a4_gear_selector
+            name: Gear selector
+          - type: tile
+            entity: binary_sensor.audi_a4_lights_on_night_design
+            name: Lights on
+          - type: tile
+            entity: binary_sensor.audi_a4_climate_control
+            name: Climate control
+      - type: grid
+        cards:
+          - type: heading
+            heading: Service
+            icon: mdi:wrench-clock
+          - type: tile
+            entity: sensor.audi_a4_oil_change_due_in_distance
+            name: Oil change due in
+          - type: tile
+            entity: sensor.audi_a4_oil_change_due_in_time
+            name: Oil change due in
+          - type: tile
+            entity: sensor.audi_a4_inspection_due_in_distance
+            name: Inspection due in
+          - type: tile
+            entity: sensor.audi_a4_inspection_due_in_time
+            name: Inspection due in
+          - type: tile
+            entity: sensor.audi_a4_oil_level_status
+            name: Oil level
+          - type: tile
+            entity: binary_sensor.audi_a4_fuel_reserve_warning
+            name: Fuel reserve
+          - type: tile
+            entity: sensor.audi_a4_gearbox_oil_temperature
+            name: Gearbox oil temperature
+            grid_options:
+              columns: 12
+              rows: 2
+            features_position: bottom
+            features:
+              - type: trend-graph
+                hours_to_show: 2
+          - type: heading
+            heading: Diagnostics
+            heading_style: subtitle
+            icon: mdi:console
+          - type: tile
+            entity: switch.audi_a4_ssh_tunnel
+            name: SSH tunnel
+            features_position: inline
+            features:
+              - type: toggle
+          - type: tile
+            entity: binary_sensor.audi_a4_tunnel
+            name: Tunnel connected
+      - type: grid
+        cards:
+          - type: heading
+            heading: Trip computer
+            icon: mdi:map-marker-distance
+          - type: heading
+            heading: Since start
+            heading_style: subtitle
+          - type: tile
+            entity: sensor.audi_a4_trip_since_start_distance
+            name: Distance
+          - type: tile
+            entity: sensor.audi_a4_trip_since_start_average_speed
+            name: Avg speed
+          - type: tile
+            entity: sensor.audi_a4_trip_since_start_average_consumption
+            name: Avg consumption
+          - type: tile
+            entity: sensor.audi_a4_trip_since_start_driving_time
+            name: Driving time
+          - type: heading
+            heading: Long term
+            heading_style: subtitle
+          - type: tile
+            entity: sensor.audi_a4_trip_long_term_distance
+            name: Distance
+          - type: tile
+            entity: sensor.audi_a4_trip_long_term_average_speed
+            name: Avg speed
+          - type: tile
+            entity: sensor.audi_a4_trip_long_term_average_consumption
+            name: Avg consumption
+          - type: tile
+            entity: sensor.audi_a4_trip_long_term_driving_time
+            name: Driving time
+  - title: History
+    path: history
+    icon: mdi:chart-line
+    type: sections
+    max_columns: 2
+    sections:
+      - type: grid
+        cards:
+          - type: heading
+            heading: Fuel and range
+            icon: mdi:gas-station
+          - type: history-graph
+            hours_to_show: 2
+            grid_options:
+              columns: 12
+            entities:
+              - entity: sensor.audi_a4_fuel_level
+                name: Fuel level
+              - entity: sensor.audi_a4_range
+                name: Range
+          - type: heading
+            heading: Ignition and lights
+            icon: mdi:key
+          - type: history-graph
+            hours_to_show: 2
+            grid_options:
+              columns: 12
+            entities:
+              - entity: binary_sensor.audi_a4_ignition
+                name: Ignition
+              - entity: binary_sensor.audi_a4_lights_on_night_design
+                name: Lights on
+              - entity: binary_sensor.audi_a4_climate_control
+                name: Climate control
+      - type: grid
+        cards:
+          - type: heading
+            heading: Gearbox oil temperature
+            icon: mdi:thermometer
+          - type: history-graph
+            hours_to_show: 2
+            grid_options:
+              columns: 12
+            entities:
+              - entity: sensor.audi_a4_gearbox_oil_temperature
+                name: Gearbox oil
+          - type: heading
+            heading: Trip distance since start
+            icon: mdi:map-marker-distance
+          - type: history-graph
+            hours_to_show: 2
+            grid_options:
+              columns: 12
+            entities:
+              - entity: sensor.audi_a4_trip_since_start_distance
+                name: Distance since start
+  - title: Tyres
+    path: tyres
+    icon: mdi:car-tire-alert
+    type: sections
+    max_columns: 2
+    sections:
+      - type: grid
+        cards:
+          - type: heading
+            heading: Tyre pressure
+            icon: mdi:car-tire-alert
+          - type: tile
+            entity: sensor.audi_a4_tyre_pressure_front_left
+            name: Front left
+          - type: tile
+            entity: sensor.audi_a4_tyre_pressure_front_right
+            name: Front right
+          - type: tile
+            entity: sensor.audi_a4_tyre_pressure_rear_left
+            name: Rear left
+          - type: tile
+            entity: sensor.audi_a4_tyre_pressure_rear_right
+            name: Rear right
+          - type: heading
+            heading: Tyre temperature
+            icon: mdi:thermometer
+          - type: tile
+            entity: sensor.audi_a4_tyre_temperature_front_left
+            name: Front left
+          - type: tile
+            entity: sensor.audi_a4_tyre_temperature_front_right
+            name: Front right
+          - type: tile
+            entity: sensor.audi_a4_tyre_temperature_rear_left
+            name: Rear left
+          - type: tile
+            entity: sensor.audi_a4_tyre_temperature_rear_right
+            name: Rear right
+      - type: grid
+        cards:
+          - type: heading
+            heading: Tyre history (TPMS, while the car displays it)
+            icon: mdi:chart-line
+          - type: history-graph
+            hours_to_show: 2
+            grid_options:
+              columns: 12
+            entities:
+              - entity: sensor.audi_a4_tyre_pressure_front_left
+                name: Pressure FL
+              - entity: sensor.audi_a4_tyre_pressure_front_right
+                name: Pressure FR
+              - entity: sensor.audi_a4_tyre_pressure_rear_left
+                name: Pressure RL
+              - entity: sensor.audi_a4_tyre_pressure_rear_right
+                name: Pressure RR
+              - entity: sensor.audi_a4_tyre_temperature_front_left
+                name: Temperature FL
+              - entity: sensor.audi_a4_tyre_temperature_front_right
+                name: Temperature FR
+              - entity: sensor.audi_a4_tyre_temperature_rear_left
+                name: Temperature RL
+              - entity: sensor.audi_a4_tyre_temperature_rear_right
+                name: Temperature RR
+```
+
 ## Security notes
 
 - Both endpoints (`/api/ha_mmi/push`, `/api/ha_mmi/tunnel`) are public
