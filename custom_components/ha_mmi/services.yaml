@@ -1,0 +1,56 @@
+send_message:
+  fields:
+    text:
+      required: true
+      example: "Cancello aperto"
+      selector:
+        text:
+          multiline: true
+    ttl_s:
+      default: 600
+      selector:
+        number:
+          min: 1
+          max: 604800
+          unit_of_measurement: s
+          mode: box
+    car_id:
+      example: "a4b9"
+      selector:
+        text:
+    device_id:
+      selector:
+        device:
+          multiple: true
+          filter:
+            integration: ha_mmi
+
+send_command:
+  fields:
+    type:
+      required: true
+      example: "noop"
+      selector:
+        text:
+    data:
+      example: '{"text": "hello"}'
+      selector:
+        object:
+    ttl_s:
+      default: 600
+      selector:
+        number:
+          min: 1
+          max: 604800
+          unit_of_measurement: s
+          mode: box
+    car_id:
+      example: "a4b9"
+      selector:
+        text:
+    device_id:
+      selector:
+        device:
+          multiple: true
+          filter:
+            integration: ha_mmi

@@ -1,0 +1,8 @@
+# Shell scripts run on the head unit's ksh: LF only, everywhere.
+* text=auto eol=lf
+*.zip binary
+*.png binary
+*.jpg binary
+# Captures are CRLF on the wire; keep them byte-exact.
+daemon/tests/fixtures/*.txt -text
+daemon/third_party/** -text

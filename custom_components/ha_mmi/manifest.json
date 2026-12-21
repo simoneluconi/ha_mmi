@@ -1,0 +1,13 @@
+{
+  "domain": "ha_mmi",
+  "name": "MMI Bridge",
+  "codeowners": [],
+  "config_flow": true,
+  "dependencies": ["http"],
+  "documentation": "https://github.com/OWNER/ha_mmi",
+  "integration_type": "device",
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/OWNER/ha_mmi/issues",
+  "requirements": [],
+  "version": "0.2.0"
+}

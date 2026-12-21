@@ -1,0 +1,5 @@
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests", "tests_standalone", "tools/decoder"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

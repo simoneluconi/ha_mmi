@@ -1,0 +1,37 @@
+{
+  "entity": {
+    "sensor": {
+      "last_seen": {
+        "default": "mdi:car-clock"
+      }
+    },
+    "binary_sensor": {
+      "ignition": {
+        "default": "mdi:car-key",
+        "state": {
+          "on": "mdi:engine",
+          "off": "mdi:engine-off"
+        }
+      },
+      "tunnel": {
+        "default": "mdi:lan-disconnect",
+        "state": {
+          "on": "mdi:lan-connect"
+        }
+      }
+    },
+    "switch": {
+      "ssh_tunnel": {
+        "default": "mdi:console-network"
+      }
+    }
+  },
+  "services": {
+    "send_message": {
+      "service": "mdi:message-text"
+    },
+    "send_command": {
+      "service": "mdi:console"
+    }
+  }
+}

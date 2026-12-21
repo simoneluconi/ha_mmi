@@ -1,0 +1,62 @@
+"""Constants for the MMI Bridge integration."""
+
+from __future__ import annotations
+
+from typing import Final
+
+DOMAIN: Final = "ha_mmi"
+
+CONF_CAR_ID: Final = "car_id"
+CONF_CAR_TOKEN: Final = "car_token"
+CONF_INTERVAL: Final = "interval_s"
+CONF_REGENERATE_TOKEN: Final = "regenerate_token"
+
+DEFAULT_NAME: Final = "Audi A4"
+DEFAULT_CAR_ID: Final = "a4b9"
+DEFAULT_INTERVAL: Final = 30
+# The daemon clamps the interval to 10-300 s, so offer the same range.
+MIN_INTERVAL: Final = 10
+MAX_INTERVAL: Final = 300
+
+PUSH_URL: Final = "/api/ha_mmi/push"
+PUSH_VIEW_NAME: Final = "api:ha_mmi:push"
+TUNNEL_URL: Final = "/api/ha_mmi/tunnel"
+TUNNEL_VIEW_NAME: Final = "api:ha_mmi:tunnel"
+
+# SSH tunnel (protocol v1.1) options.
+CONF_TUNNEL_BIND: Final = "tunnel_bind"
+CONF_TUNNEL_PORT: Final = "tunnel_port"
+CONF_TUNNEL_IDLE: Final = "tunnel_idle_min"
+DEFAULT_TUNNEL_BIND: Final = "0.0.0.0"
+DEFAULT_TUNNEL_PORT: Final = 2223
+DEFAULT_TUNNEL_IDLE: Final = 10
+EVENT_TUNNEL: Final = "ha_mmi_tunnel"
+TUNNEL_HEARTBEAT: Final = 30
+# A LAN client that does not take data for this long loses its channel
+# (instead of stalling the whole WebSocket and its heartbeat).
+TUNNEL_DRAIN_TIMEOUT: Final = 20
+TUNNEL_OPEN_TIMEOUT: Final = 15
+
+STORAGE_VERSION: Final = 1
+STORAGE_KEY_PREFIX: Final = "ha_mmi"
+# Sensor values change every push; batch the disk writes.
+STORAGE_SAVE_DELAY: Final = 15
+
+EVENT_COMMAND_RESULT: Final = "ha_mmi_command_result"
+
+SERVICE_SEND_MESSAGE: Final = "send_message"
+SERVICE_SEND_COMMAND: Final = "send_command"
+
+ATTR_TEXT: Final = "text"
+ATTR_TTL: Final = "ttl_s"
+ATTR_TYPE: Final = "type"
+ATTR_DATA: Final = "data"
+ATTR_CAR_ID: Final = "car_id"
+ATTR_DEVICE_ID: Final = "device_id"
+
+DEFAULT_TTL: Final = 600
+MAX_TTL: Final = 7 * 24 * 3600
+
+# Dispatcher signals (formatted with the config entry id).
+SIGNAL_NEW_ENTITIES: Final = "ha_mmi_new_entities_{}"
+SIGNAL_UPDATE: Final = "ha_mmi_update_{}"

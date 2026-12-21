@@ -1,0 +1,26 @@
+{
+  "v": 1,
+  "car_id": "a4b9",
+  "seq": 3,
+  "boot": 17,
+  "uptime_s": 900,
+  "event": "ignition_off",
+  "ignition": false,
+  "sensors": {
+    "odometer": 170310,
+    "range": 505,
+    "fuel_level": 58,
+    "service_due_km": 14985,
+    "service_due_days": 210,
+    "oil_change_km": 14985,
+    "oil_change_days": 210,
+    "outside_temp": 8.0,
+    "adblue_range": null,
+    "gear": "p",
+    "door_driver": true,
+    "fw_version": "MHI2_ER_AU43x_P3241",
+    "bogus": 5
+  },
+  "ack": [],
+  "results": {}
+}

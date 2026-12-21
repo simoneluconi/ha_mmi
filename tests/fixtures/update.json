@@ -1,0 +1,16 @@
+{
+  "v": 1,
+  "car_id": "a4b9",
+  "seq": 2,
+  "boot": 17,
+  "uptime_s": 71,
+  "event": "update",
+  "ignition": true,
+  "sensors": {
+    "odometer": 170297,
+    "range": 517,
+    "fuel_level": "not-a-number",
+    "trip_avg_speed": 48
+  },
+  "location": {"lat": 44.001, "lon": 11.002, "acc_m": 8, "speed_kmh": 52, "heading": 180}
+}

@@ -1,0 +1,69 @@
+"""MMI Bridge (ha_mmi): car data pushed by the hamib daemon on the head unit.
+
+The car POSTs to /api/ha_mmi/push (see view.py); pending commands queued by
+the ha_mmi.send_* services ride back in the response. The on-demand SSH
+tunnel (protocol v1.1) uses the WebSocket /api/ha_mmi/tunnel (tunnel.py).
+"""
+
+from __future__ import annotations
+
+from homeassistant.const import Platform
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import config_validation as cv, device_registry as dr
+from homeassistant.helpers.storage import Store
+from homeassistant.helpers.typing import ConfigType
+
+from .car import AudiCar, AudiMmiConfigEntry, storage_key
+from .const import DOMAIN, STORAGE_VERSION
+from .services import async_setup_services
+from .view import AudiMmiPushView, AudiMmiTunnelView
+
+PLATFORMS: list[Platform] = [
+    Platform.SENSOR,
+    Platform.BINARY_SENSOR,
+    Platform.DEVICE_TRACKER,
+    Platform.SWITCH,
+]
+
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Register the push view and the services once per hass instance."""
+    hass.http.register_view(AudiMmiPushView())
+    hass.http.register_view(AudiMmiTunnelView())
+    async_setup_services(hass)
+    return True
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: AudiMmiConfigEntry) -> bool:
+    """Set up one car."""
+    car = AudiCar(hass, entry)
+    await car.async_load()
+
+    device = dr.async_get(hass).async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, car.car_id)},
+        name=car.name,
+        manufacturer="Audi",
+        model="MMI (hamib)",
+    )
+    car.device_id = device.id
+
+    entry.runtime_data = car
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    return True
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: AudiMmiConfigEntry) -> bool:
+    """Unload a car: stop the tunnel, flush its state to disk."""
+    unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if unloaded:
+        await entry.runtime_data.tunnel.async_shutdown()
+        await entry.runtime_data.async_flush()
+    return unloaded
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: AudiMmiConfigEntry) -> None:
+    """Delete the stored state of a removed car."""
+    await Store(hass, STORAGE_VERSION, storage_key(entry.entry_id)).async_remove()

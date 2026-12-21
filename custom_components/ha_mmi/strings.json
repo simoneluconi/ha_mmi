@@ -1,0 +1,141 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "MMI Bridge: add a car",
+        "description": "The car's head unit (hamib daemon) pushes its data to Home Assistant. A secret token for the car is generated in the next step.",
+        "data": {
+          "name": "Name",
+          "car_id": "Car ID"
+        },
+        "data_description": {
+          "name": "Device name in Home Assistant; entity IDs start with it.",
+          "car_id": "Short ID that must match car_id in the daemon configuration (lowercase letters, digits, - and _)."
+        }
+      },
+      "token": {
+        "title": "Car token",
+        "description": "Copy this token into the daemon configuration on the car (`car_id` = `{car_id}`):\n\n`{car_token}`\n\nPush URL: `{push_url}`\n\nYou can see the token again, or generate a new one, in the integration options."
+      }
+    },
+    "error": {
+      "invalid_car_id": "Use 1-32 lowercase letters, digits, - or _."
+    },
+    "abort": {
+      "already_configured": "A car with this ID is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "MMI Bridge options",
+        "description": "Current car token (`car_id` = `{car_id}`):\n\n`{car_token}`\n\nPush URL: `{push_url}`",
+        "data": {
+          "interval_s": "Push interval while the ignition is on",
+          "tunnel_bind": "SSH tunnel listen address",
+          "tunnel_port": "SSH tunnel listen port",
+          "tunnel_idle_min": "SSH tunnel idle timeout",
+          "regenerate_token": "Generate a new token"
+        },
+        "data_description": {
+          "interval_s": "Sent to the car in every response; the daemon clamps it to 10-300 s.",
+          "tunnel_bind": "IP address the LAN listener binds to while the tunnel is up (0.0.0.0 = all interfaces). The port must be reachable from the LAN only: never forward it on the router.",
+          "tunnel_port": "TCP port of the LAN listener (ssh -p <port> root@<home-assistant>).",
+          "tunnel_idle_min": "Minutes without channel traffic before the tunnel is closed and the switch turns off.",
+          "regenerate_token": "The old token stops working immediately. Until the daemon is updated, its pushes are rejected and count as failed logins (ip_ban)."
+        }
+      },
+      "new_token": {
+        "title": "New car token",
+        "description": "The new token is active now. Copy it into the daemon configuration on the car (`car_id` = `{car_id}`):\n\n`{car_token}`"
+      }
+    },
+    "error": {
+      "invalid_bind": "Enter an IP address, e.g. 0.0.0.0 or 10.0.0.10."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "last_seen": {
+        "name": "Last seen"
+      }
+    },
+    "binary_sensor": {
+      "ignition": {
+        "name": "Ignition"
+      },
+      "tunnel": {
+        "name": "Tunnel"
+      }
+    },
+    "switch": {
+      "ssh_tunnel": {
+        "name": "SSH tunnel"
+      }
+    }
+  },
+  "exceptions": {
+    "no_car_loaded": {
+      "message": "No MMI Bridge car is set up."
+    },
+    "unknown_device": {
+      "message": "Unknown device {device_id}."
+    },
+    "no_matching_car": {
+      "message": "No MMI Bridge car matches the given target."
+    },
+    "invalid_command": {
+      "message": "Invalid command: {error}"
+    }
+  },
+  "services": {
+    "send_message": {
+      "name": "Send message",
+      "description": "Queues a text message for the car. It is delivered in the response to the next push and dropped when the car acknowledges it or the TTL expires.",
+      "fields": {
+        "text": {
+          "name": "Text",
+          "description": "Message text."
+        },
+        "ttl_s": {
+          "name": "Time to live",
+          "description": "Seconds the message stays queued if the car does not pick it up."
+        },
+        "car_id": {
+          "name": "Car ID",
+          "description": "Only this car. Default: all cars."
+        },
+        "device_id": {
+          "name": "Car",
+          "description": "Only these car devices. Default: all cars."
+        }
+      }
+    },
+    "send_command": {
+      "name": "Send command",
+      "description": "Queues a command for the car (v1 types: message, noop). Unknown types are answered by the car with ok=false.",
+      "fields": {
+        "type": {
+          "name": "Type",
+          "description": "Command type."
+        },
+        "data": {
+          "name": "Data",
+          "description": "Extra command fields (sent at the top level of the command)."
+        },
+        "ttl_s": {
+          "name": "Time to live",
+          "description": "Seconds the command stays queued if the car does not pick it up."
+        },
+        "car_id": {
+          "name": "Car ID",
+          "description": "Only this car. Default: all cars."
+        },
+        "device_id": {
+          "name": "Car",
+          "description": "Only these car devices. Default: all cars."
+        }
+      }
+    }
+  }
+}

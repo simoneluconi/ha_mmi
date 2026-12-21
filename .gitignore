@@ -1,0 +1,46 @@
+# ---- build outputs (release artifacts are built into dist/ and attached to GitHub
+#      releases, never committed; see docs/DEVELOPMENT.md "Releases")
+dist/
+daemon/build/
+daemon/out/
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.coverage
+
+# ---- secrets: real configs carry the car_token. Only the examples are tracked.
+*.conf
+!daemon/conf/hamib.example.conf
+!daemon/conf/settings.example.conf
+hamib.conf
+conf/private/
+flow_result.json
+*token*.txt
+*.secret
+.env
+
+# ---- car data: raw DSITracer captures contain the VIN. Only the VIN-masked fixtures in
+#      daemon/tests/fixtures/ are tracked (daemon/scripts/mask_capture.sh).
+*.raw.txt
+capture*.txt
+!daemon/tests/fixtures/capture*.txt
+hamib_rec/
+T[0-9][0-9][0-9][0-9][0-9][0-9][0-9].TXT
+RECSTAT.TXT
+RECBOOT.TXT
+
+# ---- installer output when a card folder is tested in place
+sd_installer/ha_mmi/log.txt
+sd_installer/ha_mmi/status.txt
+sd_installer/ha_mmi/diag.txt
+sd_installer/ha_mmi/check.txt
+sd_installer/ha_mmi/.runs
+sd_installer/ha_mmi/work/
+sd_installer/ha_mmi/backup/
+
+# ---- Audi files must never be committed (the installer patches the unit's own copies)
+traceConfig.properties*
+lsd.sh*
+usblauncher*.lua*
+lsd.jxe

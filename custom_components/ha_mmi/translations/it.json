@@ -1,0 +1,141 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "MMI Bridge: aggiungi un'auto",
+        "description": "L'unità MMI dell'auto (demone hamib) invia i dati a Home Assistant. Nel passo successivo viene generato il token segreto dell'auto.",
+        "data": {
+          "name": "Nome",
+          "car_id": "ID auto"
+        },
+        "data_description": {
+          "name": "Nome del dispositivo in Home Assistant; gli ID delle entità iniziano con questo nome.",
+          "car_id": "ID breve, deve coincidere con car_id nella configurazione del demone (lettere minuscole, cifre, - e _)."
+        }
+      },
+      "token": {
+        "title": "Token dell'auto",
+        "description": "Copia questo token nella configurazione del demone sull'auto (`car_id` = `{car_id}`):\n\n`{car_token}`\n\nURL di push: `{push_url}`\n\nPuoi rivedere il token, o generarne uno nuovo, nelle opzioni dell'integrazione."
+      }
+    },
+    "error": {
+      "invalid_car_id": "Usa da 1 a 32 lettere minuscole, cifre, - o _."
+    },
+    "abort": {
+      "already_configured": "Un'auto con questo ID è già configurata."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Opzioni MMI Bridge",
+        "description": "Token attuale dell'auto (`car_id` = `{car_id}`):\n\n`{car_token}`\n\nURL di push: `{push_url}`",
+        "data": {
+          "interval_s": "Intervallo di invio con quadro acceso",
+          "tunnel_bind": "Indirizzo di ascolto del tunnel SSH",
+          "tunnel_port": "Porta di ascolto del tunnel SSH",
+          "tunnel_idle_min": "Timeout di inattività del tunnel SSH",
+          "regenerate_token": "Genera un nuovo token"
+        },
+        "data_description": {
+          "interval_s": "Inviato all'auto in ogni risposta; il demone lo limita a 10-300 s.",
+          "tunnel_bind": "Indirizzo IP su cui ascolta il listener LAN mentre il tunnel è attivo (0.0.0.0 = tutte le interfacce). La porta deve essere raggiungibile solo dalla LAN: non inoltrarla mai sul router.",
+          "tunnel_port": "Porta TCP del listener LAN (ssh -p <porta> root@<home-assistant>).",
+          "tunnel_idle_min": "Minuti senza traffico sui canali prima che il tunnel venga chiuso e l'interruttore si spenga.",
+          "regenerate_token": "Il vecchio token smette subito di funzionare. Finché il demone non viene aggiornato, i suoi invii vengono rifiutati e contano come accessi falliti (ip_ban)."
+        }
+      },
+      "new_token": {
+        "title": "Nuovo token dell'auto",
+        "description": "Il nuovo token è già attivo. Copialo nella configurazione del demone sull'auto (`car_id` = `{car_id}`):\n\n`{car_token}`"
+      }
+    },
+    "error": {
+      "invalid_bind": "Inserisci un indirizzo IP, ad es. 0.0.0.0 o 10.0.0.10."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "last_seen": {
+        "name": "Ultimo contatto"
+      }
+    },
+    "binary_sensor": {
+      "ignition": {
+        "name": "Quadro acceso"
+      },
+      "tunnel": {
+        "name": "Tunnel"
+      }
+    },
+    "switch": {
+      "ssh_tunnel": {
+        "name": "Tunnel SSH"
+      }
+    }
+  },
+  "exceptions": {
+    "no_car_loaded": {
+      "message": "Nessuna auto MMI Bridge configurata."
+    },
+    "unknown_device": {
+      "message": "Dispositivo sconosciuto {device_id}."
+    },
+    "no_matching_car": {
+      "message": "Nessuna auto MMI Bridge corrisponde alla destinazione indicata."
+    },
+    "invalid_command": {
+      "message": "Comando non valido: {error}"
+    }
+  },
+  "services": {
+    "send_message": {
+      "name": "Invia messaggio",
+      "description": "Mette in coda un messaggio di testo per l'auto. Viene consegnato nella risposta al prossimo invio dell'auto e rimosso quando l'auto lo conferma o alla scadenza.",
+      "fields": {
+        "text": {
+          "name": "Testo",
+          "description": "Testo del messaggio."
+        },
+        "ttl_s": {
+          "name": "Durata",
+          "description": "Secondi di permanenza in coda se l'auto non lo ritira."
+        },
+        "car_id": {
+          "name": "ID auto",
+          "description": "Solo questa auto. Predefinito: tutte le auto."
+        },
+        "device_id": {
+          "name": "Auto",
+          "description": "Solo questi dispositivi auto. Predefinito: tutte le auto."
+        }
+      }
+    },
+    "send_command": {
+      "name": "Invia comando",
+      "description": "Mette in coda un comando per l'auto (tipi v1: message, noop). L'auto risponde ok=false ai tipi sconosciuti.",
+      "fields": {
+        "type": {
+          "name": "Tipo",
+          "description": "Tipo di comando."
+        },
+        "data": {
+          "name": "Dati",
+          "description": "Campi aggiuntivi del comando (inviati al livello principale del comando)."
+        },
+        "ttl_s": {
+          "name": "Durata",
+          "description": "Secondi di permanenza in coda se l'auto non lo ritira."
+        },
+        "car_id": {
+          "name": "ID auto",
+          "description": "Solo questa auto. Predefinito: tutte le auto."
+        },
+        "device_id": {
+          "name": "Auto",
+          "description": "Solo questi dispositivi auto. Predefinito: tutte le auto."
+        }
+      }
+    }
+  }
+}
