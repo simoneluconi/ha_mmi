@@ -1,0 +1,11 @@
+# USB Ethernet adapters for the usb_eth_install action, one VID:PID per line.
+# Only the AX88772 family of the stock driver (devnp-asix.so) is accepted.
+0b95:772b
+# ASIX AX88772B (also sold as AX88772C, e.g. newer D-Link DUB-E100). Tested.
+#
+# Untested, listed by the stock driver as AX88772 / AX88772A. Remove the "#" to add them:
+#0b95:7720
+#0b95:772a
+#
+# Not possible: 0b95:772c is not in the stock driver's device table. 0b95:1790 (AX88179,
+# USB 3 gigabit) is in the driver but needs other driver options; not offered.

@@ -1,0 +1,20 @@
+install
+# ^ The first word in this file is the action the green-menu script runs. Lines starting
+#   with "#" are ignored. Change "install" above to one of:
+#
+#   install          install or update hamib (default)
+#   uninstall        remove hamib and undo every change (restores the backups)
+#   status           read-only check, written to ha_mmi/status.txt
+#   disable          stop hamib and keep it off (creates /mnt/ota/app/hamib/off)
+#   enable           allow hamib to start again (removes the off file)
+#   check            one test push to Home Assistant (the car needs its data connection)
+#
+#   Optional extras (docs/EXTRAS.md):
+#   usb_eth_install  enable an ASIX AX88772B USB Ethernet adapter (IDs in usb_eth_ids.txt)
+#   usb_eth_restore  undo usb_eth_install
+#   diag             read-only USB / network diagnosis, written to ha_mmi/diag.txt
+#   ssh_harden       make the M.I.B. SSH server key-only (needs your key installed)
+#   ssh_unharden     undo ssh_harden
+#
+# Then: green menu -> M.I.B. -> run the script (see docs/INSTALL.md), and read the last
+# console line: "ALL OK" or "FAILED: ...". The full log is ha_mmi/log.txt.

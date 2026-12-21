@@ -1,0 +1,27 @@
+# hamib configuration for the ha_mmi SD installer.
+#
+# Copy this file to hamib.conf (same folder, on the SD card) and fill in the three values
+# below. The installer copies it to /mnt/ota/app/hamib/hamib.conf (mode 600) on the unit.
+# hamib.conf holds a secret (car_token): delete it from the card after the install if the
+# card is shared, and never publish it.
+
+# Your Home Assistant, reachable from the internet over HTTPS with a valid (e.g. Let's
+# Encrypt) certificate. Keep the path /api/ha_mmi/push.
+push_url=https://ha.example.com/api/ha_mmi/push
+
+# The token shown by Home Assistant when you add the "MMI Bridge" integration
+# (also under Settings -> Devices & services -> MMI Bridge -> Configure).
+car_token=PASTE_THE_TOKEN_FROM_THE_HA_MMI_CONFIG_FLOW
+
+# Must match the "Car ID" of the MMI Bridge entry in Home Assistant (default a4b9).
+car_id=a4b9
+
+# Everything else has working defaults. The full list of options with explanations is in
+# daemon/conf/hamib.example.conf in the repository. A few you may want:
+#
+# 1 = build pushes and write them to the log, but never use the network (first test):
+#dry_run=0
+# 0 error, 1 warn, 2 info, 3 debug (log: /tmp/hamib.log on the unit)
+#log_level=2
+# Optional extra TLS check (SPKI pin), see docs/SECURITY.md:
+#pin_sha256=
