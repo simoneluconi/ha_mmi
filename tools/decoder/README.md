@@ -1,0 +1,446 @@
+# DSITracer decoder: Audi MHI2 car data to Home Assistant
+
+Decoder spec and reference decoder for the text stream of the stock **DSITracer**
+(telnet `TelnetAppender`) in the MHI2 HMI of an Audi A4 B9 2.0 TDI, firmware K3346.
+Offline work: built from captures taken on the test car. No contact with the
+car or with Home Assistant.
+
+> **Status of this document.** This is the original research write-up. Parts of it
+> (the sensor table and the "Power state" section) describe an earlier state of the map:
+> the daemon now uses `DSIPowerManagementListener#updateClampSignal` (terminal 15) as the
+> ignition. The authoritative, current list of sensors is [`docs/SENSORS.md`](../../docs/SENSORS.md),
+> and the map itself is [`daemon/conf/ha_sensors.map`](../../daemon/conf/ha_sensors.map) (the
+> only copy in this repository). Research notes: [`docs/research/`](../../docs/research/README.md).
+
+| File | What it is |
+|---|---|
+| `dsi_parse.py` | Line and argument parser (nested structs, arrays, `$`, base64 strings). CLI pretty-printer that masks the VIN. |
+| `dsi_sensors.py` | Reference implementation of `ha_sensors.map`: capture in, sensor state changes out. The C daemon behaves the same. Accepts the hamib extensions (`na_le`, `na_ge`, `b64`, trailing `@slow`) and refuses VIN methods. |
+| `test_dsi_parse.py` | Unit tests (synthetic lines plus the VIN-masked captures in `daemon/tests/fixtures/`). `python -I test_dsi_parse.py -v` |
+| `j9_romdump.py` | Dumps field layouts, constants and listener methods from the HMI's `lsd.jxe` (you need your own copy, pulled from your own unit; it is not part of this repository). Source of every field name below. |
+
+Python 3.8+, standard library only. Examples (from this folder):
+
+    python -I dsi_parse.py ../../daemon/tests/fixtures/capture1.txt --updates --grep Kombi
+    python -I dsi_sensors.py ../../daemon/conf/ha_sensors.map ../../daemon/tests/fixtures/capture_long.txt
+    python -I dsi_sensors.py ../../daemon/conf/ha_sensors.map ../../daemon/tests/fixtures/capture1.txt --final
+    python -I j9_romdump.py <path-to-your>/lsd.jxe org/dsi/ifc/carkombi/SIA
+
+**Privacy.** `updateVINData` carries the VIN as a base64 string. `dsi_parse.mask_line()`
+replaces it, the CLI tools print it masked, and the tests check that neither the base64
+nor the decoded VIN appears in the output. The daemon must drop that method too.
+
+## How the field meanings were established
+
+1. **Firmware class layouts (main source).** The tracer prints struct fields in Java
+   declaration order, without names. `lsd.jxe` (the HMI's Java image, an IBM
+   J9 `rom.classes`) still holds every `org.dsi.ifc.*` class with field names, field types and
+   the `static final` constants (enums). `j9_romdump.py` reads them. Example:
+   `CarBCDistance = {int distanceValueState, double distanceValue, int distanceUnit}`, and
+   `CarConstants.DISTANCEUNIT_KM = 0`.
+   That `lsd.jxe` was pulled under P3241 (October 2026); the car now runs K3346. For every
+   struct in the captures the field count matches the P3241 layout (`test_field_counts_match_firmware`).
+   If a firmware update changes a layout, that test fails.
+2. **Values and their changes** in the two captures (odometer, trip arithmetic, ignition off).
+3. **Public VAG knowledge** where the firmware gives no unit. For example, the cluster's
+   service-interval display (SIA) counts km and days.
+
+Confidence tags used below and in the map:
+- **verified**: field name and unit/enum from the firmware, and the value is consistent with the car;
+- **likely**: field name from the firmware, but the unit or the exact meaning comes from
+  one observation or from convention;
+- **unknown**: we only have the field name, or not even that.
+
+## Line format
+
+    <n>#<interface>#<method>#<ts>|<arg1>|<arg2>...      (CRLF)
+
+- `n`: **listener handle** (verified). `DSIxxx#setNotification({int[]:attrs}|int:<n>)` registers
+  listener `n` for the given attribute IDs, and the matching `update*` lines carry the same `n`.
+  The same update often arrives once per subscribed listener (e.g. `updateBCViewOptions` on
+  n = 4, 15, 25, 27), so de-duplicate by value.
+- `interface`: `org.dsi.ifc.<svc>.DSI<Svc>` = HMI to service (requests: `setNotification`,
+  `setHMIIsReady`, setters); `...DSI<Svc>Listener` = service to HMI (`update*`, `response*`,
+  `acknowledge*`). The map uses the short name, e.g. `DSICarKombiListener#updateBCTankLevel1`.
+- `ts`: milliseconds, monotonic, likely the HMI uptime (capture1 starts at 47 s).
+- The first line of a connection is a banner, `TelnetAppender v1.0 (1 active connections)`.
+
+### Arguments
+
+| Text | Parsed as | Notes |
+|---|---|---|
+| `$` | `None` | null / value not available |
+| `int:5`, `boolean:1`, `byte:0` | `Scalar(type, int)` | booleans are 0/1 |
+| `java.lang.String:<base64>` | `Scalar` with decoded text (`raw` keeps the base64) | only the VIN so far |
+| `{pkg.Class:f1:f2:{...}}` | `Struct(cls, fields)` | fields untyped, declaration order |
+| `{int[]:1:2}`, `{int[]}`, `{pkg.X[]:{pkg.X:..}:..}` | `Array(elem_type, items)` | |
+
+Inside structs, fields carry no type: `int`/`boolean` print as decimals, **`float` prints
+as its IEEE-754 int bits**, **`double` as its long bits** (Java `Float.floatToIntBits` /
+`Double.doubleToLongBits`). Example: `CarBCSpeed:1:1108869120:0` gives speed 38.0;
+`CarBCDistance:1:4685091304483323904:0` gives 170295.0. No struct ever holds a string so far.
+
+### Update validity
+
+`update*` methods end with `int:<flag>`: `DSIListener.ATTRVALIDFLAG_UNKNOWN=0`, `VALID=1`,
+`INVALID=2` (verified, firmware). An invalid update usually carries `$` or a placeholder.
+Many BC structs also have their own state field: `BCVALUESTATE_INVALID=0, VALID=1, MAX=2,
+NOT_CALCULATED=3, INIT=4, NOT_SUPPORTED=5`. Example: `updateBCShortTermAverageConsumption2`
+is valid at the update level but its struct state is 0, value 6554 (junk). The map guards on both.
+
+### View options: what exists in this car
+
+Every feature has a `CarViewOption {state, reason}` (verified, `CarConstants`):
+- state `0` NOT_EXISTING, `1` NOT_ACCESSIBLE, `2` NORMAL_OPERATION;
+- reason `0` normal, `1` error, `2` **KL15** (ignition off), `3` speed, `4` engine,
+  `5` bus not active, `6` system off, ... (39 values).
+
+State 0 means the car does not have the feature or does not offer it to the MMI.
+Relevant findings, from capture1 with ignition on:
+- `BCViewOptions` (77 fields): exist = currentRange1, totalDistance, short-term and long-term
+  general + average consumption 1, lifeTips, tankLevel1, menu resets, speedWarning,
+  factory reset. **Not existing**: currentConsumption, cycle ("since refuelling"), outside
+  temperature, oil temperature, coolant temperature, refuel volume, indications.
+- `DoorLockingViewOptions`: **lockStatus, windowStatus, theftWarning = NOT_EXISTING**. Doors,
+  locks and windows are not reported to the MMI on this car. Only lock *settings* exist.
+- `RDKViewOptions` (tyres): tireDisplay, actualState, actualPressure, actualTemperature
+  exist; `RDKConfiguration.systemType = 1` = DIRECT (sensor-based) per the enum.
+- Aircon row/zone view options: all temperature, fan and seat items NOT_EXISTING, system
+  on/off NOT_ACCESSIBLE (reason 6, system off). Engine off, so this may differ while driving.
+
+## Field meanings
+
+Index = 0-based position in the struct (= map field path).
+
+### DSICarKombiListener (trip computer, service intervals)
+
+| Method | Fields | Meaning, confidence |
+|---|---|---|
+| `updateBCTotalDistance` | `CarBCDistance {0 state, 1 value(double), 2 unit}` | Odometer, 170295 km. **verified** (unit 0 = KM) |
+| `updateBCCurrentRange1` | `CarBCCurrentRange {0 state, 1 value(int), 2 unit}` | Range of the primary engine, 520 km. **verified** |
+| `updateBCCurrentRange2` | same | Secondary engine, 0. `BCConfiguration.secondaryEngineType = 0` (not installed). verified |
+| `updateBCTankLevel1` | `BCTankLevel {0 state, 1 tankLevelValue}` | Fuel level, 60 = **60 %** (owner reads 60 % on the cluster; 60 l would exceed the 54-58 l tank). **verified** |
+| `updateBCTankLevel2` | same | Secondary tank (none), 0 |
+| `updateBCShortTermGeneral` | `BCShortTermGeneralData {0 distance: CarBCDistance, 1 speed: CarBCSpeed{state, float, unit}, 2 timeValue: CarBCTime{state, int}}` | "Since start" memory: 15.6 km, 8 km/h, 121 min. **verified**: time is in minutes, since 15.6 km / 121 min = 7.7 km/h, and the counter ticks once per ~60 s (121, 122, 123). |
+| `updateBCLongTermGeneral` | `BCLongTermGeneralData`, same layout | "Long-term" memory: 1497.3 km, 38 km/h, 2348 min. 1497.3 / 39.1 h = 38.3. **verified** |
+| `updateBCShortTermAverageConsumption1` / `LongTerm...1` | `CarBCConsumption {0 state, 1 value(float), 2 unit}` | 15.2 / 13.4 with **unit 1 = KMPL (km/l)** (`CONSUMPTIONUNIT_LP100KM=0, KMPL=1, ...`). Equals 6.6 / 7.5 l/100 km. **verified** (unit follows the MMI display setting) |
+| `...AverageConsumption2` | same | Secondary engine: state 0, value 6554 = junk |
+| `updateBCCurrentConsumption1/2`, `updateBCCycleAverageConsumption1/2`, `updateBCOutsideTemperature`, `updateBCOilTemperatureValue`, `updateBCRefuelVolume1/2`, `updateBCComfortPowerConsumption` | `$` + `int:2` | Subscribed but not available; view options say NOT_EXISTING. Temperatures use `CarBCTemperature {state, float value, unit}`; refuel volume `BCRefuelVolume {state, int value, unit}`. **unknown** whether they ever fill |
+| `updateSIAOilInspection` | `{0 distanceStatus, 1 distance, 2 distanceUnit, 3 timeStatus, 4 time}` | **Oil change** service: `3:800:0:3:26` = overdue by 800 km and by 26 days. Status enum **verified** (`SIADISTANCESTATUS_/SIATIMESTATUS_`: 0 undefined, 1 not calculated, 2 SERVICE_IN = due in, 3 SERVICE_AGO = overdue). km **verified**; days **likely** (no unit field; VAG SIA counts days). Oil change vs inspection naming is **likely**. |
+| `updateSIAServiceData` | same | **Inspection**: `2:11200:0:3:26` = due in 11200 km, but overdue by 26 days. **likely**; the owner should compare with MMI > Car > Service intervals. |
+| `updateBCViewOptions` | 76 × CarViewOption + `BCConfiguration` | Feature availability. `BCConfiguration.primaryEngineType = 6` = PETROL_DIESEL (diesel), verified. Index 4 (totalDistance) is the **ignition signal** (below). |
+| `updateSIAViewOptions` | 3 × CarViewOption | (2,0) on, (1,2) at ignition off |
+| `updateBCSpeedWarning` | `{state(bool), speedValue, speedUnit}` | Speed warning setting: off |
+| `updateBCLifeTipsDisplay` | boolean | Setting |
+
+### DSICarVehicleStatesListener
+
+| Method | Fields | Meaning, confidence |
+|---|---|---|
+| `updateKeyData` | `KeyData {0 targetValue, 1 actualValue, 2 activeKey}` | `3:3:1` with ignition on, `3:3:0` at the same ms as ignition off. activeKey = recognised key, **likely** the key number (personalisation), 0 = none. target/actual = 3: **unknown** (perhaps `SERVICEKEYID_SK2 = 3`). |
+| `updateOilLevelData` | `OilLevelData {0 level, 1 refillVolume{value, unit}, 2 warnings, 3 oilsystem(bool), 4 bargraph(bool)}` | warnings 4 = `OILLEVELWARNINGS_OILOK` **verified** (enum: 0 min, 1 underfill, 2 overfill, 3 sensor error, 4 ok, 5 check oil, 6 tilt, 7 not under hot running conditions, 8 running engine, 9 not defined, 10 not available, 11 system error). level 8 and refill 8 (unit 2): **unknown** scale (bargraph segments? refill in 0.1 l?). |
+| `updateDynamicVehicleInfoMidFrequent` | 22 fields, see below | Arrives on listener 1, already subscribed before the captures start. |
+| `updateVINData` | String (base64) | VIN. **Never publish.** |
+| `updateKeyViewOption`, `updateOilLevelViewOption`, `updateVINViewOption` | CarViewOption | After ignition off: (1,1) error once the bus sleeps, briefly (2,0) again at 221 s (car woke, e.g. a door), then (1,1). Not a clean ignition signal. |
+
+`DynamicVehicleInfoMidFrequent` (field names and enums verified from firmware, values seen only at standstill):
+`0 coastingIsActive, 1 gearboxOilTemperature, 2 blinkingState (0 off, 1 left, 2 right, 3 both),
+3 currentGear, 4 recommendedGear, 5 clutch, 6 acceleratorKickDown, 7 driverIsBraking, 8 aCCIsActive,
+9 automaticGearShiftTransMode (0 none, 1 P, 2 R, 3 N, 4 D, 5 S, 6 M tap, 7 M brief, 8 E, 9 B, 10 MS, 11 S+, 12 MS+, 13 offroad),
+10 recuperationLevel, 11 hdcColor, 12 hdcSpeed(float), 13 edsDisplay, 14 valetParkingState, 15 highwayBlinkingState,
+16 batteryVoltage(float), 17 lowBeamHeadlightIsActive, 18 highBeamHeadlightIsActive, 19 fogLightFrontIsActive,
+20 fogLightRearIsActive, 21 daytimeRunningLightIsActive`.
+Observed: gearbox oil 43, then 42 three minutes after ignition off (°C, **likely**). Selector 1 = P
+with brake pressed, then 3 = N with brake still pressed, then 1 = P with brake released, which is
+what shifting P to N and back looks like (**likely** correct). batteryVoltage 0.0
+(**unknown**, maybe only filled while running). Lights all 0 with engine off.
+
+Also in the interface but never subscribed in the captures (the daemon only sees what some HMI
+client subscribes to): `DynamicVehicleInfoHighFrequent` (engineSpeed, vehicleSpeed, accelerations,
+torque, boost, accelerator position), `DynamicVehicleInfoSCR` (**AdBlue**: `0 range, 1 rangeUnit,
+2 level(byte), 3 refillLevelMin(float), 4 refillLevelMax(float), 5 tankVolume(float), 6 volumeUnit, 7 status`
+with `SCRSTATE_*` 0 init, 1 normal, 2-3 and 7 warnings, 4 system error, 5 tilt, 6 frozen), `SemiStaticVehicleData`.
+
+### DSICarComfortListener
+
+| Method | Meaning, confidence |
+|---|---|
+| `updateRDKTireDisplay` | `RDKTireDisplayData {0 wheelStates{FL, FR, RL, RR, spare, collectedState}, 1 wheelPressures{unit, FL, FR, RL, RR, spare}, 2 requiredWheelPressures, 3 wheelTemperatures{unit, FL..spare}}`. States 1 = NOT_DISPLAYED, spare 5 = UNKNOWN (enum verified, 25 values). Pressures 32768 (0x8000) and temperatures -60: "no value" sentinels, **likely**. Pressure unit 0 = BAR per `PRESSUREUNIT_*`, but the scale (0.01 bar? kPa?) is **unknown** until a drive. |
+| `updateRDKSpeedLimit`, `updateRDKPressureLevel`, `updateRDKDifferentialPressure`, `updateRDKTireSetup*` | Invalid / settings |
+| `updateDoorLocking*` (MirrorProtection, ClBootLock, ComfortOpenSettings, UnlockingMode 3 = ALLDOORS, Confirmation, AutoLock, RearBlind) | Comfort **settings**, not states. verified names |
+| `updateWiperServicePosition`, `updateWiperRainSensorOnOff`, `updateRGSPreSense*` (warning 3 = LATE), `updateRGSBeltPretensionDataFront`, `updateEasyEntrySteeringColumn` | Settings |
+
+### DSICarAirConditionListener
+
+`updateAirconSystemOnOffRow1(boolean)` = false, valid: Climatronic front row off (**likely**).
+`updateAirconAirCirculationAuto` = true (setting), `updateAirconHeater` = true, valid
+(meaning **unknown**: residual heat? heater enabled?), `updateAirconBlowerCompensation {sds, tel}`
+(blower lowered for voice and phone, settings). Everything else (AC, MaxAC, EcoAC, TempZone1-4
+`AirconTemp {tempValue, tempUnit}`, AirVolumeZone `{airVolume, airVolumeRegulated, airVolumeAuto}`,
+AirDistribution, FootwellTemp, seat heater/ventilation distribution, ClimateStyle, Ionisator,
+Solar, Synchronisation, SteeringWheelHeater) is `int:2` with the engine off. `AirconMasterConfiguration`:
+3 zones.
+
+### DSICarDrivingCharacteristicsListener (Audi drive select = "Charisma")
+
+`updateCharismaActiveProfile(int)` = 2 = `CHARISMAPROFILES_AUTO_NORMAL` (**likely**; enum 1 comfort,
+2 auto, 3 dynamic, 4 offroad/allroad, 5 efficiency, 6 sport/race, 7 individual, ..., 255 none).
+`updateCharismaProgButton`, `updateCharismaListUpdateInfo`, `updateCharismaContent`: menu plumbing.
+
+### DSICarLightListener, DSICarEcoListener, DSICarDriverAssistanceListener, DSICarParkingSystemListener
+
+- Light: only **settings** (coming home 20 s, leaving home 60 s, daytime lights on, masked high beam,
+  switch-on sensitivity, ambient light profile values). Actual light states come from
+  `DynamicVehicleInfoMidFrequent` above.
+- Eco: `updateEASystem` (efficiency assist on), `updateEAFreeWheeling` (coasting on): settings.
+- Driver assistance: `updateHCAInterventionStyle` 1 = TORQUEVIBRATION, `updateMKESystemOnOff`: settings.
+- Parking: `updatePDCDistanceValuesFront/Rear {left, leftMiddle, rightMiddle, right}` and
+  `Left/Right {front, frontMiddle, rearMiddle, rear}`: `$` with PDC off. Scale **unknown**.
+- `DSICarSeat`, `DSICarAuxHeaterCooler`: nothing in either capture (no subscription; probably no aux heater).
+
+The full inventory of every `update*` seen is in the appendix.
+
+## Power state: "car switched off"
+
+**Use `DSICarKombiListener#updateBCViewOptions`, field `4` (totalDistance view option).**
+- `{state 2, reason 0}` = ignition on;
+- `{state 1, reason 2}` = ignition off: `VIEWOPTIONREASON_KL15`, terminal 15 = ignition.
+
+Why: at ignition off (ts 189311-189366 in the long capture) **every existing** view option of
+these services (Wiper, IntLight, ExtLight, Charisma, LDW/HCA, MKE, RGS, DoorLocking, EA, BC, SIA)
+switched from (2,0) to NOT_ACCESSIBLE with reason KL15 within 55 ms. The reason code says *why*, and its
+name is literally the ignition terminal. BCViewOptions comes from the cluster, which is awake
+whenever the ignition is on, and the HMI always subscribes it (4 listeners).
+Confidence **likely**: one off-transition observed; the on-transition is not yet captured.
+
+Secondary signal: `DSICarVehicleStatesListener#updateKeyData` field 2 (`activeKey`) went 1 to 0 in the
+same millisecond. Useful as a cross-check, but its exact meaning is not proven.
+
+Not suitable: Key/VIN/OilLevel view options flap between (1,1) and (2,0) while the car falls asleep
+(bus wake-ups), and RDK view options switch to reason 5 = bus not active about 5 s after ignition off.
+
+Daemon logic proposal:
+1. `ignition = ON` when BCViewOptions[4].state == 2; `OFF` when state == 1 (any reason, though 2 is
+   the normal case; 5 means the bus is asleep).
+2. When `OFF`, publish the last trip/odometer/fuel values once more (they do not change), then idle.
+3. The telnet stream itself stops when the MMI shuts down (some minutes after ignition off, or
+   when the car is locked). Treat "socket closed / no line for N minutes" as car asleep, and keep
+   the last states in HA (don't publish `unavailable` for odometer and friends).
+
+## Sensor map (`ha_sensors.map`)
+
+UTF-8 text (units such as `°C` are UTF-8), one sensor per line, fields separated by spaces or
+tabs, and the name is the rest of the line. A line starting with `#` is a comment:
+
+    <interface-short>#<method> <field-path>[?<guard>] <sensor_id> <transforms> <unit|-> <device_class|-> <icon|-> <name with spaces>
+
+hamib extensions (accepted by `dsi_sensors.py` too): the transforms `na_le:<f>` / `na_ge:<f>`
+(value ≤ / ≥ f becomes unavailable) and `b64` (base64-decode the value), the timing rule
+`hold:<ms>` (a change back to 0/off/false waits `<ms>` after the last other value, e.g. for
+blinking turn signals), and an optional last token **`@slow`** after the name (the daemon
+pushes changes of that sensor with the regular interval instead of at once). The decoder
+parses `hold` and `@slow` but does not apply them (they only affect timing). Methods that carry the VIN
+(`updateVINData`, `updateVIN`, `updateVehicleIdentificationNumber`) are refused by both.
+
+- **key**: `<interface-short>#<method>`, interface without package, exactly as traced,
+  e.g. `DSICarKombiListener#updateBCTotalDistance`.
+- **field-path**: dot separated 0-based indices into the **first argument** (struct fields or
+  array items), e.g. `1` or `0.1`. `-` = the first argument itself (for `int:`/`boolean:` arguments).
+  The path must end at a leaf.
+- **guard** (optional, after `?`): `cond[&cond...]`, `cond = <path>=<v>[,<v>...]` (decimal
+  values, OR within a cond, AND between conds). If a guard fails the sensor is `unavailable`.
+  Used for value-state fields (`0=1`) and unit fields (`2=0`), so a changed MMI unit setting can
+  never yield a wrong number.
+- **transforms**: `step[|step...]` applied left to right:
+
+  | step | effect |
+  |---|---|
+  | `raw` | unchanged |
+  | `int` | integer |
+  | `bool` | 0 to `OFF`, else `ON` |
+  | `float_bits` | 32-bit int to IEEE float, then rounded to 7 significant digits (`%.7g`) |
+  | `double_bits` | 64-bit int to IEEE double (`%.15g`) |
+  | `scale:<f>` / `offset:<f>` | multiply / add |
+  | `recip:<k>` | `k / x` (x = 0 gives unavailable); km/l from/to l/100km with k = 100 |
+  | `round:<n>` | round to n decimals |
+  | `neg_if:<path>=<v>[,<v>]` | negate when the field at `path` (in the first argument) equals a value |
+  | `enum:<a=b,c=d>` | map; unmapped values pass through as the number |
+
+- **Output**: a float with no fractional part prints as an integer, other floats as `%.10g`.
+- **binary_sensor** if the last transform is `bool`, or an `enum` whose targets are only `ON`/`OFF`.
+  Everything else is a `sensor`. `device_class enum` sensors take their options from the enum.
+- **Several lines may share a sensor_id**: for one update, the first line whose guard holds wins.
+  If none holds, the sensor is unavailable. Used for consumption in either MMI unit.
+- **Validity**: if the update's trailing flag is not 1, or the first argument is `$`, all sensors
+  of that line become `unavailable`.
+- Publish on change only (the same update arrives once per listener handle).
+
+### Sensors defined
+
+| sensor_id | Source | Example | Confidence |
+|---|---|---|---|
+| `ignition` (binary, power) | BCViewOptions[4].state | ON, OFF at ignition off | likely |
+| `ignition_reason` | BCViewOptions[4].reason | normal / kl15_off | verified names |
+| `active_key` | KeyData.activeKey | 1, 0 | likely |
+| `odometer` | BCTotalDistance | 170295 km | verified |
+| `range` | BCCurrentRange1 | 520 km | verified |
+| `fuel_level` | BCTankLevel1 | 60 % | verified |
+| `trip_short_distance` / `_avg_speed` / `_time` | BCShortTermGeneral | 15.6 km / 8 km/h / 121 min | verified |
+| `trip_long_distance` / `_avg_speed` / `_time` | BCLongTermGeneral | 1497.3 km / 38 km/h / 2348 min | verified |
+| `trip_short_avg_consumption`, `trip_long_avg_consumption` | BC*AverageConsumption1 | 15.2 / 13.4 km/L (L/100km block commented in the map) | verified |
+| `oil_change_due_km` / `_days` | SIAOilInspection | -800 km / -26 d (negative = overdue) | km verified, days likely, naming likely |
+| `inspection_due_km` / `_days` | SIAServiceData | 11200 km / -26 d | as above |
+| `oil_level_status` | OilLevelData.warnings | ok | verified |
+| `oil_level` | OilLevelData.level | 8 (raw) | unknown scale |
+| `gearbox_oil_temperature` | MidFrequent[1] | 43 °C | likely |
+| `gear_selector` | MidFrequent[9] | P / N | likely |
+| `turn_signal` | MidFrequent[2] | off | likely (needs drive) |
+| `low_beam`, `high_beam`, `fog_light_front`, `fog_light_rear`, `daytime_running_lights` | MidFrequent[17..21] | OFF | likely (needs drive) |
+| `acc_active` | MidFrequent[8] | OFF | likely (needs drive) |
+| `climate_on` | AirconSystemOnOffRow1 | OFF | likely |
+| `climate_ac` | AirconAC | unavailable (engine off) | unknown |
+| `drive_select` | CharismaActiveProfile | auto | likely |
+| `tyre_state` | RDKTireDisplay.wheelStates.collectedState | not_displayed | likely |
+
+Disabled candidates at the end of the map: outside temperature, engine oil temperature, current
+consumption, refuel volume, tyre pressure, AdBlue range, climate set temperature, PDC distance,
+battery voltage. Enable each once a driving capture shows real values.
+
+Left out on purpose: lock, wiper, light and assistance *settings* (they change only in the
+menu), PDC distances (very chatty, and PDC is only active while parking), the VIN.
+
+Check against the captures: `python -I dsi_sensors.py ../../daemon/conf/ha_sensors.map ../../daemon/tests/fixtures/capture1.txt --final`
+(asserted in `test_capture1_final_state`).
+
+## Open questions (need a capture while DRIVING)
+
+Ideally one capture from HMI start, through a drive of 10+ minutes with a stop, to ignition off.
+During the drive: open MMI > Car > Vehicle status / Service & checks / Tyre pressure, and the
+trip computer pages, so the HMI subscribes more attributes.
+
+1. **Ignition on-transition**: does BCViewOptions[4] go back to (2,0), and KeyData.activeKey to 1?
+   Do ViewOptions report reason 4 (engine) with ignition on and the engine off?
+2. **Temperatures**: does `updateBCOutsideTemperature` / `updateBCOilTemperatureValue` ever turn
+   valid (view options say NOT_EXISTING)? Is gearbox oil temp °C? Is coolant available anywhere?
+3. **Consumption**: `updateBCCurrentConsumption1` while driving? Does the trip `timeValue` stop
+   counting with ignition off? When does "short term" reset (Audi: after 2 h off)?
+4. **Update rate** of `DynamicVehicleInfoMidFrequent` while driving (rate-limit in the daemon),
+   and whether batteryVoltage, lights, blinkers and gear fill in.
+5. **Tyre pressure**: do `wheelPressures` leave 32768? What scale (bar × 100? kPa?), and do the
+   wheel temperatures fill (direct TPMS)?
+6. **AdBlue (SCR)**, **engine speed / vehicle speed (HighFrequent)**: are they ever subscribed by
+   the HMI (e.g. in the Car menu or the sport/Charisma pages)? If never, the daemon cannot see them
+   through the tracer.
+7. **Doors, locks, windows**: NOT_EXISTING in the view options. Confirm in a capture where a door
+   is opened with ignition on; if nothing appears, they are not available over DSI on this car.
+8. **Service intervals**: compare oil change "-800 km / -26 days" and inspection "11200 km / -26 days"
+   with the MMI service screen; confirm days, and which struct is oil vs inspection.
+9. **Oil level**: meaning of `level 8` and `refillVolume 8 / unit 2` (compare with the MMI oil level bar).
+10. **KeyData** targetValue/actualValue (3/3): test with a second key.
+11. **Climate**: `AirconTemp` scale (°C × 2? × 10?) and whether zone temperatures become available
+    with the engine running; meaning of `updateAirconHeater`.
+12. **Firmware**: re-dump `lsd.jxe` from K3346 with `j9_romdump.py` at some point. The P3241 layouts
+    match every struct seen, but untested classes could differ.
+
+## Appendix: every `update*` method seen
+
+n = count in capture1 / long capture. validity = trailing flag(s) seen. View-option methods carry
+one `CarViewOption {state, reason}` per feature of that service (struct sizes in brackets).
+
+View options: `DSICarKombiListener#updateBCViewOptions` [77], `#updateSIAViewOptions` [3];
+`DSICarVehicleStatesListener#updateKeyViewOption`, `#updateOilLevelViewOption`, `#updateVINViewOption` [single];
+`DSICarComfortListener#updateRDKViewOptions` [15], `#updateDoorLockingViewOptions` [27], `#updateWiperViewOptions` [8], `#updateRGSViewOptions` [11];
+`DSICarAirConditionListener#updateAirconViewOptionsMaster` [33], `#updateAirconViewOptionsRow1` [8], `#updateAirconViewOptionsRow2` [8], `#updateAirconViewOptionsRow3` [`$`];
+`DSICarLightListener#updateExtLightViewOptions` [16], `#updateIntLightViewOptions` [30];
+`DSICarDriverAssistanceListener#updateLDWHCAViewOptions` [7], `#updateMKEViewOptions` [2];
+`DSICarEcoListener#updateEAViewOptions` [5];
+`DSICarDrivingCharacteristicsListener#updateCharismaViewOptions` [26], `#updateSuspensionControlViewOptions` [`$`].
+
+| interface#method | n | validity | example first argument (short class names) |
+|---|---|---|---|
+| DSICarKombiListener#updateBCTotalDistance | 1/0 | 1 | `{CarBCDistance:1:4685091304483323904:0}` |
+| DSICarKombiListener#updateBCCurrentRange1 | 2/0 | 1 | `{CarBCCurrentRange:1:520:0}` |
+| DSICarKombiListener#updateBCCurrentRange2 | 1/0 | 1 | `{CarBCCurrentRange:1:0:0}` |
+| DSICarKombiListener#updateBCTankLevel1 | 1/0 | 1 | `{BCTankLevel:1:60}` |
+| DSICarKombiListener#updateBCTankLevel2 | 1/0 | 1 | `{BCTankLevel:1:0}` |
+| DSICarKombiListener#updateBCShortTermGeneral | 2/1 | 1 | `{BCShortTermGeneralData:{CarBCDistance:1:4624971637328130867:0}:{CarBCSpeed:1:1090519040:0}:{CarBCTime:1:121}}` (then 122, 123) |
+| DSICarKombiListener#updateBCLongTermGeneral | 2/0 | 1 | `{BCLongTermGeneralData:{CarBCDistance:1:4654300010487427891:0}:{CarBCSpeed:1:1108869120:0}:{CarBCTime:1:2348}}` (then 2349) |
+| DSICarKombiListener#updateBCShortTermAverageConsumption1 | 1/0 | 1 | `{CarBCConsumption:1:1098068787:1}` |
+| DSICarKombiListener#updateBCShortTermAverageConsumption2 | 1/0 | 1 | `{CarBCConsumption:0:1171049472:1}` |
+| DSICarKombiListener#updateBCLongTermAverageConsumption1 | 1/0 | 1 | `{CarBCConsumption:1:1096181350:1}` |
+| DSICarKombiListener#updateBCLongTermAverageConsumption2 | 1/0 | 1 | `{CarBCConsumption:0:1171049472:1}` |
+| DSICarKombiListener#updateBCCurrentConsumption1 / 2 | 1/0 | 2 | `$` |
+| DSICarKombiListener#updateBCCycleAverageConsumption1 / 2 | 1/0 | 2 | `$` |
+| DSICarKombiListener#updateBCOutsideTemperature | 1/0 | 2 | `$` |
+| DSICarKombiListener#updateBCOilTemperatureValue | 1/0 | 2 | `$` |
+| DSICarKombiListener#updateBCRefuelVolume1 / 2 | 1/0 | 2 | `$` |
+| DSICarKombiListener#updateBCComfortPowerConsumption | 1/0 | 2 | `$` |
+| DSICarKombiListener#updateBCSpeedWarning | 1/0 | 1 | `{BCSpeedWarningSettings:0:0:0}` |
+| DSICarKombiListener#updateBCLifeTipsDisplay | 1/0 | 1 | `boolean:1` |
+| DSICarKombiListener#updateSIAServiceData | 3/0 | 1 | `{SIAServiceData:2:11200:0:3:26}` |
+| DSICarKombiListener#updateSIAOilInspection | 3/0 | 1 | `{SIAOilInspection:3:800:0:3:26}` |
+| DSICarVehicleStatesListener#updateKeyData | 2/2 | 1 | `{KeyData:3:3:1}`, long: `{KeyData:3:3:0}` |
+| DSICarVehicleStatesListener#updateOilLevelData | 2/0 | 1 | `{OilLevelData:8:{OilLevelRefillVolume:8:2}:4:1:1}` |
+| DSICarVehicleStatesListener#updateDynamicVehicleInfoMidFrequent | 3/1 | 1 | `{DynamicVehicleInfoMidFrequent:0:43:0:0:0:0:0:1:0:1:0:0:0:0:0:0:0:0:0:0:0:0}` (+3 variants: selector 3, braking 0, oil 42) |
+| DSICarVehicleStatesListener#updateVINData | 3/0 | 1 | *masked* |
+| DSICarComfortListener#updateRDKTireDisplay | 1/0 | 1 | `{RDKTireDisplayData:{RDKWheelStates:1:1:1:1:5:1}:{RDKWheelPressures:0:32768:32768:32768:32768:32768}:{RDKWheelPressures:0:0:0:0:0:0}:{RDKWheelTemperatures:0:-60:-60:-60:-60:-60}}` |
+| DSICarComfortListener#updateRDKTireSetupTireList | 1/0 | 2 | `$` |
+| DSICarComfortListener#updateRDKTireSetupSelectedTire | 1/0 | 2 | `int:0` |
+| DSICarComfortListener#updateRDKSpeedLimit | 1/0 | 2 | `int:0` |
+| DSICarComfortListener#updateRDKPressureLevel | 1/0 | 2 | `byte:0` |
+| DSICarComfortListener#updateRDKDifferentialPressure | 1/0 | 2 | `$` |
+| DSICarComfortListener#updateDoorLockingMirrorProtection | 1/0 | 1 | `boolean:1` |
+| DSICarComfortListener#updateDoorLockingClBootLock | 1/0 | 1 | `boolean:0` |
+| DSICarComfortListener#updateDoorLockingComfortOpenSettings | 1/0 | 1 | `{DoorLockingComfortOpenSettings:1:1:1:1:0:0}` (driverWindow, codriverWindow, driverRearWindow, codriverRearWindow, sunRoof, rearBlind) |
+| DSICarComfortListener#updateDoorLockingRearBlind | 1/0 | 2 | `$` |
+| DSICarComfortListener#updateDoorLockingAutoLock | 1/0 | 2 | `int:0` |
+| DSICarComfortListener#updateDoorLockingUnlockingMode | 1/0 | 1 | `int:3` |
+| DSICarComfortListener#updateDoorLockingConfirmation | 1/0 | 1 | `boolean:1` |
+| DSICarComfortListener#updateWiperServicePosition | 1/0 | 1 | `boolean:0` |
+| DSICarComfortListener#updateWiperRainSensorOnOff | 1/0 | 2 | `boolean:0` |
+| DSICarComfortListener#updateRGSPreSenseSystem | 1/0 | 1 | `boolean:1` |
+| DSICarComfortListener#updateRGSPreSenseWarning | 1/0 | 1 | `int:3` |
+| DSICarComfortListener#updateRGSBeltPretensionDataFront | 1/0 | 2 | `$` |
+| DSICarComfortListener#updateEasyEntrySteeringColumn | 1/0 | 2 | `boolean:0` |
+| DSICarAirConditionListener#updateAirconBlowerCompensation | 1/0 | 1 | `{AirconBlowerCompensation:0:0}` |
+| DSICarAirConditionListener#updateAirconSystemOnOffRow1 | 1/0 | 1 | `boolean:0` |
+| DSICarAirConditionListener#updateAirconSystemOnOffRow2 | 1/0 | 2 | `boolean:0` |
+| DSICarAirConditionListener#updateAirconAirCirculationAuto | 1/0 | 1 | `boolean:1` |
+| DSICarAirConditionListener#updateAirconHeater | 1/0 | 1 | `boolean:1` |
+| DSICarAirConditionListener#updateAirconAC, EcoAC, MaxAC, IndirectVentilation, FrontWindowHeaterAuto, Solar, RearControlFondPlus | 1/0 | 2 | `boolean:0` |
+| DSICarAirConditionListener#updateAirconSynchronisation, SteeringWheelHeater | 1/0 | 2 | `$` |
+| DSICarAirConditionListener#updateAirconAirCirculationSensitivity | 1/0 | 2 | `int:0` |
+| DSICarAirConditionListener#updateAirconTempZone1..4, AirVolumeZone1..4, AirDistributionZone1..4 | 1/0 each | 2 | `$` |
+| DSICarAirConditionListener#updateAirconFootwellTempZone1..4, ClimateStyleZone1..4, IonisatorZone1..4 | 1/0 each | 2 | `int:0` |
+| DSICarAirConditionListener#updateAirconSeatHeaterDistributionZone1..4, SeatVentilationDistributionZone1..4 | 1/0 each | 2 | `int:0` |
+| DSICarLightListener#updateExtLightDaylight | 1/0 | 1 | `boolean:1` |
+| DSICarLightListener#updateExtLightMaskedHighBeam | 1/0 | 1 | `boolean:1` |
+| DSICarLightListener#updateExtLightSwitchOnSensitivity | 1/0 | 1 | `int:1` |
+| DSICarLightListener#updateExtLightComingHome | 1/0 | 1 | `{TimeState:20:1}` (time, state) |
+| DSICarLightListener#updateExtLightLeavingHome | 1/0 | 1 | `{TimeState:60:1}` |
+| DSICarLightListener#updateExtLightAdaptive, GlidingSystem, HeadLightSystem, Tourist, LaserLight | 1/0 each | 2 | `boolean:0` |
+| DSICarLightListener#updateIntLightIlluminationProfile1 | 1/0 | 1 | `int:60` |
+| DSICarLightListener#updateIntLightIlluminationProfile2..8 | 1/0 each | 2 | `int:0` |
+| DSICarLightListener#updateIntLightIlluminationSet2 / Set3 / Set4 | 1/0 each | 1 | `int:0` / `int:100` / `int:100` |
+| DSICarLightListener#updateIntLightIlluminationSet1, Set5..8 | 1/0 each | 2 | `int:0` |
+| DSICarLightListener#updateIntLightActiveProfile, RGBColorListTotalNumberOfElements | 1/0 each | 2 | `int:0` |
+| DSICarLightListener#updateIntLightRGBColorListUpdateInfo, AmbientLightColor, ContourLightColor, Brightness | 1/0 each | 2 | `$` |
+| DSICarParkingSystemListener#updatePDCDistanceValuesFront, Left, Rear, Right | 1/0 each | 2 | `$` |
+| DSICarDriverAssistanceListener#updateHCAToleranceLevel | 1/0 | 2 | `int:0` |
+| DSICarDriverAssistanceListener#updateHCAInterventionStyle | 1/0 | 1 | `int:1` |
+| DSICarDriverAssistanceListener#updateMKESystemOnOff | 1/0 | 1 | `boolean:0` |
+| DSICarEcoListener#updateEASystem | 1/0 | 1 | `boolean:1` |
+| DSICarEcoListener#updateEAPedalJerk | 1/0 | 2 | `boolean:0` |
+| DSICarEcoListener#updateEAFreeWheeling | 1/0 | 1 | `boolean:1` |
+| DSICarDrivingCharacteristicsListener#updateCharismaActiveProfile | 1/0 | 1 | `int:2` |
+| DSICarDrivingCharacteristicsListener#updateCharismaListUpdateInfo | 1/0 | 1 | `{CharismaListUpdateInfo:255:1:1:0:56}` |
+| DSICarDrivingCharacteristicsListener#updateCharismaProgButton | 2/0 | 1 | `{CharismaProgButton:1:0:0:0:0}`, then all 0 |
+| DSICarDrivingCharacteristicsListener#updateCharismaContent | 1/0 | 1 | `int:0` |
+
+Non-update lines seen: `setNotification`, `setHMIIsReady`, `setAirconHMIIsReady`, `requestCharismaList`,
+`setCharismaProgButton`, `setRGSLocalHazardInformation`, `setCarMenuState(boolean:0)` (after ignition
+off: Car menu closed), and listener `acknowledgeCharismaPopup`, `responseCharismaListWithOptionMask`.
+
+Sources for the SIA km/days convention:
+[Skoda Superb manual, service interval display](https://www.manualslib.com/manual/865823/Skoda-Superb.html?page=52),
+[vis4vag, Kombi SIA adaptation channels](https://diagnostics.vis4vag.com/en/skoda/citigo-aa/a-3880-17-dashboard-kombi-ev-kombiudsmm9rm10-a05803/o-21-change-to-fixed-oil-change-interval-qi).
