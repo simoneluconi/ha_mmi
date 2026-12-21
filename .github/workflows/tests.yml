@@ -1,0 +1,56 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    name: Home Assistant integration + decoder
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest-homeassistant-custom-component==0.13.375
+          # the plugin does not pin the bluetooth stack; match Home Assistant 2026.10
+          pip install habluetooth==7.1.2 bleak==3.0.2 bluetooth-auto-recovery==1.6.4
+      - name: pytest (tests/, tests_standalone/, tools/decoder/)
+        run: python -m pytest -q
+      - name: docs/SENSORS.md is up to date
+        run: |
+          python -I tools/gen_sensors_md.py > /tmp/SENSORS.md
+          diff -u docs/SENSORS.md /tmp/SENSORS.md
+
+  daemon:
+    name: hamib host build + unit/e2e tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: make test
+        run: make -C daemon -j"$(nproc)" test
+
+  installer:
+    name: SD installer lint + sandbox
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install shells
+        run: sudo apt-get update && sudo apt-get install -y mksh busybox
+      - name: Syntax check (sh -n, mksh -n)
+        run: |
+          for f in sd_installer/mod/*.sh sd_installer/ha_mmi/scripts/*.sh daemon/deploy/start.sh \
+                   sd_installer/make_sd.sh sd_installer/tests/sandbox_test.sh; do
+            sh -n "$f" && mksh -n "$f" || exit 1
+          done
+      - name: Sandbox test (mksh)
+        run: sh sd_installer/tests/sandbox_test.sh mksh
+      - name: Sandbox test (dash + busybox awk/sed/grep)
+        run: SANDBOX_TOOLS=busybox sh sd_installer/tests/sandbox_test.sh dash

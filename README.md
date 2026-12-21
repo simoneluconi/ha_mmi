@@ -1,0 +1,84 @@
+# MMI Bridge: Audi MHI2 head unit → Home Assistant
+
+Get your Audi's trip computer, odometer, range, fuel level, service intervals, ignition, gear,
+lights, climate and tyre data into **Home Assistant**, straight from the car's own MMI head unit,
+over the MMI's own LTE connection. No OBD dongle, no cloud service, no Audi account.
+
+```
+ Audi MHI2 head unit                                   Home Assistant
+ DSITracer (built in) ──> hamib daemon ── HTTPS ──>    "MMI Bridge" integration
+                                     <── commands ──   sensors, ignition, messages, SSH tunnel
+```
+
+- **`hamib`**, a small native daemon on the head unit (QNX), reads Audi's built-in diagnostic
+  tracer (DSITracer), maps the values to sensors and pushes changes to Home Assistant over HTTPS.
+  It never keeps the head unit awake: one last update at ignition off, then silence.
+- **`ha_mmi`**, a Home Assistant custom integration (HACS compatible), receives the pushes,
+  creates the entities, and can send messages and open an on-demand SSH tunnel to the car.
+- An **SD-card installer** for the M.I.B. green menu: installs, updates, checks and removes
+  everything **without an Ethernet adapter and without SSH**.
+
+> **Status: experimental.** Tested on **one car**: an Audi A4 B9 with an MHI2 head unit
+> (Harman, Nvidia Tegra, QNX 6.5), firmware **MHI2_ER_AUG22_K3346**. Other MHI2 firmware trains,
+> other models and other equipment levels are untested. The installer patches files on your head
+> unit (with backups and a full uninstall). Use at your own risk.
+
+## Screenshots
+
+*(placeholder: Home Assistant device page with the car's sensors, the green-menu console after
+an install)*
+
+## Quick start
+
+You need: an MHI2 head unit with **M.I.B.** and its green menu, a data SIM in the MMI, and a Home
+Assistant reachable from the internet over **HTTPS with a Let's Encrypt certificate**.
+
+1. **Home Assistant:** install the integration (HACS → Custom repositories → this repository,
+   category *Integration*; or copy `custom_components/ha_mmi/`), restart, then *Settings →
+   Devices & services → Add integration → MMI Bridge*. Copy the **car token** it shows.
+2. **SD card:** unzip `sd_installer.zip` (from the releases) to the root of your M.I.B. card,
+   copy `hamib/hamib.conf.example` to `hamib/hamib.conf` and fill in `push_url`, `car_token`,
+   `car_id`.
+3. **Car:** ignition on, card in, green menu → *M.I.B. → Advanced Settings → Run individual
+   script* (older M.I.B.) or *M.I.B. → Run Custom Script* (newer M.I.B.). Wait for **ALL OK**.
+4. **Restart the MMI** (hold the volume knob ~10 s). After about a minute the sensors appear in
+   Home Assistant.
+
+Uninstall: write `uninstall` in `ha_mmi/action.txt` on the card and run the script again.
+
+**Read the full guide before you start: [docs/INSTALL.md](docs/INSTALL.md).**
+
+## Documentation
+
+| | |
+|---|---|
+| [INSTALL.md](docs/INSTALL.md) | prerequisites, Home Assistant setup, SD card, running the installer, verifying, updating, uninstalling |
+| [SENSORS.md](docs/SENSORS.md) | every sensor with its source and confidence, and what is not available |
+| [HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md) | tracer, daemon, protocol, power rules, data use |
+| [HOME_ASSISTANT.md](docs/HOME_ASSISTANT.md) | the integration: entities, services, events, SSH tunnel, automations |
+| [SECURITY.md](docs/SECURITY.md) | token, TLS without a clock, tunnel listener, M.I.B. SSH, tracer ports |
+| [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | status file, logs, common problems, the battery popup |
+| [EXTRAS.md](docs/EXTRAS.md) | optional: USB Ethernet adapter, diagnosis, SSH hardening |
+| [PROTOCOL.md](docs/PROTOCOL.md) | the push / command / tunnel protocol |
+| [DEVELOPMENT.md](docs/DEVELOPMENT.md) | building, tests, decoder tools, adding sensors, releases |
+| [research/](docs/research/README.md) | research notes on the head unit: DSI fields, power, network, security, USB Ethernet |
+| [daemon/README.md](daemon/README.md) | the daemon in detail: every option, behaviour, tests |
+
+## Repository layout
+
+```
+custom_components/ha_mmi/   Home Assistant integration (HACS)
+daemon/                     hamib: C sources, vendored mbedTLS, tests, build scripts
+sd_installer/               M.I.B. SD card: launchers, installer scripts, make_sd.sh/.ps1, sandbox tests
+tools/                      DSITracer decoder tools, SENSORS.md generator
+docs/                       documentation and research notes
+tests/, tests_standalone/   integration tests
+```
+
+Release artifacts (`hamib` binary, `sd_installer.zip`) are built into `dist/` and attached to
+GitHub releases; they are not committed.
+
+## Licence
+
+GPL-3.0-or-later, see [LICENSE](LICENSE). Third-party components (Mbed TLS, Apache-2.0) and
+notices: [THIRD_PARTY.md](THIRD_PARTY.md). Not affiliated with AUDI AG.

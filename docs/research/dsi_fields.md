@@ -1,0 +1,227 @@
+# DSI fields: meanings, enums, and what the test car delivers
+
+Field names, types and enum constants come from the class layouts in the HMI's Java image (`lsd.jxe`,
+dumped with a small J9 ROM reader). Values come from eight DSITracer captures on the test car
+(engine off, engine running, light switch, selector lever, climate). The format of the lines is
+in [dsitracer.md](dsitracer.md); the sensor map that `hamib` uses is `ha_sensors.map`.
+
+Confidence tags: **verified on car**, **from firmware**, **inferred**.
+"Index" below is the 0-based position of a field inside the struct, which is also the field path
+used in the sensor map.
+
+## Power state (DSIPowerManagement)
+
+Needs `org.dsi.ifc.powermanagement.DSIPowerManagement=full` in the tracer config.
+
+### ClampSignal: the ignition signal
+
+`DSIPowerManagementListener#updateClampSignal(ClampSignal, int validity)`
+
+`ClampSignal {0 clampS, 1 clamp15, 2 clampX, 3 clamp50}`, all booleans. **from firmware**
+
+| Terminal | Meaning (VAG convention) |
+|---|---|
+| clampS | key present / "S contact" |
+| clamp15 | ignition on |
+| clampX | load-relief terminal (consumers on while not cranking) |
+| clamp50 | starter cranking |
+
+Observed: **off = `0:0:0:0`, on = `1:1:0:0`**. **verified on car**
+
+`clamp15` is the ignition trigger of `hamib`. It is only sent on change, so a reader that starts
+mid-drive does not know the ignition state until the next transition. The unit's own system log
+shows the same signals (`Clamp 15: on -> off`, `KL15(0) KLS(0)`); in one probe the ignition went off
+and back on within two seconds, which is why `hamib` waits a short grace time before it believes an
+"off" seen right after connecting. **verified on car**
+
+### PowerManagementState
+
+`updatePowerManagementState(int state, int, int)`. The first integer is a `POWERSTATE_*` value
+**from firmware**:
+
+| Value | Name |
+|---|---|
+| 0 | OFF |
+| 1 | ON |
+| 2 | STANDBY |
+| 3 | CRIT_TEMPR (critical temperature) |
+| 4 | STANDBY_RESTRICTED |
+| 5 | ON_DIAG |
+| 6 | CUSTOMER_SWDL |
+| 7 | ON_TEL |
+| 8 | ON_SWDL |
+| 9 | STANDBY_PWR_SAVE |
+| 10 | ON_DELAY |
+
+Observed: `2|7|1` at ignition off, `1|7|1` at ignition on. The meaning of the second integer (7) is
+unknown; the third behaves like a validity flag. **verified on car**
+
+### BEMState (battery energy management)
+
+`updateBEMState(int bem, int validity)`. `BEM` is the car's battery energy management. The enum
+**from firmware** is not a plain 0..n range:
+
+| Value | Constant |
+|---|---|
+| 0..4 | `BEMSTATE_0` .. `BEMSTATE_4` |
+| 5 | `BEMSTATE_7` |
+| 6 | `BEMSTATE_21` |
+
+One capture with the engine off showed `int:6` (= `BEMSTATE_21`), valid. **verified on car**. What
+each level means (which consumers are shed, when the "battery low" popup appears) is not documented
+in the strings. The popup itself is described in [power.md](power.md). **inferred**: the
+higher constants are stages of the energy management's shutdown sequence.
+
+The same listener also has `updateTStandbyPopup`, `updateTelMaxPopup`, `updateLastOn`,
+`updateRVCActive` and `updateChildLockState`; none were examined. **from firmware**
+
+### Older ignition heuristic
+
+Before ClampSignal was traced, ignition was derived from `DSICarKombiListener#updateBCViewOptions`,
+field 4 (the view option of "total distance"): `{2, 0}` with ignition on, `{1, 2}` at ignition off,
+where reason 2 is literally `VIEWOPTIONREASON_KL15`. At ignition off, every existing view option of
+the car services switched to `{1, 2}` within 55 ms. It works, but ClampSignal is the direct signal.
+`DSICarVehicleStatesListener#updateKeyData` field 2 (`activeKey`) also went 1 to 0 in the same
+millisecond; its exact meaning (probably the number of the recognised key, for personalisation) is
+**inferred**. **verified on car**
+
+Not usable as ignition: the Key/VIN/OilLevel view options flap while the car falls asleep, and
+tyre-pressure view options switch to reason 5 (bus not active) a few seconds after ignition off.
+**verified on car**
+
+## Trip computer and service (DSICarKombi)
+
+| Method | Fields | Meaning | Tag |
+|---|---|---|---|
+| `updateBCTotalDistance` | `{0 state, 1 value (double), 2 unit}` | odometer; unit 0 = km | verified on car |
+| `updateBCCurrentRange1` | `{0 state, 1 value (int), 2 unit}` | range of the primary engine, km | verified on car |
+| `updateBCCurrentRange2`, `updateBCTankLevel2` | same | secondary engine / tank; 0 on a car without one | verified on car |
+| `updateBCTankLevel1` | `{0 state, 1 tankLevelValue}` | fuel level in **percent** (matches the cluster; a litre reading would exceed the tank size) | verified on car |
+| `updateBCShortTermGeneral` | `{0 distance {state, double, unit}, 1 speed {state, float, unit}, 2 time {state, int}}` | "since start" memory: distance, average speed, driving time in **minutes** (distance / time = average speed; the counter ticks once a minute) | verified on car |
+| `updateBCLongTermGeneral` | same | "long-term" memory | verified on car |
+| `updateBC{Short,Long}TermAverageConsumption1` | `{0 state, 1 value (float), 2 unit}` | average consumption **in the unit set in the MMI**: unit 0 = l/100 km, 1 = km/l | verified on car |
+| `...AverageConsumption2` | same | secondary engine: state 0 and a junk value | verified on car |
+| `updateSIAOilInspection` | `{0 distanceStatus, 1 distance, 2 distanceUnit, 3 timeStatus, 4 time}` | oil change service | see below |
+| `updateSIAServiceData` | same | inspection service | see below |
+| `updateBCViewOptions` | 76 view options + `BCConfiguration` | feature availability; `primaryEngineType = 6` = petrol/diesel engine | verified on car |
+
+SIA status enum (`SIADISTANCESTATUS_*`, `SIATIMESTATUS_*`): 0 undefined, 1 not calculated,
+2 `SERVICE_IN` (due in), 3 `SERVICE_AGO` (overdue). **from firmware**. Distance in km is
+**verified on car**; time in days is **inferred** (there is no unit field; VAG service interval
+displays count days). Which struct is the oil change and which is the inspection is **inferred** from
+the names and should be compared with the MMI service screen. `hamib` publishes them as signed
+numbers (negative = overdue).
+
+## Vehicle states (DSICarVehicleStates)
+
+| Method | Fields | Meaning | Tag |
+|---|---|---|---|
+| `updateKeyData` | `{0 targetValue, 1 actualValue, 2 activeKey}` | see the ignition heuristic above; target/actual unknown | inferred |
+| `updateOilLevelData` | `{0 level, 1 refillVolume {value, unit}, 2 warnings, 3 oilsystem, 4 bargraph}` | `warnings`: 0 min, 1 underfill, 2 overfill, 3 sensor error, **4 OK**, 5 check oil, 6 tilt, 7 not under hot running conditions, 8 running engine, 9 not defined, 10 not available, 11 system error. `level` and `refillVolume`: scale not known (bar graph segments?) | enum from firmware, value verified on car |
+| `updateDynamicVehicleInfoMidFrequent` | 22 fields, below | gear selector, brake, gearbox oil temperature | see below |
+| `updateVINData` | base64 string | the VIN: **never publish** | verified on car |
+
+### DynamicVehicleInfoMidFrequent
+
+Layout **from firmware**:
+
+```
+ 0 coastingIsActive            8 aCCIsActive                    16 batteryVoltage (float)
+ 1 gearboxOilTemperature       9 automaticGearShiftTransMode    17 lowBeamHeadlightIsActive
+ 2 blinkingState              10 recuperationLevel              18 highBeamHeadlightIsActive
+ 3 currentGear                11 hdcColor                       19 fogLightFrontIsActive
+ 4 recommendedGear            12 hdcSpeed (float)               20 fogLightRearIsActive
+ 5 clutch                     13 edsDisplay                     21 daytimeRunningLightIsActive
+ 6 acceleratorKickDown        14 valetParkingState
+ 7 driverIsBraking            15 highwayBlinkingState
+```
+
+Enums **from firmware**: `blinkingState` 0 off, 1 left, 2 right, 3 both;
+`automaticGearShiftTransMode` 0 none, 1 P, 2 R, 3 N, 4 D, 5 S, 6 M (tip), 7 M, 8 E, 9 B, 10 MS,
+11 S+, 12 MS+, 13 offroad.
+
+What the test car fills:
+
+- **field 9 (selector)**: moving the lever with the brake pressed gave P, D, N, R, N, D, S, P in that
+  order. **verified on car**
+- **field 7 (brake pressed)**: 1 while shifting. **verified on car**
+- **field 1 (gearbox oil temperature)**: plausible °C values (low 40s after a short drive); it reads
+  -58 for a moment after start, so values at or below -50 are treated as "not available". Unit °C
+  is **inferred**.
+- **fields 2, 8 and 16..21 (indicators, ACC, battery voltage, lights)**: **always 0**. A capture with
+  low beam, high beam and fog lights switched on (owner confirmed) left every field except 1, 7 and 9
+  at 0. These fields are not the light, turn-signal or ACC states on this car (or they need a
+  subscription the HMI never makes). `hamib` does not publish them: no sensor is better than a wrong
+  "off". **verified on car**
+
+The struct arrives on HMI listener 1, which is subscribed before the tracer client connects. Its
+rate while driving should be rate-limited by the reader. **verified on car**
+
+## Lights: DisplayDayNightDesign is the only usable signal
+
+`DSIGeneralVehicleStatesListener#updateDisplayDayNightDesign(boolean night, int validity)` (needs
+`DSIGeneralVehicleStates=full`). The MMI switches to its night design when the headlights are
+switched on, and back when they are switched off; in the light-switch captures it toggled with the
+switch every time. **verified on car**
+
+It is an **approximation of "lights on"**: there is no low/high/fog distinction, and it reflects the
+MMI's display design rather than a lamp state. **inferred**: with the light switch on "auto", it
+probably follows the car's light sensor decision.
+
+The other light-related data on the car side are **settings**, not states: coming-home and
+leaving-home times, daytime running lights enabled, masked high beam, switch-on sensitivity,
+ambient light profile. **verified on car**
+
+### Other DSIGeneralVehicleStates callbacks
+
+Subscribed by the HMI, signatures **from firmware**, but not yet seen with real values in a
+capture: `updateDimmedHeadlight`, `updateReverseGear`, `updateVehicleStandstill`,
+`updateParkingBrake`, and `updateTankInfo {0 fuelWarning, 1 fuelLevelState,
+2 fuelWarningSecondary}` (fuel reserve warning). `hamib` maps them but they stay unknown until a
+capture shows them.
+
+## Climate, drive select, tyres, settings
+
+- `DSICarAirConditionListener#updateAirconSystemOnOffRow1(boolean)`: Climatronic front row on/off;
+  both values seen. **verified on car**
+- `updateAirconAC` (A/C compressor flag): only ever seen as invalid (`int:2`) in the saved captures,
+  so whether it works on this car is not confirmed. **verified on car** (invalid only)
+- Set temperatures (`updateAirconTempZone1..4`, `AirconTemp {tempValue, tempUnit}`): reported only
+  while the MMI climate screen is open. **verified on car**. The scale (°C x 2? x 10?) is not known
+  yet.
+- `AirconMasterConfiguration`: 3 zones. **verified on car**
+- `DSICarDrivingCharacteristicsListener#updateCharismaActiveProfile(int)`: Audi drive select profile,
+  `CHARISMAPROFILES_*` 1 comfort, 2 auto, 3 dynamic, 4 offroad/allroad, 5 efficiency, 6 sport/race,
+  7 individual, ..., 255 none. Value 2 seen. Enum **from firmware**, value **verified on car**.
+- `DSICarComfortListener#updateRDKTireDisplay`: tyre pressure monitoring, `{0 wheelStates {FL, FR, RL,
+  RR, spare, collectedState}, 1 wheelPressures {unit, FL..spare}, 2 requiredWheelPressures,
+  3 wheelTemperatures {unit, FL..spare}}`. `RDKConfiguration.systemType = 1` (direct, sensor-based)
+  per the enum. With the car parked the pressures read 32768 and the temperatures -60, which look
+  like "no value" sentinels. Pressure unit 0 = bar per `PRESSUREUNIT_*`, but **the scale is unknown**
+  (0.01 bar? kPa?) until a capture shows real values. `hamib` publishes only the summary state
+  (`collectedState`, 25-value `RDKWHEELSTATE_*` enum). **from firmware** / **verified on car**
+- Door locking, wiper, pre-sense, lane assist, efficiency assist, parking system: the callbacks seen
+  are **settings** (unlocking mode, auto lock, rain sensor, warning time, ...), not states. PDC
+  distances are `$` while PDC is off; scale unknown. **verified on car**
+
+## Not available on the test car
+
+| Item | Evidence | Tag |
+|---|---|---|
+| Doors, locks, windows, theft warning | `DoorLockingViewOptions`: lockStatus, windowStatus, theftWarning = NOT_EXISTING. Only lock *settings* exist. | verified on car |
+| Outside temperature | BC view option NOT_EXISTING; `updateBCOutsideTemperature` = `$`, invalid | verified on car |
+| Engine oil temperature, coolant temperature | NOT_EXISTING; `updateBCOilTemperatureValue` invalid; no coolant source found | verified on car |
+| Current consumption, "since refuelling" (cycle) values, refuel volume | NOT_EXISTING; updates `$`, invalid | verified on car |
+| Headlight low/high/fog, turn signals, ACC | MidFrequent fields always 0 (see above); only night design usable | verified on car |
+| A/C compressor flag | only ever seen invalid; behaviour when valid not confirmed | verified on car (invalid only) |
+| Tyre pressures | sentinels only; scale unknown | verified on car (sentinels only) |
+| AdBlue (`DynamicVehicleInfoSCR`), engine speed / vehicle speed / torque / boost (`DynamicVehicleInfoHighFrequent`), `SemiStaticVehicleData` | the interfaces exist, but the HMI never subscribed them in any capture, so the passive tracer never shows them | verified on car (absence), layout from firmware |
+| Battery voltage | MidFrequent field 16 always 0.0 | verified on car |
+
+AdBlue layout, for reference (**from firmware**): `DynamicVehicleInfoSCR {0 range, 1 rangeUnit,
+2 level (byte), 3 refillLevelMin (float), 4 refillLevelMax (float), 5 tankVolume (float),
+6 volumeUnit, 7 status}`, with `SCRSTATE_*` 0 init, 1 normal, 2/3/7 warnings, 4 system error,
+5 tilt, 6 frozen.
+
+Other trains and other cars may well differ: a car with door status on the infotainment bus, or an
+HMI build that subscribes the high-frequent data, would show more. Check the view options first.

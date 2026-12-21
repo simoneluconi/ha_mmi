@@ -1,0 +1,149 @@
+# Power behaviour, timing, and why there is no timed wake-up
+
+Confidence tags: **verified on car**, **from firmware**, **inferred**.
+
+> **Warnings for anyone poking at power management on these units**
+>
+> - **Never touch `/dev/ooc/reset`**, not even to read it. The stock scripts write a reset request
+>   to it (`hmi-sys-reset` triggers a persistence reset).
+> - **Never write to `/dev/ooc/lp`** and never run the stock `set_ulp_*` scripts that switch the
+>   "delay bits" (`rtc-delay`, `online-delay`, `uota-delay`, `phone-delay`, `ioc-wakeup`). Their
+>   effect is decided by the IO controller, cannot be observed from the head unit, and may keep the
+>   unit (and possibly the infotainment bus) awake with the car parked. Never create
+>   `/var/ooc_enable_persistent_delaybits`, which would make such bits survive a reboot.
+> - **Never run `sloginfo -c`**: it clears the system log, which is the main evidence for any power
+>   question. Plain `sloginfo` (optionally piped through `grep`) only reads.
+
+## The hard rule: the daemon never keeps the unit awake
+
+`hamib` makes no power requests of any kind: no wake locks, no DSI power-management calls, no
+clamp or "power down delay" holds, no writes to `/dev/ooc/*`. It is a plain process that QNX kills
+when the unit shuts down. At ignition off it sends one final push within at most 10 s and then
+stops all network activity until the ignition is on again. A push cut short by the shutdown is
+resent at the next start. Whatever the head unit does after ignition off, it would do the same
+without `hamib`. (Design rule; details in the daemon's README.)
+
+## How long the unit stays on
+
+**verified on car** (owner's observations, a reachability log recorded from a PC, and the unit's
+system log):
+
+- After ignition off, the MMI stays on for roughly **1 to 3 minutes** and then shuts down, as long as
+  nothing else happens.
+- It **wakes up again** when the car is unlocked or a door is opened, and then shuts down again a
+  little later.
+- The reachability log of one evening (about one hour of switching off, locking, unlocking and
+  opening the car) records five separate "down" events, with up-times between them from a few
+  seconds to about ten minutes, and ends with a "down" that lasted more than 15 minutes (end of the
+  test). Which car action caused each transition was not logged.
+- In the DSITracer stream, view options of the car services briefly returned to normal some minutes
+  after ignition off (the car woke, for example for a door) and then went to "not accessible"
+  again.
+- The tracer stream simply stops when the MMI shuts down. A reader should treat a closed socket or a
+  long silence as "car asleep" and keep the last values, not publish them as unavailable.
+
+Consequence: **no data while the car is parked**. The last state reaches Home Assistant with the
+ignition-off push. The "parked" values in HA are the last snapshot, and the integration should show
+when it was taken.
+
+### What the unit logs about power
+
+**verified on car** (`sloginfo` output):
+
+- Clamp changes appear as `Clamp  S: on -> off`, `Clamp 15: on -> off`,
+  `fsm:iocHandleClampStateChanged KL15(0) KLS(0)`, and the HMI-side state as
+  `MMI state: MMI_STATE_ON -> MMI_STATE_STANDBY`.
+- At start: `Startup mode: 1` (= normal) and `IOC shutdown request: SHUTDOWN_REQUEST_NONE`.
+- In `sloginfo` output the second numeric column (`10002`, `10119`) is the message's "major" code,
+  not a process id. **inferred** from the standard `sloginfo` format.
+
+## Battery: energy management popup and chargers
+
+- Long sessions with the ignition on and the engine off (for example while testing) end with the
+  car's energy management popup, shown in the MMI language ("battery low, system off in 3 min";
+  in Italian "Batteria debole"). After that the infotainment switches off. **verified on car**
+- The DSI interface `DSIPowerManagement` carries a `BEMState` attribute (battery energy management
+  level, see [dsi_fields.md](dsi_fields.md)); it is the likely source of that popup. **inferred**
+- **Use a battery charger or maintainer during long tests, but clamp its negative lead to the
+  body ground point, not to the battery negative post.** The car's battery sensor sits on the
+  negative post; a charger clamped there bypasses the sensor, so the energy management does not see
+  the charging current and still counts the battery as draining. **inferred** (standard VAG battery
+  monitoring layout), consistent with the popups seen with a charger on the negative post.
+
+## Timed wake-up / ULP study (why periodic wake was not pursued)
+
+The question: can the head unit wake itself up every few hours with the car parked, send a
+snapshot over LTE, and sleep again? Summary of a read-only study of the K3346 firmware (strings,
+file names, class names, configuration; no disassembly) plus a few read-only checks on the unit.
+
+### What exists
+
+- **An "ultra low power" (ULP) start mode.** **from firmware**
+  - Startup modes `asi.ooc.sm.StartupMode`: `NORMAL 1`, `DOWNLOAD 2`, ..., `STARTUP_ULP 6`;
+    run modes include `ULP_UOTA 101` and `ULP_PHONE 102`.
+  - The service manager config has an `on_startup_lowpower` list that starts only three things:
+    persistence, `dataconnectionulp` (brings up the LTE data link `ecm0`) and `nad` (the modem
+    service). No HMI, navigation, media, audio or Bluetooth. In ULP the modem service does not start
+    messaging (no SMS handling).
+  - Use case in the stock firmware: online map updates "installed after the ignition is switched
+    off" (UOTA), as described in the owner's manual.
+- **Delay bits** in the on/off controller (OOC), set by writing words to `/dev/ooc/lp`:
+  `rtc-delay`, `online-delay`, `uota-delay`, `phone-delay` (and `-off` variants), plus
+  `ioc-wakeup`. Stock GEM scripts exist for some of them (`set_ulp_rtcdelay_on.sh` and friends), but
+  **no green-menu screen calls them**. **from firmware**
+- **Callers in K3346:** only the map update path (`requestUotaULP` in the update bundle) uses ULP.
+  The Java methods `requestRtcULP`, `requestOnlineULP` and `wakeIOC` have no caller anywhere.
+  `phone-delay` comes from the phone application (the call continues after ignition off).
+  **from firmware**
+- **IO controller side** (strings only): the IOC's on/off state machine has a state **`MMI_RTC`**
+  next to `MMI_ONLINE`, `MMI_PHONE`, `MMI_STANDBY` and others, and its bring-up script names a line
+  `IOC_MMX_ULP` that tells the main processor to start in ULP mode. **from firmware**
+- `ioc-wakeup` looks like a pulse from the main processor to the IOC (next to a GPIO named
+  `mmx_ioc_irq`), not a way for the IOC to wake the main processor. **inferred**
+
+### What is not known
+
+- Whether `rtc-delay` means "wake me up later from the RTC" or "delay shutdown, limited by a
+  clock". The `MMI_RTC` state makes the first reading plausible, but no string gives a duration, a
+  repeat count, a battery threshold or a wake-up reason table. The logic is inside the IOC code.
+  **inferred**
+- Whether a ULP wake also wakes the infotainment CAN bus and the gateway. If only the head unit
+  wakes, the cost is moderate; if the bus wakes, other control units wake too, and a bus that does
+  not go back to sleep is a documented cause of flat batteries on VAG cars. **inferred**
+
+### Read-only checks done on the unit
+
+**verified on car**:
+
+- `ls -l /dev/ooc/` lists `i2c`, `lp`, `pwrstate`, `reset`, `startup`.
+- `cat /dev/ooc/startup` returned `normal`.
+- `cat /dev/ooc/lp` (the same read the stock `showDelayBits.sh` does) returned: applications
+  phone / uota / online / onlinejobs **inactive**; delay bits phone, uota, online, rtc,
+  phone-power, navigation-power all **off**.
+- `/var/ooc_enable_persistent_delaybits` does not exist.
+- `/mnt/ota/system/logs/` holds seven `ulp_irc_<number>` folders. The numbers look like Unix
+  millisecond timestamps from 2017 to 2019, so the unit did start in ULP mode in its past (probably
+  map updates or factory/dealer activity, **inferred**); none are recent.
+
+### Rough cost estimate
+
+**inferred** (no measurement on this car; public figures for a MIB2 unit that failed to go to
+standby are 1.2-1.5 A):
+
+| Scenario | Current | Per wake (2-5 min) | 4 wakes a day for 14 days |
+|---|---|---|---|
+| Only the head unit in ULP, bus asleep | ~0.8-1.5 A | ~0.03-0.08 Ah | ~1.5-4 Ah (2-5 % of a 70-80 Ah battery) |
+| Head unit + infotainment CAN + gateway awake | ~2-5 A | ~0.1-0.4 Ah | ~6-22 Ah (up to ~30 %) |
+
+### Decision
+
+Periodic wake-up was **not pursued**:
+
+- there is no ready-made, user-facing timed wake; the only mechanism is undocumented IOC behaviour
+  behind delay bits that nothing in the firmware uses;
+- its effect on the vehicle bus and the battery cannot be observed from the head unit and could
+  only be learned by experimenting on a parked car;
+- an abnormal parked current is exactly what a workshop checks first after a flat battery.
+
+For data while parked, a dedicated low-power device on permanent 12 V with its own LTE-M modem and a
+voltage cut-off is the safer design. It wakes no bus and does not involve the head unit.

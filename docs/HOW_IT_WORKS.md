@@ -1,0 +1,147 @@
+# How it works
+
+```
+ Audi MHI2 head unit (QNX 6.5)                                    Home Assistant
+ ┌───────────────────────────────────────────────┐               ┌──────────────────────────┐
+ │ HMI (Java) ──DSI──> car ECUs via the cluster  │               │ ha_mmi integration       │
+ │     │                                         │   HTTPS POST  │  /api/ha_mmi/push        │
+ │     └─ DSITracer: telnet 127.0.0.1:1798 ──┐   │  (LTE, TLS)   │  entities, device,       │
+ │                                           v   │ ────────────> │  services, events        │
+ │   hamib daemon: ha_sensors.map -> values ─────┼─  <── commands │                          │
+ │   (/mnt/ota/app/hamib, started by lsd.sh)     │   in response │  /api/ha_mmi/tunnel (WS) │
+ └───────────────────────────────────────────────┘               └──────────────────────────┘
+```
+
+Four pieces:
+
+1. **Audi's own DSITracer**, a diagnostic feature built into the HMI, switched on by the
+   installer. It prints the HMI's DSI traffic as text on a local telnet port.
+2. **`hamib`**, a small native daemon on the head unit. It reads that text stream, turns the
+   interesting lines into sensor values with `ha_sensors.map`, and pushes them to Home Assistant.
+3. **The protocol**: one HTTPS request per push, commands ride back in the response.
+4. **`ha_mmi`**, the Home Assistant custom integration that receives the pushes and creates the
+   entities.
+
+## 1. The DSITracer
+
+The MHI2 HMI is a Java application. It talks to the car (via the instrument cluster and the
+car's buses) through *DSI* interfaces such as `DSICarKombi` (trip computer, service intervals),
+`DSICarVehicleStates`, `DSIPowerManagement` or `DSICarAirCondition`. Audi built a tracer into the
+HMI for development: when the file `/mnt/app/eso/hmi/lsd/dsitracer_activated` exists, the HMI
+reads `/mnt/app/eso/hmi/lsd/traceConfig.properties` and logs the calls of the interfaces listed
+there to the configured *appenders*.
+
+The installer switches the tracer on, selects the `telnet` appender (port **1798**, plain text;
+the stock setting is `client`, a binary protocol for Audi's PC tool on port 1800) and enables
+full tracing for 13 car interfaces. A trace line looks like this:
+
+```
+27#org.dsi.ifc.carkombi.DSICarKombiListener#updateBCTankLevel1#59423|{org.dsi.ifc.carkombi.BCTankLevel:1:60}|int:1
+```
+
+listener handle, interface, method, HMI uptime in ms, then the arguments (structs, arrays,
+`int:`, `boolean:`, base64 strings, `$` = null). The full format is in
+[tools/decoder/README.md](../tools/decoder/README.md) and [research/dsitracer.md](research/dsitracer.md).
+
+Important properties:
+- **The tracer is passive.** It shows what the HMI receives, nothing more. The HMI only
+  subscribes to what its screens need; some values (climate set temperatures, tyre pressures)
+  only flow while the matching MMI screen is open. The daemon never sends requests to the car.
+- Values arrive **on change**. A daemon started after the HMI has subscribed misses the first
+  values until they change; that is why the installer starts `hamib` early in `lsd.sh`, before
+  the HMI.
+- **CPU cost** is negligible in practice (text formatting of a few hundred lines per minute).
+- The trace contains the **VIN** (in `updateVINData`). The daemon refuses to map it and never
+  sends it.
+
+## 2. The daemon (`hamib`)
+
+A single static binary (~500 KB, C, mbedTLS 3.6 for TLS), installed in `/mnt/ota/app/hamib/`
+and started at every HMI start by one line in `/mnt/app/eso/hmi/lsd/lsd.sh`, through
+`start.sh`, which exits at once if the daemon is switched off (`/mnt/ota/app/hamib/off`, or a file
+`hamib_off` on an inserted SD card / USB stick) or already running.
+
+What it does:
+- connects to `127.0.0.1:1798`, reconnects with backoff;
+- maps lines to sensors with `ha_sensors.map` (one line per sensor: interface#method, field
+  path, guard, transforms, unit, device class, icon, name; see [SENSORS.md](SENSORS.md));
+- pushes **only changed values**, event-driven: the first change opens a 1.5 s window, everything
+  that changes inside it goes in the same request; at least 2 s between pushes; slowly ticking
+  values (`@slow`: odometer, trips, temperatures) ride along or go out every 30 s; a heartbeat
+  every 60 s so Home Assistant can deliver commands;
+- keeps the HTTPS connection open while the ignition is on (one TLS handshake per drive instead
+  of per push);
+- resolves DNS itself (the unit's resolver configuration lives in QNX's `confstr`, invisible to a
+  static binary);
+- executes commands from the response: `message` (stored in `messages.log`, display on the MMI
+  is future work), `noop`, `tunnel_open` / `tunnel_close` (on-demand SSH tunnel);
+- writes a status file `/tmp/hamib_status` and a log `/tmp/hamib.log` (256 KB cap), and keeps
+  the last values in `state.dat` so nothing is lost across a power cut.
+
+Configuration (`hamib.conf`) and every option: [daemon/README.md](../daemon/README.md).
+
+## 3. The protocol
+
+`POST https://<your-ha>/api/ha_mmi/push` with `Authorization: Bearer <car_token>` and a JSON body:
+version, car id, sequence numbers, event (`startup`, `update`, `ignition_on`, `ignition_off`),
+ignition, the sensor schema (on startup), the changed sensor values, command acks/results.
+The response carries the suggested interval and pending commands. The optional SSH tunnel is a
+WebSocket on `/api/ha_mmi/tunnel` that the car opens on request. Full specification:
+[PROTOCOL.md](PROTOCOL.md).
+
+Home Assistant never connects to the car; the car always calls home.
+
+## 4. The integration (`ha_mmi`)
+
+A Home Assistant custom integration (config flow "MMI Bridge"). It checks the token, keeps one
+device per car, creates entities from the schema as they appear, stores the last values (so
+entities keep their state while the car is off), queues commands (`ha_mmi.send_message`,
+`ha_mmi.send_command`) and runs the LAN side of the SSH tunnel. Details:
+[HOME_ASSISTANT.md](HOME_ASSISTANT.md).
+
+## Power rules
+
+The hard requirement: **the daemon must never keep the head unit awake.**
+
+- It makes no power-management requests of any kind (no wake locks, no DSI power calls, no
+  terminal-15 holds). It is a plain process; when QNX shuts down, it is killed.
+- The ignition signal is terminal 15 from `DSIPowerManagement` (ClampSignal). When it goes off,
+  the tunnel is closed at once, then **one** final `ignition_off` push with all values is sent
+  (10 s timeout). Only if it fails for a network reason (no LTE yet, DNS, timeout) it is retried
+  every 5 s for up to 60 s after the switch-off (never more than 90 s), which is well inside the
+  time the MMI stays on anyway. Then the daemon *parks*: no network activity at all (no pushes,
+  heartbeats, DNS, tunnel; the kept connection is closed) until the ignition is on again. It
+  keeps reading the local stream so values changed meanwhile go out at the next ignition on.
+- An unknown ignition (e.g. the daemon restarted mid-drive and has not seen ClampSignal yet)
+  never parks, and a short off/on flap at start-up is filtered.
+- If the unit powers down in the middle of a push, nothing breaks: unsent values are re-sent from
+  `state.dat` after the next start.
+- The MMI itself stays on for about 1–3 minutes after ignition off and wakes again for a while on
+  unlock or door opening; the daemon follows the ignition, not the MMI's power state, so these
+  wake-ups cause no traffic. Background: [research/power.md](research/power.md).
+
+## Data use
+
+Measured on the host and estimated for LTE:
+- one TLS handshake per drive (about 4–7 KB) and after each idle minute;
+- per push: about 250 bytes of HTTP headers plus the JSON (about 6.5 KB for the `startup` push
+  with the schema, typically 150–300 bytes for updates);
+- while driving that is one small request every few seconds (when values change) to every
+  60 s (heartbeat): typically well under 1 MB per hour, a few MB at most when many values change
+  all the time; **nothing while parked**.
+
+The optional SSH tunnel uses what your SSH session uses, plus a WebSocket ping every 30 s.
+
+## Files on the unit
+
+| path | what |
+|---|---|
+| `/mnt/ota/app/hamib/hamib` | the daemon |
+| `/mnt/ota/app/hamib/hamib.conf` | configuration with the car token (mode 600) |
+| `/mnt/ota/app/hamib/ha_sensors.map` | sensor map |
+| `/mnt/ota/app/hamib/start.sh` | boot starter (checks the off switches) |
+| `/mnt/ota/app/hamib/settings.conf` | runtime settings (`hamib enable|disable`, future HMI page) |
+| `/mnt/ota/app/hamib/state.dat`, `messages.log` | last values, messages from Home Assistant |
+| `/mnt/ota/app/hamib/install.state` | written by the SD installer (what to undo) |
+| `/mnt/ota/app/hamib/off` | off switch (created by the `disable` action) |
+| `/tmp/hamib_status`, `/tmp/hamib.log` | status and log (RAM, gone after a restart) |
