@@ -35,6 +35,11 @@
       "reboot_mmi": {
         "default": "mdi:restart"
       }
+    },
+    "notify": {
+      "message": {
+        "default": "mdi:message-text"
+      }
     }
   },
   "services": {

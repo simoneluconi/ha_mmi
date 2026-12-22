@@ -4,6 +4,16 @@ All notable changes to this repository. Versions: the repository/release version
 versions of its three parts: the daemon `hamib`, the Home Assistant integration `ha_mmi`
 (`manifest.json`) and the SD installer.
 
+## Unreleased
+
+- **Notify entity** (ha_mmi 0.2.4): one `notify` entity per car, "Message" (it: "Messaggio"),
+  e.g. `notify.audi_a4_message`, so the car is a target of Home Assistant's
+  `notify.send_message` action and of the UI's notify actions. It queues the same `message`
+  command as `ha_mmi.send_message` (TTL 600 s, at most 500 characters, poke over the control
+  socket); a title makes the text `<title>: <message>`; an empty message is refused. Unlike the
+  Reboot MMI button it also works with the car off: the message waits for the TTL. See
+  [HOME_ASSISTANT.md](docs/HOME_ASSISTANT.md#notify-entity).
+
 ## v0.4.0 (2026-12-22)
 
 Release assets: `hamib` (0.3.7, dynamic), `HamibMenu.jar` (0.8) and `sd_installer.zip` (0.2.0).

@@ -87,6 +87,7 @@ Entity IDs below assume the name "Audi A4".
 | `binary_sensor.audi_a4_tunnel` | on while the tunnel WebSocket is up and the LAN listener runs (diagnostic). Attributes: `listen`, `channels`, `connected_since` |
 | `binary_sensor.audi_a4_control_link` | "Control link" (it: "Collegamento di controllo"; connectivity, diagnostic): on while the car's control socket is connected, i.e. queued commands reach the car at once. Off with the ignition off, and with a daemon older than 0.3.7. Attributes: `connected_since`, `pokes_sent` |
 | `button.audi_a4_reboot_mmi` | "Reboot MMI" (it: "Riavvia MMI"; device class `restart`, configuration category): reboots the head unit, see [Reboot MMI](#reboot-mmi). Attributes: `command_id`, `pressed`, `result`, `message` |
+| `notify.audi_a4_message` | "Message" (it: "Messaggio"; integration 0.2.4 and later): the car as a notification target for `notify.send_message`, see [Notify entity](#notify-entity). State: time of the last message sent |
 
 Behaviour:
 
@@ -190,6 +191,32 @@ command_id: 3f2c...
 type: message        # null if the command was not acked recently
 ok: true
 msg: ""
+```
+
+## Notify entity
+
+`notify.audi_a4_message` (one per car; the entity ID is `notify.<car name>_message`) makes
+the car a target of Home Assistant's standard `notify.send_message` action, so it appears in
+the UI's notify actions next to phones and other targets.
+
+- It queues the same command as `ha_mmi.send_message`: type `message`, TTL 600 s, for this
+  car only. The same limits apply (at most 500 characters). An empty or blank message is
+  refused with an error.
+- With a `title`, the text is `<title>: <message>` (the 500 characters include the title).
+- Like the service, and unlike the Reboot MMI button, it works while the car is off: the
+  message waits in the queue until the car pushes, or is dropped after 600 s. With the control
+  socket up, the car is poked and gets it in about 1–2 s.
+- The entity's state is the time of the last message sent through it. For a different TTL,
+  several cars at once, or the command ID in a response, use `ha_mmi.send_message`.
+
+```yaml
+actions:
+  - action: notify.send_message
+    target:
+      entity_id: notify.audi_a4_message
+    data:
+      title: Garage
+      message: "Door open"     # text queued: "Garage: Door open"
 ```
 
 ## Reboot MMI
@@ -334,7 +361,8 @@ car         --POST /api/ha_mmi/push--> ... response with the command
 - One connection per car: a new one replaces the old one (closed with the reason
   `replaced`).
 - Whenever a command is queued (`ha_mmi.send_message`, `ha_mmi.send_command`, the
-  Reboot MMI button, the `tunnel_close` of the tunnel switch, any future command)
+  notify entity, the Reboot MMI button, the `tunnel_close` of the tunnel switch, any
+  future command)
   and when the tunnel switch turns on, Home Assistant sends one text message
   `{"t":"poke"}`. Commands queued together give one poke. The poke carries no
   data: the car answers with a normal push, and the commands, acks and results
@@ -377,6 +405,29 @@ actions:
     data:
       text: "Gate open"
       ttl_s: 120
+mode: single
+```
+
+The same with the [notify entity](#notify-entity) (TTL fixed at 600 s):
+
+```yaml
+alias: "Audi: gate opened (notify)"
+triggers:
+  - trigger: state
+    entity_id: binary_sensor.gate
+    from: "off"
+    to: "on"
+conditions:
+  - condition: state
+    entity_id: binary_sensor.audi_a4_ignition
+    state: "on"
+actions:
+  - action: notify.send_message
+    target:
+      entity_id: notify.audi_a4_message
+    data:
+      title: Gate
+      message: "open"
 mode: single
 ```
 
@@ -712,7 +763,8 @@ views:
 custom_components/ha_mmi/     the integration
 tests/                        pytest-homeassistant-custom-component tests (Linux/WSL),
                               including a loopback tunnel test (fake car + echo server)
-                              and the control socket (pokes, replace, timeout, unload)
+                              and the control socket (pokes, replace, timeout, unload),
+                              the Reboot MMI button and the notify entity
 tests/fixtures/               sample payloads (no VIN)
 tests_standalone/             protocol tests, no Home Assistant needed
 ```

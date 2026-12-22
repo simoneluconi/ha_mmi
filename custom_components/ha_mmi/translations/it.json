@@ -108,6 +108,11 @@
           }
         }
       }
+    },
+    "notify": {
+      "message": {
+        "name": "Messaggio"
+      }
     }
   },
   "exceptions": {
@@ -128,6 +133,12 @@
     },
     "invalid_command": {
       "message": "Comando non valido: {error}"
+    },
+    "empty_message": {
+      "message": "Il messaggio è vuoto."
+    },
+    "message_too_long": {
+      "message": "Il messaggio è troppo lungo ({length} caratteri, titolo compreso; al massimo {max})."
     }
   },
   "services": {
