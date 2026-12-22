@@ -37,6 +37,7 @@ void conf_defaults(struct conf *c)
     scopy(c->reboot_path, sizeof c->reboot_path, HAMIB_DIR "/reboot.dat", (size_t)-1);
     scopy(c->location_path, sizeof c->location_path, "/tmp/hamib_location", (size_t)-1);
     c->location_stale_s = 600;
+    scopy(c->extra_path, sizeof c->extra_path, "/tmp/hamib_extra", (size_t)-1);
     scopy(c->log_path, sizeof c->log_path, "/tmp/hamib.log", (size_t)-1);
     c->log_max = 256 * 1024;
     c->log_level = 2;
@@ -131,6 +132,7 @@ int conf_set(struct conf *c, const char *key, const char *val, char *err, size_t
     STR("reboot_path", reboot_path)
     STR("location_path", location_path)
     INT("location_stale_s", location_stale_s, 0, 86400)
+    STR("extra_path", extra_path)
     STR("log_path", log_path)
     INT("log_level", log_level, 0, 3)
     INT("dry_run", dry_run, 0, 1)

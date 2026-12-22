@@ -18,6 +18,8 @@
  * its unit/device_class/icon/name. Lines starting with '#' are comments.
  * Optional trailing token "@slow" (after the name; hamib extension, backwards compatible):
  * changes of this sensor do not trigger an immediate push, they wait for the regular interval.
+ * Optional trailing token "@diag" (hamib extension, may be combined with @slow in any order):
+ * the schema marks the entity as diagnostic ("entity_category": "diagnostic").
  *
  * Validity: an update* whose trailing int flag is not 1, or whose first argument is '$',
  * makes every sensor of that line unavailable.
@@ -86,6 +88,7 @@ struct sensor_meta {           /* one distinct sensor id */
     int internal;              /* id starts with '_' */
     int binary;                /* last step bool, or enum with only ON/OFF targets */
     int slow;                  /* "@slow": changes wait for the regular interval */
+    int diag;                  /* "@diag": entity_category diagnostic in the schema */
     int hold_ms;               /* "hold:<ms>": a change to the rest value (0/off/false) only
                                   applies <ms> after the last non-rest value (debounce) */
     int is_enum;               /* last step enum */

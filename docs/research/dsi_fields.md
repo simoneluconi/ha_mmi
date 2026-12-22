@@ -164,8 +164,9 @@ What the test car fills:
   subscription the HMI never makes). `hamib` does not publish them: no sensor is better than a wrong
   "off". **verified on car**. Battery voltage (field 16) is 0.0 in every update of every capture,
   while driving too; its view option (`DynamicVehicleInfoMidFrequentViewOptions`, attribute 13,
-  index 15: the view options are not in the data order) is never subscribed, so whether the car
-  offers the value is not verified.
+  index 15: the view options are not in the data order) is not subscribed by the stock HMI; the
+  HMI module (jar 0.8) subscribes it and reads NOT_EXISTING (state 0): the car does not offer
+  the value. **verified on car**
 
 The struct arrives on an HMI listener that is subscribed before the tracer client connects (handle
 1 or 3 in the captures). Its rate while driving should be rate-limited by the reader. **verified on
@@ -277,26 +278,38 @@ running too.
 | Item | Evidence | Tag |
 |---|---|---|
 | Doors, locks, windows, theft warning | `DoorLockingViewOptions`: message, lockStatus, windowStatus, theftWarning = NOT_EXISTING. Only lock *settings* exist. | verified on car |
-| Outside temperature | BC view option NOT_EXISTING; `updateBCOutsideTemperature` (subscribed) = `$`, invalid | verified on car |
-| Engine oil temperature | view option NOT_EXISTING, `BCFISAdditionalConfiguration.oilTemp = 0`; `updateBCOilTemperatureValue` invalid | verified on car |
-| Coolant temperature | view option NOT_EXISTING, `coolantTemp = 0`; `updateBCCoolantTemperature` is not even subscribed; no other DSI struct carries it | verified on car |
+| Outside temperature | BC view option NOT_EXISTING, also through the HMI module's own subscription of `BCViewOptions` (`view_outside_temp=0`); `updateBCOutsideTemperature` (subscribed) = `$`, invalid | verified on car |
+| Engine oil temperature | view option NOT_EXISTING, also through the module's subscription (`view_oil_temp=0`), `BCFISAdditionalConfiguration.oilTemp = 0`; `updateBCOilTemperatureValue` invalid | verified on car |
+| Coolant temperature | view option NOT_EXISTING, also through the module's subscription (`view_coolant_temp=0`), `coolantTemp = 0`; `updateBCCoolantTemperature` is not even subscribed; no other DSI struct carries it | verified on car |
 | Current consumption, "since refuelling" (cycle) values, refuel volume | NOT_EXISTING, also while driving; updates `$`, invalid | verified on car |
 | Interior temperature | no DSI field for it | from firmware |
 | Seat heating and ventilation, climate set temperatures, A/C compressor flag | zone view options and `airconAC` NOT_EXISTING; updates invalid | verified on car |
 | Headlight low/high/fog, daytime running lights, ACC | MidFrequent fields always 0 (see above); only night design usable | verified on car |
-| AdBlue | see below | verified on car (absence), layout from firmware |
-| Engine speed / vehicle speed / torque / boost (`DynamicVehicleInfoHighFrequent`), `SemiStaticVehicleData` | the interfaces exist, but their HMI components (Sport, driving school) are not active on this car, so the passive tracer never shows them | verified on car (absence), layout from firmware, coding inferred |
-| Battery voltage | MidFrequent field 16 always 0.0; view option unverified | verified on car |
+| Engine speed / vehicle speed (`DynamicVehicleInfoHighFrequent`) | their view options exist: `engineSpeed` and `vehicleSpeed` are state 2 (normal) in `DynamicVehicleInfoHighFrequentViewOptions` (attribute 12, subscribed by the HMI module). The data attribute (14) is not subscribed, by the stock HMI (its Sport and driving school components are not active on this car) or by the module (update rate), so no value is read | view options verified on car, data not read |
+| Torque / boost (`DynamicVehicleInfoHighFrequent`), `SemiStaticVehicleData` | the interfaces exist, but their HMI components (Sport, driving school) are not active on this car, so the passive tracer never shows them | verified on car (absence), layout from firmware, coding inferred |
+| Battery voltage | MidFrequent field 16 always 0.0; its view option (`DynamicVehicleInfoMidFrequentViewOptions` field 15 `batteryVoltage`) is NOT_EXISTING through the HMI module's active subscription (`view_batt_voltage=0`) | verified on car |
+| Start/stop state | `DSICarEco` `StartStopViewOptions` and `updateStartStopState`, subscribed by the HMI module: both arrive with the validity flag *invalid* (`ssview_valid=2`, `startstop_valid=2`) | verified on car |
+| BCmE consumption (efficiency program) | `DSICarEco` `BCmEViewOptions` and `updateBCmEConsumption`, subscribed by the HMI module: both invalid (`bcmeview_valid=2`, `bcme_valid=2`); MMI coding channel 36 | verified on car |
 | 12 V state of charge | no DSI field; only the energy management level (`BEMState`) | from firmware |
 
 **AdBlue** exists in DSI as `DSICarVehicleStates` attribute 18 (`ATTR_DYNAMICVEHICLEINFOSCR`),
 `updateDynamicVehicleInfoSCR(DynamicVehicleInfoSCR, int)`, with its availability in attribute 11
-(`VehicleInfoViewOptions {0 drvSchoolSystem, 1 scrInfo}`). The stock HMI on this car does not
-subscribe it: the component that would (`AdBlueComponentEvo`) needs MMI coding channel 53, and
-neither attribute appears in any capture. Whether the car would deliver the values is not known.
+(`VehicleInfoViewOptions {0 drvSchoolSystem, 1 scrInfo}`). It is **not** in the table above: the
+car delivers it, but the stock HMI on this car does not subscribe it (the component that would,
+`AdBlueComponentEvo`, needs MMI coding channel 53), so neither attribute appears in any tracer
+capture. The HMI module (jar 0.8) subscribes both and writes them to `/tmp/hamib_extra`; hamib
+publishes them as `adblue_*` (daemon/README.md, "AdBlue"). First values, ignition on, engine off:
+`scrInfo` state 2 (normal), data valid, range 4000 (`rangeUnit` 0 = km), level 45, refill
+min = max = 6.00, tank volume 12.00 (`volumeUnit` 2 = litre), status 0 (init). **verified on
+car** (delivery), values not yet compared with the cluster.
 Layout (**from firmware**): `DynamicVehicleInfoSCR {0 range, 1 rangeUnit, 2 level (byte),
 3 refillLevelMin (float), 4 refillLevelMax (float), 5 tankVolume (float), 6 volumeUnit,
 7 status}`, with `SCRSTATE_*` 0 init, 1 normal, 2/3/7 warnings, 4 system error, 5 tilt, 6 frozen.
+The stock component shows km for `rangeUnit` 0 and miles for 1, gallons for `volumeUnit` 4, and
+turns `level` into tank segments with the thresholds 0/16/33/50/66/83/100 (12 l tank, 6
+segments) or 0/8/16/25/33/41/50/58/66/75/83/91/100 (24 l, 12 segments) (**from firmware**): so
+`level` is a percent, **inferred** (consistent with 45 % of a 12 l tank and 6 l to refill; the
+car shows no level to compare with).
 
 Other trains and other cars may well differ: a car with door status on the infotainment bus, or an
 HMI build that subscribes the high-frequent data, would show more. Check the view options first.

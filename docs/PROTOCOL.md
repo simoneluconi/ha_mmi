@@ -43,7 +43,8 @@ In the examples, `https://ha.example.com` stands for your Home Assistant's publi
   `entity_category` (`diagnostic`), `options` (for enums), `precision` (integer 0–6: decimals
   shown for a numeric sensor; without it the integration uses 0 for km/m/mi/kPa and 1 for
   km/h, mph, m/s, km/L, L/100km, mpg, kWh/100km, °C/°F, bar, psi, else Home Assistant's
-  default). Unknown ids
+  default). hamib sends `entity_category` for sensors marked `@diag` (the map, and its
+  `adblue_tank_volume`) and no `precision`. Unknown ids
   in `sensors` without a schema become plain sensors named after the id. The id `ignition`
   gets no entity of its own: the built-in `binary_sensor.<car>_ignition` (from the
   `ignition` field) already shows it. A startup push that no longer lists an id removes its

@@ -7,9 +7,38 @@ versions of its three parts: the daemon `hamib`, the Home Assistant integration 
 ## Unreleased
 
 "Reboot MMI" button (hamib 0.3.4, ha_mmi 0.2.2), GPS position from the HMI module (hamib
-0.3.5), plus sensor map and documentation changes from an offline study of the K3346 HMI image
-and the saved captures; the new map reaches the car with the next SD installer run.
+0.3.5), AdBlue sensors from the HMI module (hamib 0.3.6), plus sensor map and documentation
+changes from an offline study of the K3346 HMI image and the saved captures; the new map
+reaches the car with the next SD installer run.
 
+- **hamib 0.3.6** (daemon):
+  - New AdBlue sensors from `/tmp/hamib_extra`, written by the HMI module (jar 0.8), which
+    subscribes `DynamicVehicleInfoSCR` itself (the stock HMI on the test car does not): new
+    config key `extra_path` (empty = not read, no sensors). `adblue_range` (km),
+    `adblue_level` (%, inferred: consistent with the 12 l tank and the 6 l refill, not
+    compared with a stock display), `adblue_refill` / `adblue_refill_max` (L,
+    `volume_storage`), `adblue_tank_volume` (L, diagnostic), `adblue_status` (enum, the
+    `SCRSTATE_*` names). Declared as built-in map lines, all `@slow`; an id the map defines
+    itself is not set from the file.
+  - Published only with `vinfo_valid=1`, `scr_view=2` and `scr_valid=1`; `scr_view=0` makes
+    them `null`; `extra_state=paused`, a missing file, invalid or not accessible data keep the
+    last values (also stored in `state.dat`). Per value: `nan`, out of range or another unit
+    → `null`, a missing key → kept.
+  - Same file handling as the location file (`stat` every 2 s, a read only on change and at
+    least every 20 s, once more before the `ignition_off` push); ignored: empty, no final
+    newline, larger than 4096 bytes, NUL bytes, no `extra_state`. No staleness timer.
+  - Status file: new key `extra` (`off`, `none`, `ok`, `paused`). Values are never logged.
+  - Map grammar: new trailing token `@diag` (schema `entity_category: diagnostic`), also in
+    the reference decoder; the decoder's `parse_lines()` parses map lines from any source.
+  - Map: `battery_voltage` moves to "not available" (view option NOT_EXISTING through the HMI
+    module's subscription); the AdBlue candidate line points to the extra file.
+  - `docs/research/dsi_fields.md`: battery voltage, the outside/oil/coolant temperature view
+    options NOT_EXISTING also with an active subscription; start/stop and BCmE invalid;
+    engine and vehicle speed view options exist (state 2), their data is not subscribed.
+  - Tests: unit tests (parser, publish rules, `nan`, missing keys, truncated file, schema,
+    `state.dat`, `@diag`) and an e2e scenario `extra`.
+- **ha_mmi** (integration): no change for the AdBlue sensors; a test covers hamib's
+  `adblue_*` schema (classes, units, the diagnostic tank volume, the enum, `null`).
 - **hamib 0.3.5** (daemon):
   - Sends the GPS position as `location` {`lat`, `lon`, `speed_kmh`, `heading`} (no `acc_m`;
     `heading` only when valid, 65535 = invalid). Source: `/tmp/hamib_location`, written by the

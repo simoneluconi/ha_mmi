@@ -4,6 +4,7 @@
 #include "conf.h"
 #include "dns.h"
 #include "dsi.h"
+#include "extra.h"
 #include "http.h"
 #include "json.h"
 #include "location.h"
@@ -654,6 +655,290 @@ static void test_location(void)
     CHECK(loc_check(&src, lp, &f) == LOC_MISSING);
     CHECK(loc_check(&src, lp, &f) == LOC_MISSING);
 
+    free(snap);
+    free(c);
+    free(m);
+}
+
+/* ------------------------------------------------------------------ extra file (AdBlue) */
+
+/* The file as the HMI module 0.8 wrote it in the car (one session, values as seen). */
+static const char k_car_extra[] =
+    "ts=30767\nextra_state=on\nsvc_vehiclestates=subscribed\nsvc_vehiclestates_async=0\n"
+    "svc_eco=subscribed\nsvc_eco_async=0\nsvc_auxheater=not_registered\nsvc_auxheater_async=0\n"
+    "svc_kombi=subscribed\nsvc_kombi_async=0\nvinfo_n=1\nvinfo_valid=1\nscr_view=2\n"
+    "scr_view_reason=0\ndrvschool_view=0\ndrvschool_view_reason=0\nvinfo_all=0/0,2/0\nscr_n=1\n"
+    "scr_valid=1\nscr_range=4000\nscr_range_unit=0\nscr_level=45\nscr_refill_min=6.00\n"
+    "scr_refill_max=6.00\nscr_tank_volume=12.00\nscr_volume_unit=2\nscr_status=0\nmidview_n=1\n"
+    "midview_valid=1\nview_batt_voltage=0\nview_batt_voltage_reason=0\nhighview_n=1\n"
+    "highview_valid=1\nview_engine_speed=2\nview_vehicle_speed=2\nbcmeview_n=1\nbcmeview_valid=2\n"
+    "bcme_n=1\nbcme_valid=2\nssview_n=1\nssview_valid=2\nstartstop_n=1\nstartstop_valid=2\n"
+    "bcview_n=1\nbcview_valid=1\nview_outside_temp=0\nview_oil_temp=0\nview_coolant_temp=0\n";
+
+/* base with key's line replaced by key=val (val NULL: removed; key absent: appended) */
+static const char *xset(const char *base, const char *key, const char *val)
+{
+    static char bufs[4][EXTRA_FILE_MAX + 64];
+    static int next;
+    char *out = bufs[next++ % 4];
+    size_t kl = strlen(key), o = 0;
+    int found = 0;
+    const char *p = base;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t n = nl ? (size_t)(nl - p + 1) : strlen(p);
+        if (strncmp(p, key, kl) == 0 && p[kl] == '=') {
+            found = 1;
+            if (val)
+                o += (size_t)sprintf(out + o, "%s=%s\n", key, val);
+        } else {
+            memcpy(out + o, p, n);
+            o += n;
+        }
+        p += n;
+    }
+    if (!found && val)
+        o += (size_t)sprintf(out + o, "%s=%s\n", key, val);
+    out[o] = 0;
+    return out;
+}
+
+static int xparse(const char *s, struct extra_data *d)
+{
+    return extra_parse(s, strlen(s), d);
+}
+
+static int ev(const char *s, struct extra_out *o)
+{
+    struct extra_data d;
+    int rc = extra_parse(s, strlen(s), &d);
+    if (rc == EXTRA_OK)
+        extra_eval(&d, o);
+    else
+        memset(o, 0, sizeof *o);
+    return rc;
+}
+
+static int nset(const struct extra_out *o)
+{
+    int i, n = 0;
+    for (i = 0; i < XS_N; i++)
+        n += o->set[i];
+    return n;
+}
+
+static int is_null(const struct extra_out *o, int i)
+{
+    return o->set[i] && o->v[i].t == JT_NULL;
+}
+
+static int is_num(const struct extra_out *o, int i, const char *s)
+{
+    return o->set[i] && o->v[i].t == JT_NUM && strcmp(o->v[i].s, s) == 0;
+}
+
+static void test_extra(void)
+{
+    struct map *m = malloc(sizeof *m);
+    struct car *c = malloc(sizeof *c);
+    struct push_snap *snap = malloc(sizeof *snap);
+    struct extra_data d;
+    struct extra_out o;
+    struct extra_map x;
+    struct loc_src src;
+    char err[200], *buf = malloc(16384), xp[] = "/tmp/hamib_ut_extraXXXXXX", sp[] = "/tmp/hamib_ut_xstXXXXXX";
+    int i, fd, rc;
+
+    /* parser: the car's file */
+    CHECK(extra_parse(k_car_extra, strlen(k_car_extra), &d) == EXTRA_OK);
+    CHECK(d.state == EXTRA_ON && d.has[XK_SCR_RANGE] && d.v[XK_SCR_RANGE] == 4000);
+    CHECK(d.has[XK_SCR_REFILL_MIN] && d.v[XK_SCR_REFILL_MIN] == 6.0 && d.v[XK_SCR_TANK_VOLUME] == 12.0);
+    CHECK(d.has[XK_SCR_STATUS] && d.v[XK_SCR_STATUS] == 0 && d.has[XK_VINFO_VALID]);
+    /* paused, CRLF, key order, unknown keys and lines without '=' do not matter */
+    CHECK(xparse("scr_level=7\r\nextra_state=paused\r\njunk\r\nnew_key=1\r\n\r\n", &d) == EXTRA_OK);
+    CHECK(d.state == EXTRA_PAUSED && d.has[XK_SCR_LEVEL] && d.v[XK_SCR_LEVEL] == 7 && !d.has[XK_SCR_RANGE]);
+    /* nan and text that is not a number: present, NaN */
+    CHECK(xparse("extra_state=on\nscr_refill_min=nan\nscr_range=4k\nscr_level=\n", &d) == EXTRA_OK);
+    CHECK(d.has[XK_SCR_REFILL_MIN] && d.v[XK_SCR_REFILL_MIN] != d.v[XK_SCR_REFILL_MIN]);
+    CHECK(d.has[XK_SCR_RANGE] && d.v[XK_SCR_RANGE] != d.v[XK_SCR_RANGE]);
+    CHECK(d.has[XK_SCR_LEVEL] && d.v[XK_SCR_LEVEL] != d.v[XK_SCR_LEVEL]);
+    /* empty, truncated (no final newline: being written), binary, too large, no state */
+    CHECK(extra_parse("", 0, &d) == EXTRA_EMPTY);
+    CHECK(extra_parse("\n\n", 2, &d) == EXTRA_EMPTY);
+    CHECK(extra_parse(k_car_extra, strlen(k_car_extra) - 1, &d) == EXTRA_TRUNCATED);
+    CHECK(xparse("ts=1\nextra_state=on\nscr_le", &d) == EXTRA_TRUNCATED);
+    CHECK(extra_parse("extra_state=on\nscr\0_level=4\n", 28, &d) == EXTRA_MALFORMED);
+    CHECK(xparse("ts=1\nscr_level=4\n", &d) == EXTRA_NO_STATE);
+    CHECK(xparse("extra_state=starting\n", &d) == EXTRA_NO_STATE);
+    CHECK(xparse("extra_state=on \n", &d) == EXTRA_NO_STATE); /* no spaces in the format */
+    {
+        char big[EXTRA_FILE_MAX + 2];
+        memset(big, '\n', sizeof big);
+        memcpy(big, "extra_state=on\n", 15);
+        CHECK(extra_parse(big, EXTRA_FILE_MAX + 1, &d) == EXTRA_MALFORMED); /* too large */
+        big[EXTRA_FILE_MAX] = 'x'; /* a read cut at the limit is too large, not "truncated" */
+        CHECK(extra_parse(big, EXTRA_FILE_MAX + 1, &d) == EXTRA_MALFORMED);
+        CHECK(extra_parse(big, EXTRA_FILE_MAX, &d) == EXTRA_OK); /* exactly the limit */
+    }
+    CHECK_STR(extra_error(EXTRA_TRUNCATED), "truncated (no final newline)");
+
+    /* publish rules: the car's file -> every sensor */
+    CHECK(ev(k_car_extra, &o) == EXTRA_OK && o.why == XW_PUBLISHED && nset(&o) == XS_N);
+    CHECK(is_num(&o, XS_RANGE, "4000") && is_num(&o, XS_LEVEL, "45") && is_num(&o, XS_REFILL, "6"));
+    CHECK(is_num(&o, XS_REFILL_MAX, "6") && is_num(&o, XS_TANK, "12"));
+    CHECK(o.set[XS_STATUS] && o.v[XS_STATUS].t == JT_STR && strcmp(o.v[XS_STATUS].s, "init") == 0);
+    /* the offline example of the module: 2 decimals, min and max differ */
+    CHECK(ev(xset(xset(xset(k_car_extra, "scr_refill_min", "5.50"), "scr_refill_max", "12.00"),
+                  "scr_status", "1"), &o) == EXTRA_OK);
+    CHECK(is_num(&o, XS_REFILL, "5.5") && is_num(&o, XS_REFILL_MAX, "12"));
+    CHECK(strcmp(o.v[XS_STATUS].s, "normal") == 0);
+    CHECK(ev(xset(k_car_extra, "scr_status", "7"), &o) == EXTRA_OK && strcmp(o.v[XS_STATUS].s, "warning_3") == 0);
+    /* paused: nothing set (the last values stay) */
+    CHECK(ev(xset(k_car_extra, "extra_state", "paused"), &o) == EXTRA_OK && o.why == XW_PAUSED && nset(&o) == 0);
+    /* gating: group not valid or view not 2 -> nothing set; view 0 -> all null */
+    CHECK(ev(xset(k_car_extra, "scr_valid", "2"), &o) == EXTRA_OK && o.why == XW_INVALID && o.code == 2 && nset(&o) == 0);
+    CHECK(ev(xset(k_car_extra, "scr_valid", "0"), &o) == EXTRA_OK && o.why == XW_INVALID && nset(&o) == 0);
+    CHECK(ev(xset(k_car_extra, "scr_valid", NULL), &o) == EXTRA_OK && o.why == XW_INVALID && o.code == -1);
+    CHECK(ev(xset(k_car_extra, "vinfo_valid", "2"), &o) == EXTRA_OK && o.why == XW_VIEW_INVALID && nset(&o) == 0);
+    CHECK(ev(xset(k_car_extra, "scr_view", "1"), &o) == EXTRA_OK && o.why == XW_NOT_ACCESSIBLE && o.code == 1 &&
+          nset(&o) == 0);
+    CHECK(ev(xset(k_car_extra, "scr_view", "-1"), &o) == EXTRA_OK && o.why == XW_NOT_ACCESSIBLE && o.code == -1);
+    CHECK(ev(xset(k_car_extra, "scr_view", "0"), &o) == EXTRA_OK && o.why == XW_NOT_EXISTING && nset(&o) == XS_N);
+    for (i = 0; i < XS_N; i++)
+        CHECK(is_null(&o, i));
+    /* no data yet: the module leaves out the keys of a group with <g>_n=0 */
+    CHECK(ev("ts=1\nextra_state=on\nsvc_vehiclestates=waiting\nvinfo_n=0\nscr_n=0\n", &o) == EXTRA_OK &&
+          o.why == XW_NO_DATA && nset(&o) == 0);
+    CHECK(ev("extra_state=on\nvinfo_n=3\nvinfo_valid=1\nscr_view=2\nscr_n=0\n", &o) == EXTRA_OK &&
+          o.why == XW_NO_DATA && nset(&o) == 0);
+    CHECK(ev(xset(k_car_extra, "vinfo_n", NULL), &o) == EXTRA_OK && o.why == XW_NO_DATA);
+    CHECK(ev("extra_state=on\n", &o) == EXTRA_OK && o.why == XW_NO_DATA && nset(&o) == 0);
+    /* single values: nan / implausible / other unit -> null; a missing key -> kept */
+    CHECK(ev(xset(k_car_extra, "scr_refill_min", "nan"), &o) == EXTRA_OK && is_null(&o, XS_REFILL) &&
+          is_num(&o, XS_REFILL_MAX, "6"));
+    CHECK(ev(xset(k_car_extra, "scr_tank_volume", "nan"), &o) == EXTRA_OK && is_null(&o, XS_TANK));
+    CHECK(ev(xset(k_car_extra, "scr_tank_volume", "-1.00"), &o) == EXTRA_OK && is_null(&o, XS_TANK));
+    CHECK(ev(xset(k_car_extra, "scr_volume_unit", "4"), &o) == EXTRA_OK && is_null(&o, XS_REFILL) &&
+          is_null(&o, XS_REFILL_MAX) && is_null(&o, XS_TANK) && is_num(&o, XS_LEVEL, "45"));
+    CHECK(ev(xset(k_car_extra, "scr_volume_unit", NULL), &o) == EXTRA_OK && !o.set[XS_REFILL] &&
+          !o.set[XS_TANK] && is_num(&o, XS_RANGE, "4000"));
+    CHECK(ev(xset(k_car_extra, "scr_range_unit", "1"), &o) == EXTRA_OK && is_null(&o, XS_RANGE)); /* miles */
+    CHECK(ev(xset(k_car_extra, "scr_range", "65535.5"), &o) == EXTRA_OK && is_null(&o, XS_RANGE));
+    CHECK(ev(xset(k_car_extra, "scr_level", "200"), &o) == EXTRA_OK && is_null(&o, XS_LEVEL));
+    CHECK(ev(xset(k_car_extra, "scr_level", "100"), &o) == EXTRA_OK && is_num(&o, XS_LEVEL, "100"));
+    CHECK(ev(xset(k_car_extra, "scr_level", "-1"), &o) == EXTRA_OK && is_null(&o, XS_LEVEL));
+    CHECK(ev(xset(k_car_extra, "scr_status", "8"), &o) == EXTRA_OK && is_null(&o, XS_STATUS));
+    CHECK(ev(xset(k_car_extra, "scr_status", "1.5"), &o) == EXTRA_OK && is_null(&o, XS_STATUS));
+    CHECK(ev(xset(k_car_extra, "scr_level", NULL), &o) == EXTRA_OK && o.why == XW_PUBLISHED &&
+          !o.set[XS_LEVEL] && nset(&o) == XS_N - 1);
+    CHECK(ev(xset(k_car_extra, "scr_status", NULL), &o) == EXTRA_OK && !o.set[XS_STATUS]);
+    CHECK(ev(xset(k_car_extra, "scr_range_unit", NULL), &o) == EXTRA_OK && !o.set[XS_RANGE]);
+
+    /* the sensors in the map: declared like map lines, @slow, tank @diag, status enum options */
+    map_init(m);
+    map_add_line(m, "K#updateA - fuel int % - mdi:fuel Fuel level", err, sizeof err);
+    map_add_line(m, "K#updateB - _ignition bool - - - Ign", err, sizeof err);
+    map_finish(m, "");
+    CHECK(extra_add_sensors(m, &x, err, sizeof err) == XS_N);
+    for (i = 0; i < XS_N; i++) {
+        char id[48];
+        CHECK(x.sid[i] >= 2 && m->s[x.sid[i]].slow && !m->s[x.sid[i]].internal);
+        CHECK(m->s[x.sid[i]].diag == (i == XS_TANK));
+        CHECK(extra_sensor_id(i, id, sizeof id) == 0 && strcmp(id, m->s[x.sid[i]].id) == 0);
+    }
+    CHECK_STR(m->s[x.sid[XS_RANGE]].id, "adblue_range");
+    CHECK_STR(m->s[x.sid[XS_REFILL]].device_class, "volume_storage");
+    car_init(c, m);
+    scopy(c->car_id, sizeof c->car_id, "a4b9", (size_t)-1);
+    c->boot = 3;
+    feed(c, "1#x.K#updateA#1|int:60|int:1");
+    car_build_push(c, "startup", 1, 1, 1, buf, 16384, snap);
+    CHECK(strstr(buf, "{\"id\":\"adblue_range\",\"name\":\"AdBlue range\",\"kind\":\"sensor\",\"unit\":\"km\","
+                      "\"device_class\":\"distance\",\"state_class\":\"measurement\",\"icon\":\"mdi:water\"}") != NULL);
+    CHECK(strstr(buf, "{\"id\":\"adblue_level\",\"name\":\"AdBlue level\",\"kind\":\"sensor\",\"unit\":\"%\","
+                      "\"state_class\":\"measurement\",\"icon\":\"mdi:water-percent\"}") != NULL);
+    CHECK(strstr(buf, "{\"id\":\"adblue_refill\",\"name\":\"AdBlue refill\",\"kind\":\"sensor\",\"unit\":\"L\","
+                      "\"device_class\":\"volume_storage\",\"state_class\":\"measurement\","
+                      "\"icon\":\"mdi:water-plus\"}") != NULL);
+    CHECK(strstr(buf, "{\"id\":\"adblue_tank_volume\",\"name\":\"AdBlue tank volume\",\"kind\":\"sensor\","
+                      "\"unit\":\"L\",\"device_class\":\"volume_storage\",\"state_class\":\"measurement\","
+                      "\"icon\":\"mdi:storage-tank\",\"entity_category\":\"diagnostic\"}") != NULL);
+    CHECK(strstr(buf, "{\"id\":\"adblue_status\",\"name\":\"AdBlue status\",\"kind\":\"sensor\","
+                      "\"device_class\":\"enum\",\"icon\":\"mdi:water-check\",\"options\":[\"init\",\"normal\","
+                      "\"warning_1\",\"warning_2\",\"system_error\",\"tilt\",\"frozen\",\"warning_3\"]}") != NULL);
+    {
+        const char *ec = strstr(buf, "\"entity_category\"");
+        CHECK(ec && strstr(ec + 1, "\"entity_category\"") == NULL); /* the tank only */
+    }
+    CHECK(strstr(buf, "adblue_range\":") == NULL); /* no value yet: not in "sensors" */
+    car_push_ok(c, snap);
+    CHECK(!car_has_changes(c, 1));
+    /* values: pending like @slow values (no fast push), sent once */
+    ev(k_car_extra, &o);
+    for (i = 0, rc = 0; i < XS_N; i++)
+        rc |= car_set(c, x.sid[i], &o.v[i]);
+    CHECK(rc == CAR_CHANGED); /* never CAR_FAST */
+    CHECK(car_has_changes(c, 1) && !car_has_fast_changes(c));
+    car_build_push(c, "update", 0, 1, 2, buf, 16384, snap);
+    CHECK(strstr(buf, "\"sensors\":{\"adblue_range\":4000,\"adblue_level\":45,\"adblue_refill\":6,"
+                      "\"adblue_refill_max\":6,\"adblue_tank_volume\":12,\"adblue_status\":\"init\"}") != NULL);
+    car_push_ok(c, snap);
+    CHECK(!car_has_changes(c, 1));
+    for (i = 0, rc = 0; i < XS_N; i++) /* the same values again (re-read): no change */
+        rc |= car_set(c, x.sid[i], &o.v[i]);
+    CHECK(rc == 0 && !car_has_changes(c, 1));
+    /* persisted in state.dat: the last values survive a restart (the car still has its AdBlue) */
+    fd = mkstemp(sp);
+    close(fd);
+    CHECK(car_state_save(c, sp) == 0);
+    car_init(c, m);
+    CHECK(car_state_load(c, sp) == 0);
+    CHECK_STR(val(c, "adblue_range"), "4000");
+    CHECK_STR(val(c, "adblue_status"), "init");
+    unlink(sp);
+    /* not existing -> null */
+    ev(xset(k_car_extra, "scr_view", "0"), &o);
+    for (i = 0; i < XS_N; i++)
+        car_set(c, x.sid[i], &o.v[i]);
+    CHECK_STR(val(c, "adblue_level"), "null");
+
+    /* the map defines one of the ids: the map is the source, the line is not added */
+    map_init(m);
+    map_add_line(m, "DSICarVehicleStatesListener#updateDynamicVehicleInfoSCR 0 adblue_range int km distance "
+                    "mdi:water AdBlue range", err, sizeof err);
+    map_finish(m, "");
+    CHECK(extra_add_sensors(m, &x, err, sizeof err) == XS_N - 1);
+    CHECK(x.sid[XS_RANGE] < 0 && x.sid[XS_LEVEL] >= 0 && m->n == XS_N && m->nd == XS_N);
+    CHECK(car_set(c, -1, &o.v[0]) == 0);
+    /* @diag in the grammar, with @slow in any order */
+    map_init(m);
+    CHECK(map_add_line(m, "K#updateD - d1 int - - - Diag one @diag @slow", err, sizeof err) == 1);
+    CHECK(map_add_line(m, "K#updateD - d2 int - - - Diag two @slow @diag", err, sizeof err) == 1);
+    CHECK(map_add_line(m, "K#updateD - d3 int - - - Not@diag", err, sizeof err) == 1);
+    CHECK(m->s[0].diag && m->s[0].slow && strcmp(m->s[0].name, "Diag one") == 0);
+    CHECK(m->s[1].diag && m->s[1].slow && strcmp(m->s[1].name, "Diag two") == 0);
+    CHECK(!m->s[2].diag && strcmp(m->s[2].name, "Not@diag") == 0);
+
+    /* extra_check: stat signature, re-read on change, truncated reads not remembered */
+    fd = mkstemp(xp);
+    close(fd);
+    loc_src_reset(&src);
+    write_str(xp, k_car_extra);
+    CHECK(extra_check(&src, xp, &d) == EXTRA_OK && d.v[XK_SCR_LEVEL] == 45);
+    CHECK(extra_check(&src, xp, &d) == EXTRA_UNCHANGED);
+    write_str(xp, "ts=1\nextra_state=paused\nscr_le"); /* caught mid-rewrite */
+    CHECK(extra_check(&src, xp, &d) == EXTRA_TRUNCATED);
+    CHECK(extra_check(&src, xp, &d) == EXTRA_TRUNCATED); /* read again, not "unchanged" */
+    write_str(xp, xset(k_car_extra, "extra_state", "paused"));
+    CHECK(extra_check(&src, xp, &d) == EXTRA_OK && d.state == EXTRA_PAUSED);
+    write_str(xp, xset(k_car_extra, "extra_state", "pause!")); /* same size */
+    for (i = 0, rc = EXTRA_UNCHANGED; i < LOC_REREAD_CHECKS && rc == EXTRA_UNCHANGED; i++)
+        rc = extra_check(&src, xp, &d);
+    CHECK(rc == EXTRA_NO_STATE); /* the periodic re-read catches an in-place rewrite */
+    unlink(xp);
+    CHECK(extra_check(&src, xp, &d) == EXTRA_MISSING);
+
+    free(buf);
     free(snap);
     free(c);
     free(m);
@@ -1406,6 +1691,7 @@ int main(int argc, char **argv)
     test_captures(fx);
     test_push();
     test_location();
+    test_extra();
     test_messages_cap();
     test_utf8();
     test_messages_long();

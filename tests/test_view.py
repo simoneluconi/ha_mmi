@@ -462,6 +462,81 @@ async def test_display_precision(hass: HomeAssistant, client) -> None:
     assert precision("sensor.audi_a4_fuel_level") is None  # %: HA default
 
 
+async def test_adblue_schema_from_hamib(
+    hass: HomeAssistant, client, caplog
+) -> None:
+    """hamib 0.3.6's adblue_* schema entries (extra file) are taken as they are."""
+    adblue = [  # as hamib sends them (daemon/src/extra.c, extra_lines)
+        {"id": "adblue_range", "name": "AdBlue range", "kind": "sensor", "unit": "km",
+         "device_class": "distance", "state_class": "measurement", "icon": "mdi:water"},
+        {"id": "adblue_level", "name": "AdBlue level", "kind": "sensor", "unit": "%",
+         "state_class": "measurement", "icon": "mdi:water-percent"},
+        {"id": "adblue_refill", "name": "AdBlue refill", "kind": "sensor", "unit": "L",
+         "device_class": "volume_storage", "state_class": "measurement",
+         "icon": "mdi:water-plus"},
+        {"id": "adblue_refill_max", "name": "AdBlue refill max", "kind": "sensor",
+         "unit": "L", "device_class": "volume_storage", "state_class": "measurement",
+         "icon": "mdi:water-plus-outline"},
+        {"id": "adblue_tank_volume", "name": "AdBlue tank volume", "kind": "sensor",
+         "unit": "L", "device_class": "volume_storage", "state_class": "measurement",
+         "icon": "mdi:storage-tank", "entity_category": "diagnostic"},
+        {"id": "adblue_status", "name": "AdBlue status", "kind": "sensor",
+         "device_class": "enum", "icon": "mdi:water-check",
+         "options": ["init", "normal", "warning_1", "warning_2", "system_error", "tilt",
+                     "frozen", "warning_3"]},
+    ]
+    payload = load_payload("startup")
+    ids = {item["id"] for item in adblue}
+    payload["schema"] = [s for s in payload["schema"] if s["id"] not in ids] + adblue
+    payload["sensors"].update(
+        {"adblue_range": 4000, "adblue_level": 45, "adblue_refill": 6,
+         "adblue_refill_max": 6, "adblue_tank_volume": 12, "adblue_status": "init"}
+    )
+    status, _ = await _push(client, payload)
+    await hass.async_block_till_done()
+    assert status == 200
+    assert "schema of adblue" not in caplog.text  # nothing adjusted or dropped
+
+    rng = hass.states.get("sensor.audi_a4_adblue_range")
+    assert rng.state == "4000"
+    assert rng.attributes["unit_of_measurement"] == "km"
+    assert rng.attributes["device_class"] == "distance"
+    assert rng.attributes["state_class"] == "measurement"
+    level = hass.states.get("sensor.audi_a4_adblue_level")
+    assert level.state == "45"
+    assert level.attributes["unit_of_measurement"] == "%"
+    assert level.attributes["state_class"] == "measurement"
+    for key in ("adblue_refill", "adblue_refill_max", "adblue_tank_volume"):
+        st = hass.states.get(f"sensor.audi_a4_{key}")
+        assert st.attributes["unit_of_measurement"] == "L"
+        assert st.attributes["device_class"] == "volume_storage"
+        assert st.attributes["state_class"] == "measurement"
+    assert hass.states.get("sensor.audi_a4_adblue_refill").state == "6"
+    assert hass.states.get("sensor.audi_a4_adblue_tank_volume").state == "12"
+    status_st = hass.states.get("sensor.audi_a4_adblue_status")
+    assert status_st.state == "init"
+    assert status_st.attributes["device_class"] == "enum"
+    assert status_st.attributes["options"][-1] == "warning_3"
+
+    ent_reg = er.async_get(hass)
+    assert (
+        ent_reg.async_get("sensor.audi_a4_adblue_tank_volume").entity_category
+        is EntityCategory.DIAGNOSTIC
+    )
+    assert ent_reg.async_get("sensor.audi_a4_adblue_level").entity_category is None
+
+    # null (scr_view=0 on a car without AdBlue) -> unknown
+    update = {
+        "v": 1, "car_id": "a4b9", "seq": payload["seq"] + 1, "boot": payload["boot"],
+        "uptime_s": 90, "event": "update", "ignition": True,
+        "sensors": {"adblue_level": None, "adblue_status": None},
+    }
+    await _push(client, update)
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.audi_a4_adblue_level").state == STATE_UNKNOWN
+    assert hass.states.get("sensor.audi_a4_adblue_status").state == STATE_UNKNOWN
+
+
 async def test_no_duplicate_ignition(
     hass: HomeAssistant, config_entry
 ) -> None:

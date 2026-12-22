@@ -139,6 +139,14 @@ int car_feed(struct car *c, const struct dsi_line *l)
     return flags;
 }
 
+int car_set(struct car *c, int sid, const struct value *v)
+{
+    struct value tmp = *v;
+    if (sid < 0 || sid >= c->map->n)
+        return 0;
+    return set_value(c, sid, &tmp);
+}
+
 int car_line(struct car *c, const char *line, size_t len)
 {
     struct dsi_line l;
@@ -273,6 +281,8 @@ static void write_schema(struct jw *w, const struct map *m)
             jw_kv_str(w, "state_class", sc);
         if (s->icon[0])
             jw_kv_str(w, "icon", s->icon);
+        if (s->diag)
+            jw_kv_str(w, "entity_category", "diagnostic");
         if (s->is_enum && !s->binary && strcmp(s->device_class, "enum") == 0) {
             jw_key(w, "options");
             jw_arr_open(w);

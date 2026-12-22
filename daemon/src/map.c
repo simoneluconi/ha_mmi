@@ -233,7 +233,7 @@ int map_add_line(struct map *m, const char *line, char *err, size_t errsz)
     char buf[1024], *tok[7], *p, *name, *q;
     struct sensor_def d;
     size_t gl = 0, tl, nl;
-    int i, sid, slow = 0;
+    int i, sid, slow = 0, diag = 0;
 
     scopy(buf, sizeof buf, line, (size_t)-1);
     p = trim(buf);
@@ -253,10 +253,16 @@ int map_add_line(struct map *m, const char *line, char *err, size_t errsz)
             *p++ = 0;
     }
     name = trim(p);
-    nl = strlen(name);
-    if (nl >= 5 && strcmp(name + nl - 5, "@slow") == 0 &&
-        (nl == 5 || name[nl - 6] == ' ' || name[nl - 6] == '\t')) {
-        slow = 1;
+    for (;;) { /* trailing "@slow" / "@diag" tokens, in any order */
+        nl = strlen(name);
+        if (nl < 5 || (nl > 5 && name[nl - 6] != ' ' && name[nl - 6] != '\t'))
+            break;
+        if (strcmp(name + nl - 5, "@slow") == 0)
+            slow = 1;
+        else if (strcmp(name + nl - 5, "@diag") == 0)
+            diag = 1;
+        else
+            break;
         name[nl - 5] = 0;
         name = trim(name);
     }
@@ -339,6 +345,8 @@ int map_add_line(struct map *m, const char *line, char *err, size_t errsz)
     }
     if (slow)
         m->s[sid].slow = 1;
+    if (diag)
+        m->s[sid].diag = 1;
     if (d.hold_ms > m->s[sid].hold_ms)
         m->s[sid].hold_ms = d.hold_ms;
     d.sid = sid;

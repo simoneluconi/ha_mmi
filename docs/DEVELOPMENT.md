@@ -157,7 +157,7 @@ values arrived on the test car with the tyre menu open.
 2. Add a line to `daemon/conf/ha_sensors.map`:
 
    ```
-   <Interface>Listener#<method> <field-path>[?<guard>] <sensor_id> <transforms> <unit|-> <device_class|-> <icon|-> <Name> [@slow]
+   <Interface>Listener#<method> <field-path>[?<guard>] <sensor_id> <transforms> <unit|-> <device_class|-> <icon|-> <Name> [@slow] [@diag]
    ```
 
    Use guards on value-state and unit fields (e.g. `1?0=1&2=0`), so a changed MMI unit setting can

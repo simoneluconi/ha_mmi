@@ -15,6 +15,7 @@
  */
 #include "car.h"
 #include "conf.h"
+#include "extra.h"
 #include "http.h"
 #include "log.h"
 #include "map.h"
@@ -109,9 +110,16 @@ struct app {
 
     /* location file of the HMI module (when the map has no _gps_* ids) */
     struct loc_src loc_src;
-    int64_t next_location_check;
+    int64_t next_file_check;   /* location and extra file: a stat every 2 s */
     int64_t loc_clock;         /* last new ts, or ignition on / start if later (staleness) */
     int loc_last_rc;           /* last loc_check result, to log each problem once */
+
+    /* extra file of the HMI module (AdBlue) */
+    struct loc_src extra_src;
+    struct extra_map extra;    /* sensor index of each adblue_* id */
+    int extra_last_rc;         /* last extra_check result, to log each problem once */
+    int extra_state;           /* for the status file: 0 none, EXTRA_ON, EXTRA_PAUSED */
+    int extra_why, extra_code; /* last XW_* outcome (not XW_PAUSED), logged on change */
 
     char body[BODY_MAX];
     char resp[RESP_MAX];
@@ -151,6 +159,14 @@ static const char *location_state(const struct app *a)
     return a->car.loc.stale ? "stale" : "ok";
 }
 
+/* Extra file state for the status file. */
+static const char *extra_state(const struct app *a)
+{
+    if (!a->conf.extra_path[0])
+        return "off";
+    return a->extra_state == EXTRA_ON ? "ok" : a->extra_state == EXTRA_PAUSED ? "paused" : "none";
+}
+
 static void set_state(struct app *a, int st, const char *err)
 {
     if (a->state != st)
@@ -176,13 +192,13 @@ static void status_write(struct app *a, int force)
                  "state=%s\nlast_push_ok=%u\nlast_error=%s\npending_cmds=%d\nignition=%d\n"
                  "version=%s\nenabled=%d\nsend_location=%d\nshow_popups=%d\ninterval_s=%d\n"
                  "parked=%d\ndsi_connected=%d\nboot=%u\nseq=%u\nuptime=%u\ntunnel=%s\n"
-                 "tunnel_allowed=%d\nignition_known=%d\nconnection=%s\nlocation=%s\n",
+                 "tunnel_allowed=%d\nignition_known=%d\nconnection=%s\nlocation=%s\nextra=%s\n",
                  k_state[a->state], a->last_ok_s, a->last_error, a->car.nres,
                  a->car.ignition == 1, HAMIB_VERSION, a->set.enabled, a->set.send_location,
                  a->set.show_popups, effective_interval(a), a->parked, a->dsi_fd >= 0,
                  a->car.boot, a->car.seq, uptime_s(),
                  a->tun_connecting ? "connecting" : tunnel_state_name(a->tun), a->set.tunnel_allowed,
-                 a->car.ignition >= 0, a->conn ? "kept" : "none", location_state(a));
+                 a->car.ignition >= 0, a->conn ? "kept" : "none", location_state(a), extra_state(a));
     if (n > 0 && write_file_atomic(a->conf.status_path, buf, (size_t)n) == 0) {
         a->status_dirty = 0;
         a->status_written = now;
@@ -419,6 +435,59 @@ static void location_check(struct app *a, int64_t now)
         a->status_dirty = 1;
         LOGW("location: no new position for %d s with the ignition on (ts %s): stale, not repeated "
              "in full pushes until it changes", a->conf.location_stale_s, a->car.loc.fix.ts);
+    }
+}
+
+/* ---------------- extra file (AdBlue) ---------------- */
+
+/* Poll the HMI module's extra file (a stat; a read only when it changed). The adblue_* sensors
+ * are @slow: a change waits for the regular interval or rides along, it never opens a
+ * coalescing window. A missing file and extra_state=paused keep the last values (the car still
+ * has its AdBlue with the ignition off). Only states and codes are logged, never values. */
+static void extra_file_check(struct app *a)
+{
+    struct extra_data d;
+    struct extra_out o;
+    int rc, i, st = a->extra_state;
+    if (!a->conf.extra_path[0])
+        return;
+    rc = extra_check(&a->extra_src, a->conf.extra_path, &d);
+    if (rc == EXTRA_OK) {
+        int n = 0;
+        extra_eval(&d, &o);
+        for (i = 0; i < XS_N; i++)
+            if (o.set[i] && a->extra.sid[i] >= 0 && (car_set(&a->car, a->extra.sid[i], &o.v[i]) & CAR_CHANGED))
+                n++;
+        st = d.state;
+        /* the outcome, once per change (paused: the state line below says it) */
+        if (o.why != XW_PAUSED && (o.why != a->extra_why || o.code != a->extra_code)) {
+            if (o.why == XW_VIEW_INVALID || o.why == XW_NOT_ACCESSIBLE || o.why == XW_INVALID)
+                LOGI("extra: AdBlue %s=%d", extra_why(o.why), o.code);
+            else
+                LOGI("extra: AdBlue %s", extra_why(o.why));
+            a->extra_why = o.why;
+            a->extra_code = o.code;
+        }
+        if (n)
+            LOGD("extra: %d AdBlue value(s) changed", n);
+    } else if (rc != EXTRA_UNCHANGED) {
+        if (rc != a->extra_last_rc) {
+            if (rc == EXTRA_MISSING || rc == EXTRA_TRUNCATED || rc == EXTRA_EMPTY)
+                LOGD("extra file %s: %s", a->conf.extra_path, extra_error(rc));
+            else
+                LOGW("extra file %s ignored: %s", a->conf.extra_path, extra_error(rc));
+        }
+        if (rc != EXTRA_TRUNCATED && rc != EXTRA_EMPTY) /* being written: keep the state */
+            st = 0;
+    }
+    if (rc != EXTRA_UNCHANGED)
+        a->extra_last_rc = rc;
+    if (st != a->extra_state) {
+        LOGI("extra file %s: %s", a->conf.extra_path, st == EXTRA_ON ? "extra_state=on"
+                                                     : st == EXTRA_PAUSED ? "extra_state=paused"
+                                                                          : "no usable file, last values kept");
+        a->extra_state = st;
+        a->status_dirty = 1;
     }
 }
 
@@ -845,6 +914,21 @@ static int setup_run(struct app *a, const char *cfg)
         fprintf(stderr, "hamib: %s\n", err);
         return -1;
     }
+    if (a->conf.extra_path[0]) { /* before the state file: it holds their last values */
+        int i;
+        if (extra_add_sensors(&a->map, &a->extra, err, sizeof err) < 0)
+            LOGW("extra: sensor not added: %s", err);
+        for (i = 0; i < XS_N; i++) {
+            char id[48];
+            if (a->extra.sid[i] < 0 && extra_sensor_id(i, id, sizeof id) == 0)
+                LOGI("extra: %s is not set from %s (the map defines it, or no room)", id,
+                     a->conf.extra_path);
+        }
+    } else {
+        int i;
+        for (i = 0; i < XS_N; i++)
+            a->extra.sid[i] = -1;
+    }
     car_init(&a->car, &a->map);
     a->car.cmd_hook = cmd_hook;
     a->car.cmd_ctx = a;
@@ -930,6 +1014,8 @@ static int run(struct app *a)
     a->hold_until = a->next_push_at = now_ms() + (int64_t)a->conf.first_push_delay_s * 1000;
     a->loc_clock = now_ms();
     a->loc_last_rc = -1;
+    a->extra_last_rc = -1;
+    a->extra_why = -1;
     a->status_dirty = 1;
     LOGI("hamib %s started: %d sensors, boot %u, push to %s:%s%s%s", HAMIB_VERSION, a->map.n,
          a->car.boot, a->conf.host, a->conf.port, a->conf.dry_run ? " (dry run)" : "",
@@ -939,6 +1025,8 @@ static int run(struct app *a)
              a->conf.location_path : "the location file");
     else if (a->conf.location_path[0])
         LOGI("location: from %s (when send_location=1)", a->conf.location_path);
+    if (a->conf.extra_path[0])
+        LOGI("extra: AdBlue sensors from %s", a->conf.extra_path);
 
     while (!g_stop) {
         int64_t now = now_ms(), wake;
@@ -977,9 +1065,10 @@ static int run(struct app *a)
         if (a->state == ST_DISABLED)
             set_state(a, a->last_ok_s ? ST_OK : ST_OFFLINE, "");
 
-        if (now >= a->next_location_check) { /* a stat every 2 s, a read only on change */
+        if (now >= a->next_file_check) { /* a stat every 2 s, a read only on change */
             location_check(a, now);
-            a->next_location_check = now + 2000;
+            extra_file_check(a);
+            a->next_file_check = now + 2000;
         }
 
         if (a->dsi_fd < 0 && now >= a->dsi_next_try)
@@ -1020,8 +1109,10 @@ static int run(struct app *a)
             else if (a->state == ST_AUTH && now < a->backoff_until)
                 LOGW("ignition off during the 401 pause: no final push");
             else if (now < dl) {
-                if (a->final_attempts == 0)
+                if (a->final_attempts == 0) {
                     location_check(a, now); /* the parking position, if the module just wrote it */
+                    extra_file_check(a);
+                }
                 a->final_attempts++;
                 rc = do_push(a, "ignition_off", 1, &dl);
             } else

@@ -13,6 +13,8 @@ It accepts the full hamib map syntax, including the hamib extensions:
     (base64-decode the value);
   - an optional trailing "@slow" token after the name (a push-timing hint for the daemon;
     here it is only parsed and exposed as SensorLine.slow);
+  - an optional trailing "@diag" token (with @slow in any order): the daemon's schema marks
+    the entity diagnostic; exposed as SensorLine.diag;
   - hold:<ms> (daemon debounce: a change back to 0/off/false waits <ms> after the last other
     value); parsed and exposed as SensorLine.hold_ms, not applied by this offline decoder;
   - VIN methods (updateVINData, updateVIN, updateVehicleIdentificationNumber) are refused.
@@ -62,6 +64,7 @@ class SensorLine:
     lineno: int
     slow: bool = False        # hamib "@slow" token after the name
     hold_ms: int = 0          # hamib "hold:<ms>" (timing only, not a value step)
+    diag: bool = False        # hamib "@diag" token after the name
 
     @property
     def is_binary(self) -> bool:
@@ -126,38 +129,46 @@ def _parse_transforms(text: str, lineno: int) -> List[Tuple[str, str]]:
     return out
 
 
-def load_map(path: str) -> List[SensorLine]:
+def parse_lines(text_lines) -> List[SensorLine]:
+    """Map lines (an iterable of strings) -> SensorLines; blank lines and comments skipped."""
     lines: List[SensorLine] = []
-    with open(path, "r", encoding="utf-8") as fh:
-        for lineno, ln in enumerate(fh, 1):
-            s = ln.strip()
-            if not s or s.startswith("#"):
-                continue
-            parts = s.split(None, 7)
-            if len(parts) < 8:
-                raise MapError(f"line {lineno}: expected 8 columns, got {len(parts)}")
-            key, fpath, sid, tr, unit, dclass, icon, name = parts
-            if "#" not in key:
-                raise MapError(f"line {lineno}: key must be <interface-short>#<method>")
-            if key.split("#", 1)[1] in SENSITIVE_METHODS:
-                raise MapError(f"line {lineno}: {key} is sensitive (VIN) and cannot be mapped")
-            slow = False
-            words = name.split()
-            if words and words[-1] == "@slow":
+    for lineno, ln in enumerate(text_lines, 1):
+        s = ln.strip()
+        if not s or s.startswith("#"):
+            continue
+        parts = s.split(None, 7)
+        if len(parts) < 8:
+            raise MapError(f"line {lineno}: expected 8 columns, got {len(parts)}")
+        key, fpath, sid, tr, unit, dclass, icon, name = parts
+        if "#" not in key:
+            raise MapError(f"line {lineno}: key must be <interface-short>#<method>")
+        if key.split("#", 1)[1] in SENSITIVE_METHODS:
+            raise MapError(f"line {lineno}: {key} is sensitive (VIN) and cannot be mapped")
+        slow = diag = False
+        words = name.split()
+        while words and words[-1] in ("@slow", "@diag"):
+            if words.pop() == "@slow":
                 slow = True
-                name = " ".join(words[:-1])
-                if not name:
-                    raise MapError(f"line {lineno}: name missing before @slow")
-            path, _, guard_s = fpath.partition("?")
-            _check_path(path, lineno)
-            guard = [_parse_cond(c, lineno) for c in guard_s.split("&")] if guard_s else []
-            lines.append(SensorLine(
-                key, path, guard, sid, _parse_transforms(tr, lineno),
-                None if unit == "-" else unit,
-                None if dclass == "-" else dclass,
-                None if icon == "-" else icon,
-                name, lineno, slow, _parse_hold(tr, lineno)))
+            else:
+                diag = True
+            name = " ".join(words)
+            if not name:
+                raise MapError(f"line {lineno}: name missing before @slow/@diag")
+        path, _, guard_s = fpath.partition("?")
+        _check_path(path, lineno)
+        guard = [_parse_cond(c, lineno) for c in guard_s.split("&")] if guard_s else []
+        lines.append(SensorLine(
+            key, path, guard, sid, _parse_transforms(tr, lineno),
+            None if unit == "-" else unit,
+            None if dclass == "-" else dclass,
+            None if icon == "-" else icon,
+            name, lineno, slow, _parse_hold(tr, lineno), diag))
     return lines
+
+
+def load_map(path: str) -> List[SensorLine]:
+    with open(path, "r", encoding="utf-8") as fh:
+        return parse_lines(fh)
 
 
 # ---------------------------------------------------------------- evaluation

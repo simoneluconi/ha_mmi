@@ -125,12 +125,11 @@ void loc_src_reset(struct loc_src *s)
     memset(s, 0, sizeof *s);
 }
 
-int loc_check(struct loc_src *s, const char *path, struct loc_fix *f)
+int src_read(struct loc_src *s, const char *path, size_t max, char **buf, size_t *len)
 {
     struct stat st;
-    char *buf;
-    size_t len = 0;
-    int rc;
+    *buf = NULL;
+    *len = 0;
     if (stat(path, &st) != 0) {
         s->sig_valid = 0;
         return LOC_MISSING;
@@ -139,21 +138,37 @@ int loc_check(struct loc_src *s, const char *path, struct loc_fix *f)
         (unsigned long)st.st_ino == s->ino && ++s->unchanged < LOC_REREAD_CHECKS)
         return LOC_UNCHANGED;
     s->unchanged = 0;
-    buf = read_file(path, LOC_LINE_MAX + 1, &len);
-    if (!buf) { /* removed between stat and open */
+    *buf = read_file(path, max, len);
+    if (!*buf) { /* removed between stat and open */
         s->sig_valid = 0;
         return LOC_MISSING;
     }
+    s->p_mtime = st.st_mtime;
+    s->p_size = (long)st.st_size;
+    s->p_ino = (unsigned long)st.st_ino;
+    return LOC_OK;
+}
+
+void src_done(struct loc_src *s, int remember)
+{
+    s->sig_valid = remember; /* not remembered: caught mid-rewrite, read again next check */
+    if (remember) {
+        s->mtime = s->p_mtime;
+        s->size = s->p_size;
+        s->ino = s->p_ino;
+    }
+}
+
+int loc_check(struct loc_src *s, const char *path, struct loc_fix *f)
+{
+    char *buf;
+    size_t len;
+    int rc = src_read(s, path, LOC_LINE_MAX + 1, &buf, &len);
+    if (rc != LOC_OK)
+        return rc;
     rc = loc_parse(buf, len, f);
     free(buf);
-    if (rc == LOC_EMPTY || rc == LOC_TRUNCATED) {
-        s->sig_valid = 0; /* caught mid-rewrite: read again at the next check */
-    } else {
-        s->sig_valid = 1;
-        s->mtime = st.st_mtime;
-        s->size = (long)st.st_size;
-        s->ino = (unsigned long)st.st_ino;
-    }
+    src_done(s, rc != LOC_EMPTY && rc != LOC_TRUNCATED);
     return rc;
 }
 

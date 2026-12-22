@@ -13,7 +13,7 @@ repository). Research notes by topic: [`docs/research/`](../../docs/research/REA
 | File | What it is |
 |---|---|
 | `dsi_parse.py` | Line and argument parser (nested structs, arrays, `$`, base64 strings). CLI pretty-printer that masks the VIN. |
-| `dsi_sensors.py` | Reference implementation of `ha_sensors.map`: capture in, sensor state changes out. The C daemon behaves the same. Accepts the hamib extensions (`na_le`, `na_ge`, `b64`, `hold`, trailing `@slow`) and refuses VIN methods. |
+| `dsi_sensors.py` | Reference implementation of `ha_sensors.map`: capture in, sensor state changes out. The C daemon behaves the same. Accepts the hamib extensions (`na_le`, `na_ge`, `b64`, `hold`, trailing `@slow` / `@diag`) and refuses VIN methods. |
 | `test_dsi_parse.py` | Unit tests (synthetic lines plus the VIN-masked captures in `daemon/tests/fixtures/`). `python -I test_dsi_parse.py -v` |
 | `j9_romdump.py` | Dumps field layouts, constants and listener methods from the HMI's `lsd.jxe` (you need your own copy, pulled from your own unit; it is not part of this repository). Source of every field name below. |
 
@@ -292,9 +292,10 @@ tabs, and the name is the rest of the line. A line starting with `#` is a commen
 hamib extensions (accepted by `dsi_sensors.py` too): the transforms `na_le:<f>` / `na_ge:<f>`
 (value ≤ / ≥ f becomes unavailable) and `b64` (base64-decode the value), the timing rule
 `hold:<ms>` (a change back to 0/off/false waits `<ms>` after the last other value, e.g. for
-blinking turn signals), and an optional last token **`@slow`** after the name (the daemon
-pushes changes of that sensor with the regular interval instead of at once). The decoder
-parses `hold` and `@slow` but does not apply them (they only affect timing). Methods that carry the VIN
+blinking turn signals), and optional last tokens after the name, in any order: **`@slow`**
+(the daemon pushes changes of that sensor with the regular interval instead of at once) and
+**`@diag`** (the daemon's schema marks the entity `diagnostic`). The decoder parses `hold`,
+`@slow` and `@diag` but does not apply them (they only affect timing and the schema). Methods that carry the VIN
 (`updateVINData`, `updateVIN`, `updateVehicleIdentificationNumber`) are refused by both.
 
 - **key**: `<interface-short>#<method>`, interface without package, exactly as traced,

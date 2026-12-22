@@ -518,6 +518,7 @@ def base_conf(tmp, ha, dsi_port, echo_port, **extra):
         state_path=f"{tmp}/state.dat", settings_path=f"{tmp}/settings.conf",
         status_path=f"{tmp}/status", messages_path=f"{tmp}/messages.log",
         location_path=f"{tmp}/hamib_location",
+        extra_path=f"{tmp}/hamib_extra",
         log_path=f"{tmp}/hamib.log", log_level=3,
         tunnel_target_port=echo_port, tunnel_idle_s=600,
         rec_pidfile=f"{tmp}/rec.pid",
@@ -1579,6 +1580,248 @@ def test_location(hamib, tmp):
         ha.close()
 
 
+# The extra file as the HMI module 0.8 wrote it in the car.
+CAR_EXTRA = {
+    "ts": "30767", "extra_state": "on", "svc_vehiclestates": "subscribed",
+    "svc_vehiclestates_async": "0", "svc_eco": "subscribed", "svc_eco_async": "0",
+    "svc_auxheater": "not_registered", "svc_auxheater_async": "0", "svc_kombi": "subscribed",
+    "svc_kombi_async": "0", "vinfo_n": "1", "vinfo_valid": "1", "scr_view": "2",
+    "scr_view_reason": "0", "drvschool_view": "0", "drvschool_view_reason": "0",
+    "vinfo_all": "0/0,2/0", "scr_n": "1", "scr_valid": "1", "scr_range": "4000",
+    "scr_range_unit": "0", "scr_level": "45", "scr_refill_min": "6.00", "scr_refill_max": "6.00",
+    "scr_tank_volume": "12.00", "scr_volume_unit": "2", "scr_status": "0", "midview_n": "1",
+    "midview_valid": "1", "view_batt_voltage": "0", "view_batt_voltage_reason": "0",
+    "highview_n": "1", "highview_valid": "1", "view_engine_speed": "2", "view_vehicle_speed": "2",
+    "bcmeview_n": "1", "bcmeview_valid": "2", "bcme_n": "1", "bcme_valid": "2", "ssview_n": "1",
+    "ssview_valid": "2", "startstop_n": "1", "startstop_valid": "2", "startstop_state": "6",
+    "bcview_n": "1", "bcview_valid": "1", "view_outside_temp": "0", "view_oil_temp": "0",
+    "view_coolant_temp": "0",
+}
+ADBLUE = {"adblue_range": 4000, "adblue_level": 45, "adblue_refill": 6, "adblue_refill_max": 6,
+          "adblue_tank_volume": 12, "adblue_status": "init"}
+
+
+def write_extra(path, **changes):
+    """The car's file with some keys changed (None = left out), atomic like the module."""
+    kv = dict(CAR_EXTRA)
+    kv.update(changes)
+    write_loc(path, "".join(f"{k}={v}\n" for k, v in kv.items() if v is not None))
+
+
+def test_extra(hamib, tmp):
+    print("extra file of the HMI module: AdBlue sensors, @slow timing, gating, paused keeps values")
+    ha = FakeHA("leaf_ec_chain.pem", "leaf_ec.key")
+    dsi = FakeDSI()
+    t = f"{tmp}/extra"
+    os.makedirs(t, exist_ok=True)
+    xp, st, conf = f"{t}/hamib_extra", f"{t}/status", f"{t}/c.conf"
+    interval = 4  # seconds: AdBlue changes wait for the regular interval (@slow)
+    gap = ms(2000) / 1000
+    grace = ms(3000) / 1000
+    write_conf(conf, **base_conf(t, ha, dsi.port, 1, interval_s=interval))
+
+    def ab_push(pred, start):
+        return ha.find_push(lambda j: any(k.startswith("adblue_") for k in j["sensors"]) and pred(j["sensors"]),
+                            start)
+
+    def stop(p):
+        p.send_signal(signal.SIGTERM)
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+
+    proc = subprocess.Popen([hamib, "-c", conf])
+    try:
+        check(wait_for(lambda: dsi.client, 5), "connects")
+        t_conn = time.time()
+        dsi.send([CLAMP_ON, fuel(60)])
+        r = wait_for(lambda: ha.find_push(lambda j: j["event"] == "startup"), 6)
+        if check(r, "startup push"):
+            schema = {s["id"]: s for s in r[1]["schema"]}
+            want = {
+                "adblue_range": {"unit": "km", "device_class": "distance", "state_class": "measurement",
+                                 "icon": "mdi:water", "name": "AdBlue range"},
+                "adblue_level": {"unit": "%", "state_class": "measurement", "icon": "mdi:water-percent"},
+                "adblue_refill": {"unit": "L", "device_class": "volume_storage", "state_class": "measurement"},
+                "adblue_refill_max": {"unit": "L", "device_class": "volume_storage", "state_class": "measurement"},
+                "adblue_tank_volume": {"unit": "L", "device_class": "volume_storage",
+                                       "state_class": "measurement", "entity_category": "diagnostic"},
+                "adblue_status": {"device_class": "enum", "options": ["init", "normal", "warning_1", "warning_2",
+                                                                      "system_error", "tilt", "frozen", "warning_3"]},
+            }
+            bad = [k for k, w in want.items() if k not in schema or any(schema[k].get(a) != b for a, b in w.items())]
+            check(not bad, f"schema declares the AdBlue sensors with units and classes ({bad or 'all ok'})")
+            check(sum(1 for s in schema.values() if "entity_category" in s) == 1,
+                  "only the tank volume is diagnostic")
+            check("unit" not in schema["adblue_status"] and "state_class" not in schema["adblue_status"],
+                  "the status enum has no unit/state_class")
+            # nothing from the invalid / not existing groups (start/stop, BCmE, temperatures, battery)
+            extra_ids = {k for k in schema if k not in MAP_IDS}
+            check(extra_ids == set(ADBLUE), f"no sensors besides adblue_* from the file ({sorted(extra_ids)})")
+            check(not any(k.startswith("adblue_") for k in r[1]["sensors"]), "no AdBlue values before the file")
+        check(wait_for(lambda: status(st).get("extra") == "none", 4), "status extra=none")
+
+        # ---- the file appears: values pushed like @slow values (interval), not at once
+        n0 = len(ha.pushes)
+        t_write = time.time()
+        write_extra(xp)
+        r = wait_for(lambda: ab_push(lambda s: True, n0), interval + 2 + 4)
+        if check(r, "AdBlue values pushed after the file appears"):
+            got = {k: v for k, v in r[1]["sensors"].items() if k.startswith("adblue_")}
+            check(got == ADBLUE, f"values as in the car ({got})")
+            check(r[1]["event"] == "update", "in an update push")
+        check(wait_for(lambda: status(st).get("extra") == "ok", 4), "status extra=ok")
+        check(len(ha.pushes) - n0 == 1, f"one push for the new values ({len(ha.pushes) - n0})")
+
+        # ---- a change makes no push of its own: with a 30 s interval it waits, then rides along
+        with open(f"{t}/settings.conf", "w") as f:
+            f.write("interval_s=30\n")
+        time.sleep(max(gap, 1.5))  # settings re-read within ~1 s
+        n1 = len(ha.pushes)
+        dsi.send(fuel(58))  # a fast push: the next interval push is 30 s away
+        check(wait_for(lambda: ha.find_push(lambda j: j["sensors"].get("fuel_level") == 58, n1), 6),
+              "fuel change pushed (interval now 30 s)")
+        n1 = len(ha.pushes)
+        write_extra(xp, scr_level="44", scr_range="3950")
+        time.sleep(4.5)  # two file checks: the change is read and pending
+        check(len(ha.pushes) == n1, "an AdBlue change does not trigger a push")
+        with open(f"{t}/settings.conf", "w") as f:
+            f.write("enabled=1\n")  # interval_s back to the config's
+        time.sleep(1.5)
+        dsi.send(fuel(59))
+        r = wait_for(lambda: ha.find_push(lambda j: j["sensors"].get("fuel_level") == 59, n1), 6)
+        if check(r, "fuel change pushed"):
+            check(r[1]["sensors"].get("adblue_level") == 44 and r[1]["sensors"].get("adblue_range") == 3950
+                  and "adblue_status" not in r[1]["sensors"],
+                  f"the AdBlue change rides along, only what changed ({r[1]['sensors']})")
+
+        # ---- a burst of rewrites: no more pushes than the interval allows (no fast push)
+        time.sleep(gap)
+        n2 = len(ha.pushes)
+        t0 = time.time()
+        for k in range(5):
+            write_extra(xp, scr_level=str(40 - k), ts=str(40000 + k))
+            time.sleep(0.6)
+        r = wait_for(lambda: ab_push(lambda s: s.get("adblue_level") == 36, n2), 2 * interval + 4)
+        elapsed = time.time() - t0
+        check(r, "the newest level of a burst is delivered")
+        check(1 <= len(ha.pushes) - n2 <= elapsed / interval + 1,
+              f"5 rewrites in 3 s -> {len(ha.pushes) - n2} push(es) in {elapsed:.1f} s (interval {interval} s)")
+
+        # ---- invalid group / view not accessible: values kept, nothing pushed
+        n3 = len(ha.pushes)
+        write_extra(xp, scr_level="20", scr_valid="2")
+        time.sleep(2.3)
+        write_extra(xp, scr_level="21", scr_view="1", scr_view_reason="5")
+        time.sleep(2.3)
+        write_extra(xp, scr_level="22", vinfo_valid="2")
+        time.sleep(interval + 1)
+        check(not ab_push(lambda s: True, n3), "scr_valid=2, scr_view=1, vinfo_valid=2: no AdBlue value pushed")
+        check(status(st).get("extra") == "ok", "status extra=ok (the file is fine)")
+
+        # ---- a truncated file (no final newline) is ignored until it is complete
+        n4 = len(ha.pushes)
+        body = "".join(f"{k}={v}\n" for k, v in dict(CAR_EXTRA, scr_level="30").items())
+        with open(xp, "w") as f:  # in place, like the module on /dev/shmem
+            f.write(body[:-1])
+        time.sleep(interval + 2.5)
+        check(not ab_push(lambda s: True, n4), "truncated file ignored")
+        with open(xp, "a") as f:
+            f.write("\n")
+        check(wait_for(lambda: ab_push(lambda s: s.get("adblue_level") == 30, n4), interval + 2 + 4),
+              "the completed file is pushed")
+
+        # ---- paused (ignition off on the module side): new values ignored, last ones kept
+        time.sleep(max(0.0, grace + 0.3 - (time.time() - t_conn)))
+        n5 = len(ha.pushes)
+        write_extra(xp, extra_state="paused", scr_level="10", svc_vehiclestates="released")
+        check(wait_for(lambda: status(st).get("extra") == "paused", 6), "status extra=paused")
+        dsi.send(CLAMP_OFF)
+        r = wait_for(lambda: ha.find_push(lambda j: j["event"] == "ignition_off", n5), 8)
+        if check(r, "ignition_off push"):
+            got = {k: v for k, v in r[1]["sensors"].items() if k.startswith("adblue_")}
+            check(got == dict(ADBLUE, adblue_level=30), f"paused: the full push keeps the last values ({got})")
+        check(not ab_push(lambda s: s.get("adblue_level") == 10, n5), "paused: its values never published")
+        os.unlink(xp)
+        check(wait_for(lambda: status(st).get("extra") == "none", 6), "file removed: status extra=none")
+        n6 = len(ha.pushes)
+        dsi.send(CLAMP_ON)
+        r = wait_for(lambda: ha.find_push(lambda j: j["event"] == "ignition_on", n6), 8)
+        check(r and r[1]["sensors"].get("adblue_level", 30) == 30 and
+              not any(v is None for k, v in r[1]["sensors"].items() if k.startswith("adblue_")),
+              "no file: the values are not made unavailable")
+
+        # ---- not existing on a car (scr_view=0): the values are cleared
+        n7 = len(ha.pushes)
+        write_extra(xp, scr_view="0", scr_n="0", scr_valid=None, scr_range=None, scr_range_unit=None,
+                    scr_level=None, scr_refill_min=None, scr_refill_max=None, scr_tank_volume=None,
+                    scr_volume_unit=None, scr_status=None)
+        r = wait_for(lambda: ab_push(lambda s: True, n7), interval + 2 + 4)
+        if check(r, "scr_view=0 pushed"):
+            got = {k: v for k, v in r[1]["sensors"].items() if k.startswith("adblue_")}
+            check(got == {k: None for k in ADBLUE}, f"scr_view=0: every AdBlue sensor null ({got})")
+        write_extra(xp)
+        check(wait_for(lambda: ab_push(lambda s: s.get("adblue_level") == 45, n7), interval + 2 + 4),
+              "values back after scr_view=2")
+        log = open(f"{t}/hamib.log", errors="replace").read()
+        check("extra: AdBlue published" in log and "extra: AdBlue data not valid" in log
+              and "scr_view=1" in log, "states logged")
+        check("scr_level" not in log and "scr_range" not in log and '"adblue_' not in log,
+              "AdBlue values never written to the log")
+    finally:
+        stop(proc)
+        ha.close()
+
+    # ---- restart without the file: the values come back from state.dat (not made unavailable)
+    ha = FakeHA("leaf_ec_chain.pem", "leaf_ec.key")
+    dsi = FakeDSI()
+    os.unlink(xp)
+    write_conf(conf, **base_conf(t, ha, dsi.port, 1, interval_s=interval))
+    proc = subprocess.Popen([hamib, "-c", conf])
+    try:
+        check(wait_for(lambda: dsi.client, 5), "restart: connects")
+        dsi.send([CLAMP_ON, fuel(60)])
+        r = wait_for(lambda: ha.find_push(lambda j: j["event"] == "startup"), 6)
+        if check(r, "restart: startup push"):
+            got = {k: v for k, v in r[1]["sensors"].items() if k.startswith("adblue_")}
+            check(got == ADBLUE, f"no file at start: the last values from state.dat ({got})")
+    finally:
+        stop(proc)
+        ha.close()
+
+    # ---- extra_path empty: no AdBlue sensors at all
+    ha = FakeHA("leaf_ec_chain.pem", "leaf_ec.key")
+    dsi = FakeDSI()
+    write_extra(xp)
+    os.unlink(f"{t}/state.dat")
+    write_conf(conf, **base_conf(t, ha, dsi.port, 1, interval_s=interval, extra_path=""))
+    proc = subprocess.Popen([hamib, "-c", conf])
+    try:
+        check(wait_for(lambda: dsi.client, 5), "extra_path empty: connects")
+        dsi.send([CLAMP_ON, fuel(60)])
+        r = wait_for(lambda: ha.find_push(lambda j: j["event"] == "startup"), 6)
+        check(r and not any(s["id"].startswith("adblue_") for s in r[1]["schema"]),
+              "extra_path empty: no adblue_* in the schema")
+        check(wait_for(lambda: status(st).get("extra") == "off", 4), "status extra=off")
+    finally:
+        stop(proc)
+        ha.close()
+
+
+def _map_ids():
+    ids = set()
+    with open(os.path.join(ROOT, "conf", "ha_sensors.map"), encoding="utf-8") as f:
+        for ln in f:
+            p = ln.split()
+            if len(p) >= 3 and not ln.lstrip().startswith("#"):
+                ids.add(p[2])
+    return ids
+
+
+MAP_IDS = _map_ids()
+
+
 SCENARIOS = {
     "fixtures": lambda hamib, tmp: test_fixtures_have_no_vin(),
     "tls": test_tls,
@@ -1593,6 +1836,7 @@ SCENARIOS = {
     "recorder": test_recorder,
     "reboot": test_reboot,
     "location": test_location,
+    "extra": test_extra,
 }
 QUICK = ["fixtures", "tls", "events", "flap"]  # smoke set for `make test-quick`
 

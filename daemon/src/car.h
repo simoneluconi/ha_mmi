@@ -94,6 +94,9 @@ void car_init(struct car *c, const struct map *m);
 /* Parse and apply one raw line (without CR/LF). Returns CAR_* flags. */
 int car_line(struct car *c, const char *line, size_t len);
 int car_feed(struct car *c, const struct dsi_line *l);
+/* Set one sensor from another source (the extra file): the same rules as a map value (version
+ * counter, @slow, hold). Returns CAR_* flags. */
+int car_set(struct car *c, int sid, const struct value *v);
 /* Apply held rest values whose hold expired at c->now_ms. Returns CAR_* flags. */
 int car_tick(struct car *c);
 /* Earliest pending hold deadline, or 0 if none. */

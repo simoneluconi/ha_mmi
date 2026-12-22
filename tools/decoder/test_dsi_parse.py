@@ -276,6 +276,11 @@ class TestSensorMap(unittest.TestCase):
             os.unlink(fh.name)
         self.assertEqual((lines[0].name, lines[0].slow), ("Odometer", True))
         self.assertEqual((lines[1].name, lines[1].slow), ("Gearbox temp", False))
+        lines = S.parse_lines(["X#updateA - a int L - - Tank @slow @diag",
+                               "X#updateA - b int L - - Tank two @diag @slow",
+                               "X#updateA - c int L - - Not@diag"])
+        self.assertEqual([(sl.name, sl.slow, sl.diag) for sl in lines],
+                         [("Tank", True, True), ("Tank two", True, True), ("Not@diag", False, False)])
         body = "X#updateT 2 turn enum:0=off,1=left|hold:1500 - enum - Turn\n"
         with tempfile.NamedTemporaryFile("w", suffix=".map", delete=False, encoding="utf-8") as fh:
             fh.write(body + "X#updateT 2 bad int|hold:0 - - - Bad\n")

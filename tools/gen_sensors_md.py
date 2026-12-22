@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Generate docs/SENSORS.md from daemon/conf/ha_sensors.map.
+"""Generate docs/SENSORS.md from daemon/conf/ha_sensors.map and daemon/src/extra.c.
 
     python -I tools/gen_sensors_md.py > docs/SENSORS.md
 
-The map is parsed with the reference decoder (tools/decoder/dsi_sensors.py), so the table
-always matches what the daemon publishes. Confidence levels and notes live in CONFIDENCE
-below; a sensor missing there is listed as "see map". Standard library only.
+The map, and the map lines that hamib adds for the HMI module's extra file (extra_lines in
+daemon/src/extra.c), are parsed with the reference decoder (tools/decoder/dsi_sensors.py), so
+the tables always match what the daemon publishes. Confidence levels and notes live in
+CONFIDENCE below; a sensor missing there is listed as "see map". Standard library only.
 """
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ sys.path.insert(0, os.path.join(HERE, "decoder"))
 import dsi_sensors as S  # noqa: E402
 
 MAP = os.path.join(REPO, "daemon", "conf", "ha_sensors.map")
+EXTRA_C = os.path.join(REPO, "daemon", "src", "extra.c")
 
 # id -> (confidence, note). verified = field name/unit from the firmware and the value is
 # consistent with the test car; likely = one observation or convention; unknown = subscribed,
@@ -65,6 +67,13 @@ CONFIDENCE = {
     "turn_signal": ("verified", "Blinks 0 <-> left/right every 400 ms; the daemon holds the last direction until 1.5 s after the last blink (`hold:1500`)."),
     "current_gear": ("verified", "Engaged gear while driving, 0 at a stop or in neutral."),
     "speed_above_threshold": ("verified", "True above the HMI's own speed threshold (the one that locks some menus while driving)."),
+    # extra file (HMI module jar 0.8), first values seen in the car with the ignition on, engine off
+    "adblue_range": ("likely", "`range` in km: published only with `scr_range_unit=0` (the stock HMI shows km for 0, miles for 1; other units: unavailable). 4000 km on the test car; to compare with the cluster."),
+    "adblue_level": ("likely", "Percent, **inferred**, not confirmed against a stock display (the car shows no AdBlue level): 45 on the test car is consistent with its 12 l tank and 6 l refill (about half empty), and the stock HMI's AdBlue component compares `level` with 0/16/33/50/66/83/100 (12 l tank, 6 segments) or 0/8/16/.../100 (24 l, 12 segments) [firmware]. Values outside 0..100 (the field is a byte, 0..255) are treated as invalid: unavailable."),
+    "adblue_refill": ("likely", "`refillLevelMin` in litres (`scr_volume_unit=2`, `VOLUMEUNIT_LITER`; other units or `nan`: unavailable). 6 l on the test car."),
+    "adblue_refill_max": ("likely", "`refillLevelMax`, as `adblue_refill`; the stock HMI shows both. Equal to the minimum (6 l) on the test car."),
+    "adblue_tank_volume": ("likely", "`tankVolume` in litres; the stock HMI tells a 12 l tank from a 24 l one with it. 12 l on the test car. Diagnostic entity."),
+    "adblue_status": ("likely", "`SCRSTATE_*` names from the firmware: `init`, `normal`, `warning_1`, `warning_2`, `system_error`, `tilt`, `frozen`, `warning_3`. `init` (0) on the test car."),
 }
 for _w, _n in (("fl", "front left"), ("fr", "front right"), ("rl", "rear left"), ("rr", "rear right")):
     _tm = "Subscribed at HMI start; values seen with the tyre menu open (other times unknown). Keeps the last reading."
@@ -83,6 +92,27 @@ def source(sl) -> str:
     return f"`{iface}.{method}` [{sl.path}]"
 
 
+def extra_lines():
+    """The map lines hamib adds for the extra file: the string literals of extra_lines[]."""
+    with open(EXTRA_C, encoding="utf-8") as fh:
+        src = fh.read()
+    block = re.search(r"extra_lines\[XS_N\] = \{(.*?)\n\};", src, re.S).group(1)
+    texts = ["".join(re.findall(r'"((?:[^"\\]|\\.)*)"', entry))
+             for entry in re.split(r"\[XS_\w+\]\s*=", block)[1:]]
+    return S.parse_lines(texts)
+
+
+def row(sl, lines) -> str:
+    conf, note = CONFIDENCE.get(sl.sensor_id, ("see map", ""))
+    unit = sl.unit or ""
+    name = sl.name + (" (@slow)" if any(x.slow for x in lines if x.sensor_id == sl.sensor_id) else "")
+    if sl.key.startswith("hamib_extra#"):
+        src = f"`{sl.key.split('#', 1)[1]}`"
+    else:
+        src = source(sl)
+    return f"| `{sl.sensor_id}` | {name} | {unit} | {kind(sl)} | {conf} | {src} | {note} |"
+
+
 def main() -> int:
     lines = S.load_map(MAP)
     seen, rows = set(), []
@@ -93,7 +123,10 @@ def main() -> int:
         rows.append(sl)
 
     # Commented-out map lines. Those in the map section "not available on this car" (view
-    # option NOT_EXISTING) are listed apart from the candidates that a capture may still confirm.
+    # option NOT_EXISTING) are listed apart from the candidates that a capture may still confirm;
+    # ids that the extra file publishes are not candidates.
+    xl = extra_lines()
+    seen |= {sl.sensor_id for sl in xl}
     disabled, not_here = [], []
     section = ""
     with open(MAP, encoding="utf-8") as fh:
@@ -112,8 +145,8 @@ def main() -> int:
     w = out.append
     w("# Sensors")
     w("")
-    w("<!-- Generated by tools/gen_sensors_md.py from daemon/conf/ha_sensors.map. Edit the map or the")
-    w("     generator, then run: python -I tools/gen_sensors_md.py > docs/SENSORS.md -->")
+    w("<!-- Generated by tools/gen_sensors_md.py from daemon/conf/ha_sensors.map and daemon/src/extra.c.")
+    w("     Edit those or the generator, then run: python -I tools/gen_sensors_md.py > docs/SENSORS.md -->")
     w("")
     w("What the bridge publishes, as tested on **one Audi A4 B9 (MHI2, firmware K3346)**. Other cars")
     w("and firmware may deliver more, less or different values. Every entity belongs to one device")
@@ -134,10 +167,7 @@ def main() -> int:
     w("| id | name | unit | kind | confidence | source (interface.method [field]) | notes |")
     w("|---|---|---|---|---|---|---|")
     for sl in rows:
-        conf, note = CONFIDENCE.get(sl.sensor_id, ("see map", ""))
-        unit = sl.unit or ""
-        name = sl.name + (" (@slow)" if any(x.slow for x in lines if x.sensor_id == sl.sensor_id) else "")
-        w(f"| `{sl.sensor_id}` | {name} | {unit} | {kind(sl)} | {conf} | {source(sl)} | {note} |")
+        w(row(sl, lines))
     w("")
     w("Plus the entities the integration adds itself: `binary_sensor.<car>_ignition` (from the push's")
     w("`ignition` field, the same signal as the map's `ignition`), `sensor.<car>_last_seen`,")
@@ -148,6 +178,21 @@ def main() -> int:
     w("reads it from `DSINavigation` and writes it to a file that the daemon sends as `location`, see")
     w("[daemon/README.md](../daemon/README.md#location).")
     w("")
+    w("## AdBlue (from the HMI module's extra file)")
+    w("")
+    w("The stock HMI on the test car does not subscribe `DynamicVehicleInfoSCR` (its AdBlue")
+    w("component needs MMI coding channel 53), so the tracer never shows it. The HMI module (jar")
+    w("0.8) subscribes it itself and writes `/tmp/hamib_extra`; hamib declares these sensors when")
+    w("`extra_path` is set (default) and publishes them only while the car reports the AdBlue view")
+    w("option as normal (`scr_view=2`) and the data as valid (`scr_valid=1`). With the ignition off")
+    w("(`extra_state=paused`) or without the file they keep their last values. All `@slow`. Details:")
+    w("[daemon/README.md](../daemon/README.md#adblue-extra-file).")
+    w("")
+    w("| id | name | unit | kind | confidence | source (key in `/tmp/hamib_extra`) | notes |")
+    w("|---|---|---|---|---|---|---|")
+    for sl in xl:
+        w(row(sl, xl))
+    w("")
     w("## Not available on the test car")
     w("")
     w("These are **not** delivered to the MMI on the test car, or no source is proven. Better no")
@@ -157,14 +202,17 @@ def main() -> int:
     w("  `DynamicVehicleInfoMidFrequent` but stay 0 with the lights on; `lights_on` (night")
     w("  design) is the only light signal;")
     w("- **not provided to the MMI** (view option NOT_EXISTING, also with the engine running; the")
-    w("  cluster keeps them): outside, engine oil and coolant temperature, current consumption,")
-    w("  refuel volume, the **A/C compressor flag**, the climate set temperatures, seat heating,")
-    w("  interior temperature (no DSI field at all), **doors, locks, windows** (only the lock")
-    w("  *settings* exist);")
-    w("- **AdBlue** (`DSICarVehicleStates` attribute 18, `updateDynamicVehicleInfoSCR`): exists, but")
-    w("  the stock HMI on this car does not subscribe it (its AdBlue component needs MMI coding")
-    w("  channel 53); the same holds for engine speed and vehicle speed (`DynamicVehicleInfoHighFrequent`);")
-    w("- adaptive cruise control state; battery voltage (0.0 in every capture, availability unverified);")
+    w("  cluster keeps them): outside, engine oil and coolant temperature (also NOT_EXISTING with the")
+    w("  HMI module's own subscription), current consumption, refuel volume, the **A/C compressor")
+    w("  flag**, the climate set temperatures, seat heating, interior temperature (no DSI field at")
+    w("  all), **doors, locks, windows** (only the lock *settings* exist);")
+    w("- **battery voltage**: its view option (`DynamicVehicleInfoMidFrequent`) is NOT_EXISTING, also")
+    w("  with the HMI module's own subscription (0.0 in every capture);")
+    w("- **start/stop state** and **BCmE consumption** (`DSICarEco`): the HMI module subscribes")
+    w("  them, the car answers with the validity flag *invalid*;")
+    w("- **engine speed** and **vehicle speed**: their view options exist (state 2) in")
+    w("  `DynamicVehicleInfoHighFrequent`, but the data attribute is not subscribed (update rate);")
+    w("- adaptive cruise control state;")
     w("")
     w("## Disabled lines in the map")
     w("")

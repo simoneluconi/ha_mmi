@@ -122,6 +122,7 @@ are git-ignored (`*.conf`).
 | `reboot_path` | `/mnt/ota/app/hamib/reboot.dat` | `reboot_mmi` rate-limit record; empty = kept in memory only (lost with the reboot) |
 | `location_path` | `/tmp/hamib_location` | GPS position written by the HMI module (see [Location](#location)); empty = not read |
 | `location_stale_s` | 600 | a position whose `ts` does not change for this long with the ignition on is stale (0 = never) |
+| `extra_path` | `/tmp/hamib_extra` | AdBlue data written by the HMI module (see [AdBlue](#adblue-extra-file)); empty = not read and no `adblue_*` sensors |
 | `log_path`, `log_max_kb`, `log_level` | `/tmp/hamib.log`, 256, 2 | `-` = stderr; levels 0 error … 3 debug |
 | `tunnel_target_port` | 22 | local port the tunnel connects to |
 | `tunnel_idle_s` | 600 | close the tunnel after this long without channel traffic |
@@ -147,9 +148,10 @@ the reference implementation, and both are tested against the masked captures:
   `null`, e.g. the gearbox temperature reads -58 for a moment after start), `hold:<ms>` (not a
   value step: a change to the rest value 0/off/false only applies `<ms>` after the last other
   value; the blinker toggles 0↔2 every 400 ms and reads "right" while blinking, "off" 1.5 s
-  after the last blink; `parse` uses the tracer timestamps as the clock), and an optional
-  trailing **`@slow`** token after the name: changes of that sensor wait for the regular interval
-  instead of triggering an immediate push (any line of an id can carry it);
+  after the last blink; `parse` uses the tracer timestamps as the clock), and optional
+  trailing tokens after the name, in any order: **`@slow`** (changes of that sensor wait for the
+  regular interval instead of triggering an immediate push) and **`@diag`** (the schema sends
+  `"entity_category": "diagnostic"`); any line of an id can carry them;
 - several lines per sensor id: the first line whose guard holds wins, none → unavailable (`null`);
 - an `update*` whose trailing validity flag is not `int:1`, or a `$` first argument, makes all
   sensors of that line `null`;
@@ -202,21 +204,21 @@ what the default map does, by topic:
   `trip_short_time`, `trip_long_distance`, `trip_long_avg_speed`, `trip_long_time`,
   `trip_short_avg_consumption`, `trip_long_avg_consumption`, `oil_change_due_km`,
   `inspection_due_km`, `gearbox_oil_temperature`, `brake_pressed`, `current_gear`, the per-wheel
-  tyre sensors (and on the commented candidates `outside_temperature`, `oil_temperature`,
+  tyre sensors (and on the commented lines `outside_temperature`, `oil_temperature`,
   `current_consumption`, `battery_voltage`);
 - **disabled** (commented out): `low_beam`, `high_beam`, `fog_light_front`, `fog_light_rear`,
   `daytime_running_lights`, `acc_active` (all from `DynamicVehicleInfoMidFrequent`): with low
   beam, high beam and fog lights on (capture3/5, owner confirmed) those fields stay 0. Better
-  no sensor than a wrong "off". `battery_voltage` (MidFrequent field 16) is 0.0 in every
-  capture;
+  no sensor than a wrong "off";
 - **not available on this car** (commented out, view option NOT_EXISTING even with the engine
-  running): `outside_temperature`, `oil_temperature`, `current_consumption`, `refuel_volume`,
-  `climate_ac` (A/C flag), `climate_temp_left` (set temperature). AdBlue (`adblue_range`) is
-  not subscribed by the stock HMI on this car (MMI coding channel 53).
+  running): `outside_temperature`, `oil_temperature`, `battery_voltage`, `current_consumption`,
+  `refuel_volume`, `climate_ac` (A/C flag), `climate_temp_left` (set temperature). AdBlue is
+  not subscribed by the stock HMI on this car (MMI coding channel 53); it comes from the HMI
+  module's extra file instead (see [AdBlue](#adblue-extra-file)).
 
 The reference decoder `tools/decoder/dsi_sensors.py` accepts the hamib extensions (`@slow`,
-`na_le`, `na_ge`, `b64`, `hold`); `@slow` and `hold` are push-timing rules of the daemon, which
-the offline decoder parses but does not apply.
+`@diag`, `na_le`, `na_ge`, `b64`, `hold`); `@slow`, `@diag` and `hold` are push-timing and
+schema rules of the daemon, which the offline decoder parses but does not apply.
 
 Before the ignition sensor has been seen (hamib started after the HMI subscribed, so only
 changes arrive), the push carries `"ignition": null`, never `false`. If the integration cannot
@@ -233,8 +235,8 @@ HMI subscribes avoids the gap altogether.
     window (1.5 s); everything that changes in the window goes in the same request, so the
     burst at ignition on/off is one push (tested: 50 changes → 1 push);
   - at least `min_gap_ms` (2 s) between two push starts;
-  - `@slow` sensors (odometer, trip, consumption, temperatures) and the location wait for the
-    regular `interval_s` (30 s), or ride along with the next event-driven push;
+  - `@slow` sensors (odometer, trip, consumption, temperatures, AdBlue) and the location wait
+    for the regular `interval_s` (30 s), or ride along with the next event-driven push;
   - `heartbeat_s` (60 s) without any change, so HA can deliver commands;
   - `startup`: first push after the daemon starts (after `first_push_delay_s`), with `schema`
     and the full sensor set; `ignition_on`: first push after the ignition comes back;
@@ -263,7 +265,7 @@ HMI subscribes avoids the gap altogether.
   interval (30 s) or heartbeat push, so HA re-issuing a refused `tunnel_open` causes no push
   loop. Only a real tunnel state change (tunnel opened, or closed by `tunnel_close`) and a
   `reboot_mmi` result push promptly (HA never re-issues a `reboot_mmi` after its ack).
-- **Location**: see [Location](#location).
+- **Location**: see [Location](#location). **AdBlue**: see [AdBlue](#adblue-extra-file).
 - **Offline**: values stay in RAM until a push is accepted (a value that changes during a push
   stays pending). Network errors back off 15 s → 300 s while the ignition is on. HTTP 401/403
   pauses all pushes for 10 minutes (HA's ip_ban). `state.dat` keeps the last values and which
@@ -309,6 +311,66 @@ lat=<deg> lon=<deg> alt=<m> speed=<km/h> heading=<deg> state=<n> ts=<module ms> 
   pushes) and the file is not read; set back to 1, the file is read afresh.
 - The position is not stored in `state.dat`: the file in `/tmp` outlives a daemon restart, and
   the first read after a start counts as new (sent in `startup`).
+
+## AdBlue (extra file)
+
+The stock HMI on the test car does not subscribe the AdBlue data (`DSICarVehicleStates`
+attribute 18, `DynamicVehicleInfoSCR`; its AdBlue component needs MMI coding channel 53), so the
+tracer never shows it. The HMI module (jar 0.8) subscribes it, plus a few other attributes,
+with the ignition on and writes what arrives to `extra_path` (`/tmp/hamib_extra`): plain ASCII,
+one `key=value` per line, a final newline, atomically, at most every 5 s and only when something
+changed. With the ignition off it releases the subscriptions and rewrites the file once with
+`extra_state=paused` and the last values. The keys hamib reads (others are ignored, the order
+does not matter):
+
+```
+extra_state=on|paused
+vinfo_n=<updates>  vinfo_valid=<0 unknown, 1 valid, 2 invalid>  scr_view=<0 not existing, 1 not accessible, 2 normal, -1 null>
+scr_n=<updates>  scr_valid=<0|1|2>  scr_range=<int>  scr_range_unit=<0 km, 1 mi>  scr_level=<0..255>
+scr_refill_min=<float|nan>  scr_refill_max=<float|nan>  scr_tank_volume=<float|nan>  scr_volume_unit=<2 litre>
+scr_status=<SCRSTATE 0..7>
+```
+
+- **Sensors**: declared like map lines (built into hamib, `extra_lines` in `src/extra.c`, all
+  `@slow`) when `extra_path` is set: `adblue_range` (km), `adblue_level` (%), `adblue_refill`
+  and `adblue_refill_max` (L, `volume_storage`), `adblue_tank_volume` (L, diagnostic) and
+  `adblue_status` (enum `init`, `normal`, `warning_1`, `warning_2`, `system_error`, `tilt`,
+  `frozen`, `warning_3`). Full list: [docs/SENSORS.md](../docs/SENSORS.md#adblue-from-the-hmi-modules-extra-file).
+  An id that the map defines itself is not set from the file (the map wins; logged at start).
+  On a car without AdBlue the entities exist and stay unknown; `extra_path=` removes them.
+- **Polling**: as the location file: a `stat` about every 2 s, a read only when mtime, size or
+  inode changed, and at least every 20 s; once more right before the ignition-off push. Not
+  read while `enabled=0`.
+- **Validation**: ignored are an empty file, a file whose last line has no final newline
+  (being written; read again at the next check), a file larger than 4096 bytes or with a NUL
+  byte, and a file without `extra_state=on` or `paused`. Lines without `=` and unknown keys are
+  ignored. Each problem is logged once.
+- **Publish rules** (with `extra_state=on`): the values are published only when `vinfo_valid=1`,
+  `scr_view=2` and `scr_valid=1`. `scr_view=0` (the car has no AdBlue data) makes every
+  `adblue_*` sensor `null`. Anything else keeps the last values: no data yet (`vinfo_n` /
+  `scr_n` 0 or the keys missing), `vinfo_valid` or `scr_valid` not 1, `scr_view` 1 or -1 (the
+  bus going to sleep around ignition off can do this before the module pauses). Within a
+  published group each value is checked on its own: a missing key keeps its sensor; `nan`, a
+  number out of range or another unit makes it `null`: `scr_range` 0..100000 with
+  `scr_range_unit=0` (km), `scr_level` 0..100 (a byte, so 101..255 is not a level),
+  volumes 0..1000 with `scr_volume_unit=2` (litres, 2 decimals), `scr_status` 0..7.
+- **Kept values**: `extra_state=paused` and a missing file keep the last values (the car still
+  has its AdBlue with the ignition off). They are stored in `state.dat` like map values, so they
+  also survive a restart of the daemon or the unit.
+- **Timing**: the sensors are `@slow`: a change never opens a coalescing window, it rides
+  along with the next push or goes out at `interval_s`; `min_gap_ms` applies. A value that is
+  rewritten unchanged is not a change.
+- **No staleness timer** (unlike the location): the module writes only on change and AdBlue
+  changes slowly, so an old file is normal and its values are still right.
+- **Log**: the file state (`extra_state=on` / `paused` / no usable file) and the publish outcome
+  with its code (for example `extra: AdBlue not accessible, last values kept: scr_view=1`), once
+  per change; values are never logged.
+- **Not published** (other groups of the file; found invalid or not existing on the test car):
+  battery voltage (view option NOT_EXISTING), outside / oil / coolant temperature view options
+  (NOT_EXISTING, also with the module's own subscription), start/stop state and BCmE
+  consumption (`DSICarEco`, validity flag invalid). The view options of engine speed and
+  vehicle speed exist (state 2) in `DynamicVehicleInfoHighFrequent`; their data attribute is
+  not subscribed (update rate). See [docs/research/dsi_fields.md](../docs/research/dsi_fields.md).
 
 ## Power rules
 
@@ -374,18 +436,21 @@ last_push_ok=<uptime s of the last accepted push, 0 = never>
 last_error=<text>
 pending_cmds=<command results waiting for the next push>
 ignition=0|1
-version=0.3.5
+version=0.3.6
 enabled=1  send_location=1  show_popups=1  interval_s=30  tunnel_allowed=1
 parked=0|1  dsi_connected=0|1  boot=<n>  seq=<n>  uptime=<s>
 tunnel=off|connecting|up  ignition_known=0|1  connection=kept|none
 location=off|map|none|ok|stale
+extra=off|none|ok|paused
 ```
 
 (one `key=value` per line; the second block lists extra keys). `offline` = last push failed on
 the network; `error` = TLS/certificate or other HTTP errors; `auth_error` = 401/403.
 `ignition=0` with `ignition_known=0` means "not seen yet". `location`: `off` (`send_location=0`
 or no `location_path`), `map` (the map's `_gps_*` ids), `none` (no usable position in the file
-yet), `ok`, `stale` (see [Location](#location)).
+yet), `ok`, `stale` (see [Location](#location)). `extra`: `off` (no `extra_path`), `none` (no
+usable extra file: missing, malformed or without `extra_state`; the AdBlue values are kept),
+`ok` (`extra_state=on`), `paused` (`extra_state=paused`); see [AdBlue](#adblue-extra-file).
 
 On the unit `/tmp` is a link to `/dev/shmem`, which does not support `rename()`. All
 "atomic" writes (status, messages, settings, state, pid file) therefore fall back to writing the
@@ -542,8 +607,8 @@ in whole seconds (DNS 2 s per try, final-push retry 5 s, settings poll 1 s, stat
 `first_push_delay_s`, `keepalive_idle_s`) are not scaled: the daemon has no test-only code,
 except the `HAMIB_REBOOT_ROOT` path prefix for `reboot_mmi`, which exists in host builds only.
 
-- `tests/unit_tests.c` (596 checks): DSI parser, field paths, map grammar and every transform
-  (incl. `na_le`, `@slow`, `hold`, `round` without libm), the nine masked captures through `conf/ha_sensors.map`
+- `tests/unit_tests.c` (714 checks): DSI parser, field paths, map grammar and every transform
+  (incl. `na_le`, `@slow`, `@diag`, `hold`, `round` without libm), the nine masked captures through `conf/ha_sensors.map`
   (odometer 170295, gearbox -58 → null in `capture3_lights`, lights/selector/brake in
   `capture5_lights`, ClampSignal ignition off → on in `capture6_lightswitch`, blinker as one
   "right" period, gears and speed threshold in `drive1`, tyres in `drive3_15min`),
@@ -565,8 +630,16 @@ except the `HAMIB_REBOOT_ROOT` path prefix for `reboot_mmi`, which exists in hos
   body, `send_location=0` (no change, nothing in the body, not marked sent), a fix arriving
   during a push stays pending, full pushes repeat it, stale ones do not (unless pending), the
   map's `_gps_*` ids win; `stat` change detection, a truncated read read again, the periodic
-  re-read of a same-size in-place rewrite.
-- `tests/e2e.py` (228 checks): a fake `ha_mmi` server (HTTPS keep-alive + WebSocket; like the
+  re-read of a same-size in-place rewrite. Extra file: the car's file (every key the module
+  wrote), `paused`, CRLF, unknown keys and lines without `=`, `nan` and text values, empty,
+  truncated, NUL, the 4096-byte limit (a read cut at the limit is too large, not truncated),
+  `extra_state` missing or unknown; the publish rules (the car's values, the module's offline
+  example with min ≠ max, paused, `scr_valid` 0/2/missing, `vinfo_valid=2`, `scr_view` 1/-1/0,
+  no data yet, each value `nan` / out of range / other unit / missing); the sensors in the map
+  (exact schema entries, `@slow`, only the tank `@diag`, enum options), values pending without
+  a fast push, sent once, unchanged re-read no change, `state.dat` round trip, an id the map
+  defines is skipped; `@diag` with `@slow` in either order; `stat` change detection as above.
+- `tests/e2e.py` (268 checks): a fake `ha_mmi` server (HTTPS keep-alive + WebSocket; like the
   real integration it keeps reading while it sends), a fake DNS
   server, a fake DSITracer and an echo "sshd". TLS: expired and not-yet-valid certificates
   accepted, ECDSA and RSA, TLS 1.2 and 1.3, wrong hostname / unknown CA / built-in bundle vs
@@ -601,7 +674,17 @@ except the `HAMIB_REBOOT_ROOT` path prefix for `reboot_mmi`, which exists in hos
   truncated in-place write ignored until its newline arrives, the `ignition_off` push carries
   the position, `send_location=0` → no location in any push (also the full `ignition_off`), a
   file present at start → in the `startup` push, `location_stale_s` → `location=stale` and no
-  location in the `ignition_off` push, no coordinates in the log.
+  location in the `ignition_off` push, no coordinates in the log. Extra (`extra`): the startup
+  schema declares the six `adblue_*` sensors with units, classes, the one diagnostic entity and
+  the enum options, and nothing from the invalid or not-existing groups; the car's file appears →
+  its values in one update push, `extra=ok`; with a 30 s interval a change makes no push of its
+  own and rides along with the next fuel push (only the changed values); 5 rewrites in 3 s → at
+  most one push per interval; `scr_valid=2`, `scr_view=1`, `vinfo_valid=2` → nothing pushed; a
+  truncated in-place write ignored until complete; `paused` → `extra=paused`, its values never
+  published, the full `ignition_off` push keeps the last ones; file removed → `extra=none`, no
+  `null`; `scr_view=0` → every sensor `null`, values back after `scr_view=2`; no values in the
+  log; a restart without the file sends the last values from `state.dat`; `extra_path=` → no
+  `adblue_*` in the schema, `extra=off`.
 - Not covered on the host: the `/dev/shmem` rename fallback (Linux `/tmp` supports rename),
   whether `/dev/shmem` updates the mtime of the location file on an in-place rewrite (the
   20 s re-read covers it if not), and `confstr(_CS_RESOLVE)` (QNX only; the parser is
@@ -609,7 +692,7 @@ except the `HAMIB_REBOOT_ROOT` path prefix for `reboot_mmi`, which exists in hos
 
 ## Resource use
 
-- Binary (QNX armv7, stripped): ~270 KB dynamic (`hamib-dyn`, the release binary), ~490 KB
+- Binary (QNX armv7, stripped): ~285 KB dynamic (`hamib-dyn`, the release binary), ~510 KB
   static (`hamib`).
 - Memory: fixed tables (~0.5 MB, incl. the 128 KB response buffer) + mbedTLS during a handshake + 0.4 MB of tunnel buffers when
   the tunnel is up. ~3.6 MB RSS measured on the host (glibc), tunnel up.
@@ -623,6 +706,10 @@ except the `HAMIB_REBOOT_ROOT` path prefix for `reboot_mmi`, which exists in hos
   full handshake.
 - GPS only with the HMI module installed (its location file); the default map has no GPS
   source. No `acc_m`: the file has no accuracy in metres.
+- AdBlue only with the HMI module 0.8 installed (its extra file). `adblue_level` as a percent is
+  inferred (consistent with the 12 l tank and the 6 l refill, and with the stock HMI's segment
+  thresholds), not compared with a stock display; ranges in miles and volumes in gallons are
+  not converted (unavailable).
 - While a push is in flight the tunnel pauses (single thread).
 - DNS: IPv4 (A records) only, no TCP fallback for truncated answers.
 - Lights are only the night-design approximation; ACC has no verified source (see Sensor map).

@@ -118,9 +118,6 @@ DSICarVehicleStatesListener#updateDynamicVehicleInfoMidFrequent 3 current_gear i
 #DSICarVehicleStatesListener#updateDynamicVehicleInfoMidFrequent 20 fog_light_rear bool - light mdi:car-light-fog Rear fog light
 #DSICarVehicleStatesListener#updateDynamicVehicleInfoMidFrequent 21 daytime_running_lights bool - light mdi:car-light-dimmed Daytime running lights
 #DSICarVehicleStatesListener#updateDynamicVehicleInfoMidFrequent 8 acc_active bool - running mdi:car-cruise-control Adaptive cruise control active
-# batteryVoltage is 0.0 in every capture, while driving too; whether the car offers it is not
-# known (its MidFrequent view option is unverified: the HMI does not subscribe it). [unknown]
-#DSICarVehicleStatesListener#updateDynamicVehicleInfoMidFrequent 16 battery_voltage float_bits|round:1 V voltage mdi:car-battery Battery voltage @slow
 
 # ======================================================================== general vehicle states
 # DSIGeneralVehicleStates (tracer: DSIGeneralVehicleStates=full).
@@ -178,6 +175,9 @@ DSICarComfortListener#updateRDKTireDisplay 0.3 tyre_state_rr enum:0=ok,1=not_dis
 #DSICarKombiListener#updateBCOutsideTemperature 1?0=1&2=0 outside_temperature float_bits|round:1 °C temperature mdi:thermometer Outside temperature @slow
 # BCViewOptions oil temperature NOT_EXISTING; BCFISAdditionalConfiguration.oilTemp = 0.
 #DSICarKombiListener#updateBCOilTemperatureValue 1?0=1&2=0 oil_temperature float_bits|round:0 °C temperature mdi:oil-temperature Engine oil temperature @slow
+# DynamicVehicleInfoMidFrequentViewOptions.batteryVoltage NOT_EXISTING, also with the HMI
+# module's own subscription (jar 0.8, /tmp/hamib_extra: view_batt_voltage=0); 0.0 in every capture.
+#DSICarVehicleStatesListener#updateDynamicVehicleInfoMidFrequent 16 battery_voltage float_bits|round:1 V voltage mdi:car-battery Battery voltage @slow
 # BCViewOptions.currentConsumption NOT_EXISTING, also while driving.
 #DSICarKombiListener#updateBCCurrentConsumption1 1?0=1&2=1 current_consumption float_bits|round:1 km/L - mdi:fuel Current consumption @slow
 # BCViewOptions refuel volume NOT_EXISTING; BCFISAdditionalConfiguration.refuelVolume = 0.
@@ -191,8 +191,10 @@ DSICarComfortListener#updateRDKTireDisplay 0.3 tyre_state_rr enum:0=ok,1=not_dis
 # Not in the stream with the stock HMI on this car, or scale unknown. Enable one only after a
 # capture shows real values (tools/decoder/README.md, "Open questions").
 # DynamicVehicleInfoSCR (DSICarVehicleStates ATTR 18): the stock HMI subscribes it only when MMI
-# coding channel 53 (AdBlue) is set. Never subscribed in any capture [verified], so the channel
-# is off on the test car [likely].
+# coding channel 53 (AdBlue) is set; never subscribed in any capture [verified]. The car does
+# deliver it: the HMI module (jar 0.8) subscribes it itself and hamib publishes it from
+# /tmp/hamib_extra as adblue_* (daemon/README.md, "AdBlue"). This line would only work if a
+# tracer showed that subscription; enabled, it replaces the file's adblue_range (the map wins).
 #DSICarVehicleStatesListener#updateDynamicVehicleInfoSCR 0?1=0 adblue_range int km distance mdi:water AdBlue range
 # PDC distances are "$" while PDC is off; scale unknown.
 #DSICarParkingSystemListener#updatePDCDistanceValuesRear 1 pdc_rear_left_middle int - - mdi:car-back Parking sensor rear left-middle

@@ -36,13 +36,17 @@ struct loc_fix {
     char ts[24];       /* module timestamp (ms, digits): a new value = a new position */
 };
 
-/* Change detection: stat signature of the last complete read. */
+/* Change detection: stat signature of the last complete read. Also used for the extra file
+ * (extra.h). */
 struct loc_src {
     int sig_valid;
     time_t mtime;
     long size;
     unsigned long ino;
     int unchanged;     /* stats with the same signature since the last read */
+    time_t p_mtime;    /* signature of the read in progress (src_read -> src_done) */
+    long p_size;
+    unsigned long p_ino;
 };
 
 /* Parse the file content (n bytes): one line ending in '\n'. Returns LOC_OK or an error. */
@@ -54,6 +58,12 @@ const char *loc_error(int rc);
 int loc_check(struct loc_src *s, const char *path, struct loc_fix *f);
 /* Forget the signature: the next check reads the file. */
 void loc_src_reset(struct loc_src *s);
+/* The stat part of loc_check, shared with the extra file: LOC_MISSING, LOC_UNCHANGED (same
+ * signature, fewer than LOC_REREAD_CHECKS times in a row), or LOC_OK with the content in *buf
+ * (at most max bytes + NUL, malloc'ed: the caller frees it). After parsing, src_done(s, 1)
+ * remembers the signature, src_done(s, 0) (empty or truncated: being written) does not. */
+int src_read(struct loc_src *s, const char *path, size_t max, char **buf, size_t *len);
+void src_done(struct loc_src *s, int remember);
 /* A JSON number with at most `decimals` decimals, trailing zeros removed ("45", "0.5"). */
 void loc_fmt(double x, int decimals, char *out, size_t osz);
 

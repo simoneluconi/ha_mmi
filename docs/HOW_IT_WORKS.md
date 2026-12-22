@@ -77,6 +77,12 @@ What it does:
   checks the file every 2 s (a `stat`, a read only when it changed) and sends each new
   position once, like a `@slow` value (with the next push, at the latest after the 30 s
   interval);
+- sends the AdBlue data (`adblue_range`, `adblue_level`, `adblue_refill`, `adblue_refill_max`,
+  `adblue_tank_volume`, `adblue_status`): the stock HMI on the test car does not subscribe it,
+  so the HMI module (jar 0.8) subscribes it with the ignition on and writes
+  `/tmp/hamib_extra`; the daemon checks it like the position file and publishes the values
+  only while the car reports them as existing and valid, as `@slow` sensors. With the
+  ignition off the module pauses and the sensors keep their last values;
 - keeps the HTTPS connection open while the ignition is on (one TLS handshake per drive instead
   of per push);
 - resolves DNS with its own small client, which reads the unit's resolver configuration from
@@ -156,3 +162,4 @@ The optional SSH tunnel uses what your SSH session uses, plus a WebSocket ping e
 | `/mnt/ota/app/hamib/off` | off switch (created by the `disable` action) |
 | `/tmp/hamib_status`, `/tmp/hamib.log` | status and log (RAM, gone after a restart) |
 | `/tmp/hamib_location` | last GPS position, written by the HMI module, read by the daemon (RAM) |
+| `/tmp/hamib_extra` | AdBlue and other extra DSI data, written by the HMI module, read by the daemon (RAM) |
