@@ -613,6 +613,10 @@ def read_lines(name):
         return [l.rstrip("\r\n") for l in f]
 
 
+# settings.conf line of the scenarios that check the behaviour of 0.3.8 (see base_conf)
+AWAKE_OFF = "awake_reporting=0\n"
+
+
 def write_conf(path, **kv):
     with open(path, "w") as f:
         for k, v in kv.items():
@@ -627,7 +631,15 @@ def status(path):
         return {}
 
 
-def base_conf(tmp, ha, dsi_port, echo_port, **extra):
+def base_conf(tmp, ha, dsi_port, echo_port, awake=False, **extra):
+    """hamib.conf keys for a test. Every scenario written before awake reporting runs with
+    awake_reporting=0 in settings.conf (written here unless the test already wrote one): they
+    all check that awake_reporting=0 is the behaviour of 0.3.8 (silence while parked). The
+    `awake` scenario passes awake=True (no settings file: the default, awake_reporting=1)."""
+    os.makedirs(tmp, exist_ok=True)
+    if not awake and not os.path.exists(f"{tmp}/settings.conf"):
+        with open(f"{tmp}/settings.conf", "w") as f:
+            f.write(AWAKE_OFF)
     c = dict(
         push_url=f"https://localhost:{ha.port}/api/ha_mmi/push",
         car_token=TOKEN, car_id="testcar",
@@ -824,7 +836,7 @@ def test_daemon(hamib, tmp):
 
         # ---- settings: disable / enable
         with open(f"{tmp}/settings.conf", "w") as f:
-            f.write("enabled=0\nsend_location=1\n")
+            f.write("enabled=0\nsend_location=1\n" + AWAKE_OFF)
         # settings poll 1 s + status write limit 2 s = 3 s worst case; 8 s leaves room for a loaded host
         check(wait_for(lambda: status(st).get("state") == "disabled", 8), "settings enabled=0 -> state=disabled")
         check(wait_for(lambda: dsi.disconnected.is_set(), 4), "DSI stream released while disabled")
@@ -1115,7 +1127,7 @@ def test_tunnel_unknown_and_loop(hamib, tmp):
         time.sleep(sc(3, 1.5))  # let the ignition_on push (after the 1 s first-push delay) go
         # refused tunnel_open + a switch that re-issues it in every response: no push loop
         with open(f"{t}/settings.conf", "w") as f:
-            f.write("tunnel_allowed=0\n")
+            f.write("tunnel_allowed=0\n" + AWAKE_OFF)
         time.sleep(1.5)  # settings are polled every second
         ha.tunnel_switch = True
         n0 = len(ha.pushes)
@@ -1275,7 +1287,7 @@ def test_tunnel_bulk(hamib, tmp):
         check(ha.ws_close == (1000, "tunnel_close"), f"close frame 1000 'tunnel_close' ({ha.ws_close})")
         check(tunnel_up(ha, dsi, "b3", 57), "tunnel up again")
         with open(f"{t}/settings.conf", "w") as f:
-            f.write("tunnel_allowed=0\n")
+            f.write("tunnel_allowed=0\n" + AWAKE_OFF)
         check(wait_for(lambda: ha.ws_closed.is_set(), 5), "tunnel_allowed=0 closes the tunnel")
         check(ha.ws_close == (1000, "disabled"), f"close frame 1000 'disabled' ({ha.ws_close})")
     finally:
@@ -1660,7 +1672,7 @@ def test_location(hamib, tmp):
 
         # ---- send_location=0: no location at all, even with a new position in the file
         with open(f"{t}/settings.conf", "w") as f:
-            f.write("send_location=0\n")
+            f.write("send_location=0\n" + AWAKE_OFF)
         check(wait_for(lambda: status(st).get("location") == "off", 6), "status location=off")
         n5 = len(ha.pushes)
         write_loc(lp, loc_line(45.02, 9.0, 12000))
@@ -1800,7 +1812,7 @@ def test_extra(hamib, tmp):
 
         # ---- a change makes no push of its own: with a 30 s interval it waits, then rides along
         with open(f"{t}/settings.conf", "w") as f:
-            f.write("interval_s=30\n")
+            f.write("interval_s=30\n" + AWAKE_OFF)
         time.sleep(max(gap, 1.5))  # settings re-read within ~1 s
         n1 = len(ha.pushes)
         dsi.send(fuel(58))  # a fast push: the next interval push is 30 s away
@@ -1811,7 +1823,7 @@ def test_extra(hamib, tmp):
         time.sleep(4.5)  # two file checks: the change is read and pending
         check(len(ha.pushes) == n1, "an AdBlue change does not trigger a push")
         with open(f"{t}/settings.conf", "w") as f:
-            f.write("enabled=1\n")  # interval_s back to the config's
+            f.write("enabled=1\n" + AWAKE_OFF)  # interval_s back to the config's
         time.sleep(1.5)
         dsi.send(fuel(59))
         r = wait_for(lambda: ha.find_push(lambda j: j["sensors"].get("fuel_level") == 59, n1), 6)
@@ -2200,7 +2212,7 @@ def test_control(hamib, tmp):
 
         # ---- disabled: closed with "disabled"; enabled: opened again
         with open(f"{tmp}/settings.conf", "w") as f:
-            f.write("enabled=0\n")
+            f.write("enabled=0\n" + AWAKE_OFF)
         check(wait_for(lambda: ha.ctl_close == (1000, "disabled"), 4),
               f"enabled=0: control closed with 1000 'disabled' ({ha.ctl_close})")
         check(wait_for(lambda: status(st).get("control") == "off", 5), "status control=off while disabled")
@@ -2208,7 +2220,7 @@ def test_control(hamib, tmp):
         time.sleep(2)
         check(ha.ctl_n == c2, "not reopened while disabled")
         with open(f"{tmp}/settings.conf", "w") as f:
-            f.write("enabled=1\n")
+            f.write("enabled=1\n" + AWAKE_OFF)
         check(wait_for(lambda: ha.ctl_n > c2, 8), "enabled=1: control socket opened again")
         check(wait_for(lambda: status(st).get("control") == "up", 5), "status control=up")
     finally:
@@ -2306,6 +2318,294 @@ def test_control_dead(hamib, tmp):
     ha.close()
 
 
+# --------------------------------------------------------------------------- awake reporting
+
+def power(n):
+    """updatePowerManagementState: POWERSTATE_* n (0 off, 1 on, 2 standby, ...), valid."""
+    return ("5#org.dsi.ifc.powermanagement.DSIPowerManagementListener#updatePowerManagementState#3|"
+            f"int:{n}|int:7|int:1")
+
+
+def hmi_gone(dsi):
+    """The HMI dies: its tracer socket closes and nothing listens on the port any more (the
+    shutdown wakes the accept thread; a plain close would leave the port listening)."""
+    try:
+        dsi.sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    dsi.sock.close()
+    c = dsi.client
+    if c:
+        try:
+            c.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        c.close()
+
+
+def awake_conf(t, ha, dsi, **extra):
+    """Awake timers scaled down for the test: gap 2 s, heartbeat 4 s. settings=1: write
+    awake_reporting=0. The boot-with-the-ignition-off cases use the unit's first_push_delay_s
+    (5 s, longer than the 3 s grace of a first "off"), as on the car: with the 1 s of the other
+    scenarios the startup push would go out before the off is confirmed."""
+    kv = dict(awake_min_gap_s=2, awake_heartbeat_s=4, heartbeat_s=4)
+    kv.update(extra)
+    return base_conf(t, ha, dsi.port, 1, awake="settings" not in kv, **{k: v for k, v in kv.items() if k != "settings"})
+
+
+def gaps(ha, start):
+    with ha.lock:
+        ts = ha.push_times[start:]
+    return [b - a for a, b in zip(ts, ts[1:])]
+
+
+def test_awake(hamib, tmp):
+    print("awake reporting: the MMI runs with the ignition off (boot with the ignition off, drive, "
+          "awake_reporting=0)")
+    grace = max(ms(3000), 2000) / 1000
+
+    # ---- boot with the ignition off (an unlock wakes the MMI): awake reporting from the start
+    ha = FakeHA("leaf_ec_chain.pem", "leaf_ec.key")
+    dsi = FakeDSI()
+    t = f"{tmp}/boot_off"
+    conf = f"{t}/c.conf"
+    write_conf(conf, **awake_conf(t, ha, dsi, ignition_grace_ms=int(grace * 1000), first_push_delay_s=5))
+    st = f"{t}/status"
+    proc = subprocess.Popen([hamib, "-c", conf])
+    try:
+        check(wait_for(lambda: dsi.client, 5), "boot_off: connects")
+        dsi.send([CLAMP_OFF, power(2), fuel(60)])
+        r = wait_for(lambda: ha.find_push(lambda j: j["event"] == "startup"), grace + 8)
+        if check(r, "boot_off: startup push with the ignition off (0.3.8 stayed silent)"):
+            j = r[1]
+            check(j["ignition"] is False and j.get("awake") is True and "schema" in j
+                  and j["sensors"].get("fuel_level") == 60,
+                  "boot_off: ignition false, awake true, schema and the full set")
+            check(ha.pushes[r[0]][0].get("connection") == "close", "boot_off: Connection: close (no kept connection)")
+        check(not ha.find_push(lambda j: j["event"] == "ignition_off"), "boot_off: no ignition_off push (never on)")
+        wait_for(lambda: status(st).get("awake") == "on", 3)
+        s = status(st)
+        check(s.get("awake") == "on" and s.get("parked") == "1" and s.get("control") == "off"
+              and s.get("awake_reporting") == "1",
+              f"boot_off: status awake=on parked=1 control=off ({s.get('awake')}, {s.get('parked')})")
+        check(ha.ctl_attempts == 0, "boot_off: no control socket with the ignition off")
+
+        # a change: pushed, at least awake_min_gap_s after the previous push
+        n0 = len(ha.pushes)
+        dsi.send(fuel(55))
+        r = wait_for(lambda: ha.find_push(lambda j: j["sensors"].get("fuel_level") == 55, n0), 6)
+        if check(r, "boot_off: a change is pushed"):
+            check(r[1]["event"] == "update" and r[1]["ignition"] is False and r[1].get("awake") is True,
+                  "boot_off: update, ignition false, awake true")
+        # three changes within the gap: one push, the gap kept
+        n1 = len(ha.pushes)
+        dsi.send(fuel(54))
+        time.sleep(0.3)
+        dsi.send(fuel(53))
+        time.sleep(0.3)
+        dsi.send(fuel(52))
+        r = wait_for(lambda: ha.find_push(lambda j: j["sensors"].get("fuel_level") == 52, n1), 6)
+        check(r and r[0] == n1, f"boot_off: 3 changes within the gap -> 1 push ({len(ha.pushes) - n1})")
+        g = gaps(ha, n0 - 1)
+        check(g and min(g) >= 1.9, f"boot_off: pushes at least awake_min_gap_s (2 s) apart ({[round(x, 1) for x in g]})")
+
+        # heartbeat without changes
+        n2 = len(ha.pushes)
+        r = wait_for(lambda: ha.find_push(lambda j: not j["sensors"], n2), 8)
+        if check(r, "boot_off: heartbeat push without changes"):
+            dt = ha.push_times[r[0]] - ha.push_times[r[0] - 1]
+            # push_times is wall-clock time: WSL2 steps it by a second or two now and then
+            # (seen: 6.2 s here while the daemon's log said 4.0 s), hence the upper margin
+            check(3.5 <= dt <= 7, f"boot_off: heartbeat after awake_heartbeat_s (4 s): {dt:.1f} s "
+                  f"(seq {ha.pushes[r[0] - 1][1]['seq']} -> {r[1]['seq']})")
+            check(r[1].get("awake") is True, "boot_off: heartbeat says awake true")
+
+        # tunnel_open with the ignition off: refused, no WebSocket
+        ha.commands = [{"id": "tw1", "type": "tunnel_open", "ttl_s": 120}]
+        r = wait_for(lambda: ha.find_push(lambda j: "tw1" in j.get("results", {})), 12)
+        if check(r, "boot_off: tunnel_open answered"):
+            check(r[1]["results"]["tw1"] == {"ok": False, "msg": "ignition off"},
+                  f"boot_off: tunnel_open refused: {r[1]['results']['tw1']}")
+        check(ha.ws_headers is None and ha.ctl_attempts == 0, "boot_off: no tunnel and no control socket opened")
+
+        # the MMI power state says it goes down: one "awake": false push, then silence
+        n3 = len(ha.pushes)
+        t0 = time.time()
+        dsi.send(power(0))
+        r = wait_for(lambda: ha.find_push(lambda j: j.get("awake") is False, n3), 4)
+        if check(r, "boot_off: power state off -> one push with awake false"):
+            check(ha.push_times[r[0]] - t0 < 2.5, f"boot_off: at once ({ha.push_times[r[0]] - t0:.1f} s)")
+        # the status file is written at most every 2 s; 6 s leaves room for a wall-clock step
+        check(wait_for(lambda: status(st).get("awake") == "stopped", 6),
+              f"boot_off: status awake=stopped ({status(st).get('awake')})")
+        n4 = len(ha.pushes)
+        time.sleep(7)  # beyond the 4 s heartbeat
+        dsi.send(fuel(51))
+        time.sleep(3)
+        check(len(ha.pushes) == n4, f"boot_off: silence after the power state off ({len(ha.pushes) - n4} pushes)")
+
+        # standby again (a door opened, the IOC keeps the MMI up): reports again
+        dsi.send(power(2))
+        r = wait_for(lambda: ha.find_push(lambda j: j.get("awake") is True, n4), 6)
+        check(r and r[1]["sensors"].get("fuel_level") == 51, "boot_off: power state standby -> reports again")
+
+        # the HMI dies (stream closed, port gone): silence, no "awake": false push
+        n5 = len(ha.pushes)
+        hmi_gone(dsi)
+        check(wait_for(lambda: status(st).get("awake") == "stopped", 6), "boot_off: stream closed -> awake=stopped")
+        time.sleep(7)
+        check(len(ha.pushes) == n5, f"boot_off: silence after the stream closed ({len(ha.pushes) - n5} pushes)")
+    finally:
+        rc = stop_proc(proc)
+        ha.close()
+    check(rc == 0, "boot_off: SIGTERM, clean exit")
+    log = open(f"{t}/hamib.log", errors="replace").read()
+    check("awake reporting: the MMI runs with the ignition off" in log and "MMI power state off" in log
+          and "awake reporting stopped: DSI stream closed" in log, "boot_off: transitions logged")
+
+    # ---- drive: ignition on -> off (final push, then awake reports) -> on again; and the same
+    #      drive with awake_reporting=0: silence while parked, as in 0.3.8
+    for case in ("drive", "drive_awake_off"):
+        ha = FakeHA("leaf_ec_chain.pem", "leaf_ec.key")
+        dsi = FakeDSI()
+        t = f"{tmp}/{case}"
+        conf = f"{t}/c.conf"
+        extra = {"settings": 1} if case == "drive_awake_off" else {}
+        write_conf(conf, **awake_conf(t, ha, dsi, **extra))
+        st = f"{t}/status"
+        proc = subprocess.Popen([hamib, "-c", conf])
+        try:
+            check(wait_for(lambda: dsi.client, 5), f"{case}: connects")
+            dsi.send([CLAMP_ON, power(1), fuel(60)])
+            r = wait_for(lambda: ha.find_push(lambda j: j["event"] == "startup"), 6)
+            check(r and r[1]["ignition"] is True and "awake" not in r[1], f"{case}: startup push, no awake key")
+            check(wait_for(lambda: ha.ctl_up is not None, 6), f"{case}: control socket up with the ignition on")
+            time.sleep(grace + 0.2)  # beyond the post-connect grace
+            n0 = len(ha.pushes)
+            c0, a0 = ha.ctl_n, ha.ctl_attempts
+            dsi.send([CLAMP_OFF, power(2)])
+            r = wait_for(lambda: ha.find_push(lambda j: j["event"] == "ignition_off", n0), 6)
+            if check(r, f"{case}: ignition_off push"):
+                j = r[1]
+                check(j["ignition"] is False and j["sensors"].get("fuel_level") == 60,
+                      f"{case}: ignition false, full set")
+                if case == "drive":
+                    check(j.get("awake") is True, f"{case}: ignition_off push says awake true")
+                else:
+                    check("awake" not in j, f"{case}: no awake key (the body of 0.3.8)")
+            check(wait_for(lambda: ha.ctl_close == (1000, "ignition_off"), 4),
+                  f"{case}: control closed with 'ignition_off' ({ha.ctl_close})")
+            check(wait_for(lambda: status(st).get("parked") == "1", 4), f"{case}: parked")
+            n1 = len(ha.pushes)
+            dsi.send(fuel(50))
+            if case == "drive":
+                r = wait_for(lambda: ha.find_push(lambda j: j["sensors"].get("fuel_level") == 50, n1), 6)
+                if check(r, f"{case}: a change with the ignition off is pushed"):
+                    check(r[1]["ignition"] is False and r[1].get("awake") is True and r[1]["event"] == "update",
+                          f"{case}: update, ignition false, awake true")
+                    check(ha.pushes[r[0]][0].get("connection") == "close", f"{case}: Connection: close")
+                check(status(st).get("awake") == "on" and status(st).get("control") == "off",
+                      f"{case}: status awake=on control=off")
+                time.sleep(5)  # a heartbeat goes out meanwhile
+                check(ha.ctl_n == c0 and ha.ctl_attempts == a0, f"{case}: control socket not reopened while awake")
+            else:
+                time.sleep(7)  # beyond the 4 s heartbeats
+                check(len(ha.pushes) == n1, f"{case}: silence while parked ({len(ha.pushes) - n1} pushes)")
+                check(status(st).get("awake") == "off" and status(st).get("awake_reporting") == "0",
+                      f"{case}: status awake=off awake_reporting=0")
+            n2 = len(ha.pushes)
+            dsi.send([CLAMP_ON, power(1)])
+            r = wait_for(lambda: ha.find_push(lambda j: j["event"] == "ignition_on", n2), 6)
+            if check(r, f"{case}: ignition_on push"):
+                check(r[1]["ignition"] is True and "awake" not in r[1], f"{case}: ignition true, no awake key")
+                check(r[1]["sensors"].get("fuel_level") == 50 or case == "drive",
+                      f"{case}: the change made while parked is delivered")
+            check(wait_for(lambda: ha.ctl_n > c0, 6), f"{case}: control socket opened again")
+            check(wait_for(lambda: status(st).get("awake") == "off" and status(st).get("parked") == "0", 4),
+                  f"{case}: status awake=off parked=0")
+        finally:
+            rc = stop_proc(proc)
+            ha.close()
+        check(rc == 0, f"{case}: SIGTERM, clean exit")
+
+
+def test_awake_stop(hamib, tmp):
+    print("awake reporting: a shutdown signal aborts a push in flight; awake_max_s")
+    grace = max(ms(3000), 2000) / 1000
+
+    # ---- a push in flight when the power state says the MMI goes down: cut short, nothing after
+    ha = FakeHA("leaf_ec_chain.pem", "leaf_ec.key")
+    dsi = FakeDSI()
+    t = f"{tmp}/abort"
+    conf = f"{t}/c.conf"
+    write_conf(conf, **awake_conf(t, ha, dsi, ignition_grace_ms=int(grace * 1000), first_push_delay_s=5,
+                                  net_timeout_s=20))
+    st = f"{t}/status"
+    proc = subprocess.Popen([hamib, "-c", conf])
+    try:
+        check(wait_for(lambda: dsi.client, 5), "abort: connects")
+        dsi.send([CLAMP_OFF, power(2), fuel(60)])
+        check(wait_for(lambda: ha.find_push(lambda j: j["event"] == "startup"), grace + 8), "abort: startup push")
+        ha.delay = 8  # the next push waits for its response
+        n0 = len(ha.pushes)
+        dsi.send(fuel(40))
+        check(wait_for(lambda: ha.find_push(lambda j: j["sensors"].get("fuel_level") == 40, n0), 6),
+              "abort: push in flight")
+        t0 = time.time()
+        dsi.send(power(0))
+        logf = f"{t}/hamib.log"
+        aborted = wait_for(lambda: "push in flight aborted" in open(logf, errors="replace").read(), 3)
+        dt = time.time() - t0
+        check(aborted and dt < 2, f"abort: the push in flight is aborted at once ({dt:.1f} s, response due in 8 s)")
+        check(wait_for(lambda: status(st).get("awake") == "stopped", 6), "abort: status awake=stopped")
+        ha.delay = 0
+        n1 = len(ha.pushes)
+        time.sleep(7)
+        check(len(ha.pushes) == n1 and not ha.find_push(lambda j: j.get("awake") is False),
+              f"abort: nothing after it, not even an awake false push ({len(ha.pushes) - n1})")
+    finally:
+        rc = stop_proc(proc)
+        ha.close()
+    check(rc == 0, "abort: SIGTERM, clean exit")
+
+    # ---- awake_max_s: one awake false push, then silence until the ignition is on
+    ha = FakeHA("leaf_ec_chain.pem", "leaf_ec.key")
+    dsi = FakeDSI()
+    t = f"{tmp}/cap"
+    conf = f"{t}/c.conf"
+    write_conf(conf, **awake_conf(t, ha, dsi, ignition_grace_ms=int(grace * 1000), first_push_delay_s=5,
+                                  awake_max_s=10))
+    st = f"{t}/status"
+    proc = subprocess.Popen([hamib, "-c", conf])
+    try:
+        check(wait_for(lambda: dsi.client, 5), "cap: connects")
+        t0 = time.time()
+        dsi.send([CLAMP_OFF, power(2), fuel(60)])
+        check(wait_for(lambda: ha.find_push(lambda j: j["event"] == "startup"), grace + 8), "cap: startup push")
+        r = wait_for(lambda: ha.find_push(lambda j: j.get("awake") is False), 16)
+        if check(r, "cap: awake false push after awake_max_s"):
+            dt = ha.push_times[r[0]] - t0
+            check(grace + 9 <= dt <= grace + 14, f"cap: after about awake_max_s (10 s) of awake reporting ({dt:.1f} s)")
+        check(wait_for(lambda: status(st).get("awake") == "stopped", 6), "cap: status awake=stopped")
+        n0 = len(ha.pushes)
+        dsi.send(fuel(30))
+        time.sleep(7)
+        check(len(ha.pushes) == n0, f"cap: silence afterwards ({len(ha.pushes) - n0} pushes)")
+        dsi.send(CLAMP_ON)
+        r = wait_for(lambda: ha.find_push(lambda j: j["event"] == "ignition_on", n0), 6)
+        check(r and r[1]["sensors"].get("fuel_level") == 30, "cap: ignition on: pushes again")
+        n1 = len(ha.pushes)
+        dsi.send(CLAMP_OFF)
+        r = wait_for(lambda: ha.find_push(lambda j: j["event"] == "ignition_off", n1), 6)
+        check(r and r[1].get("awake") is True, "cap: next ignition off: awake reporting again (own awake_max_s)")
+    finally:
+        rc = stop_proc(proc)
+        ha.close()
+    check(rc == 0, "cap: SIGTERM, clean exit")
+    log = open(f"{t}/hamib.log", errors="replace").read()
+    check("awake reporting stopped: awake_max_s reached" in log, "cap: logged")
+
+
 def _map_ids():
     ids = set()
     with open(os.path.join(ROOT, "conf", "ha_sensors.map"), encoding="utf-8") as f:
@@ -2337,6 +2637,8 @@ SCENARIOS = {
     "engine": test_engine,
     "control": test_control,
     "control_dead": test_control_dead,
+    "awake": test_awake,
+    "awake_stop": test_awake_stop,
 }
 QUICK = ["fixtures", "tls", "events", "flap"]  # smoke set for `make test-quick`
 

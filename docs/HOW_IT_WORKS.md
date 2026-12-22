@@ -102,6 +102,11 @@ What it does:
   response. A ping every 45 s keeps it alive through the mobile network; the regular pushes
   go on as before, so a silently dead socket only costs the old wait. Closed at ignition off,
   never open while parked;
+- keeps reporting at a reduced level while the MMI runs with the ignition off (*awake
+  reporting*, `awake_reporting=1` in settings.conf, the default): pushes on change at least
+  10 s apart and a heartbeat every 120 s, one connection per push, no control socket, no
+  tunnel; it stops when the DSI stream closes or the MMI's power state says it goes down (see
+  [Power rules](#power-rules));
 - resolves DNS with its own small client, which reads the unit's resolver configuration from
   QNX's `confstr(_CS_RESOLVE)` (see [research/network.md](research/network.md#dns));
 - executes commands from the response: `message` (stored in `messages.log` and the log; the
@@ -136,8 +141,10 @@ Installed by the SD installer on K3346 only.
 - The page and the pop-ups reuse stock screens and widgets (the hidden AdBlue page of
   *Servicing & checks*, a pop-up of hybrid cars); no state of the HMI's state machine is added.
 - The subscriptions are plain DSI notifications (`setNotification`), made only with the
-  ignition on and the daemon enabled, and released at ignition off. The module sends nothing
-  to the car and makes no power-management call.
+  ignition on and the daemon enabled, and released at ignition off; also while the MMI runs
+  with the ignition off they stay released (a new subscription could make the HMI's services
+  ask the car for data with the ignition off). The module sends nothing to the car and makes
+  no power-management call.
 - All file work runs on the module's own thread; the HMI thread only builds rows and applies
   changes. The page re-reads the status every 2 s only while it is on screen.
 
@@ -148,8 +155,8 @@ User guide: [HMI_MODULE.md](HMI_MODULE.md). Internals and build:
 
 `POST https://<your-ha>/api/ha_mmi/push` with `Authorization: Bearer <car_token>` and a JSON body:
 version, car id, sequence numbers, event (`startup`, `update`, `ignition_on`, `ignition_off`),
-ignition, the sensor schema (on startup), the changed sensor values, the position (when it
-changed), command acks/results.
+ignition, `awake` (with the ignition off: whether more reports follow), the sensor schema (on
+startup), the changed sensor values, the position (when it changed), command acks/results.
 The response carries the suggested interval and pending commands. While the ignition is on the
 car keeps the control WebSocket `/api/ha_mmi/control` open; Home Assistant sends
 `{"t":"poke"}` on it when it queues a command, and the car pushes at once. The optional SSH
@@ -178,20 +185,110 @@ The hard requirement: **the daemon must never keep the head unit awake.**
   with all values is sent
   (10 s timeout). Only if it fails for a network reason (no LTE yet, DNS, timeout) it is retried
   every 5 s for up to 60 s after the switch-off (never more than 90 s), which is well inside the
-  time the MMI stays on anyway. Then the daemon *parks*: no network activity at all (no pushes,
-  heartbeats, DNS, tunnel, control socket; the kept connection is closed) until the ignition is
-  on again. It
-  keeps reading the local stream so values changed meanwhile go out at the next ignition on.
+  time the MMI stays on anyway. Then the daemon *parks*: no tunnel, no control socket, no kept
+  connection until the ignition is on again. It keeps reading the local stream.
 - An unknown ignition (e.g. the daemon restarted mid-drive and has not seen ClampSignal yet)
   never parks, and a short off/on flap at start-up is filtered.
 - If the unit powers down in the middle of a push, nothing breaks: unsent values are re-sent from
   `state.dat` after the next start.
-- The MMI itself stays on for about 1–3 minutes after ignition off and wakes again for a while on
-  unlock or door opening; the daemon follows the ignition, not the MMI's power state, so these
-  wake-ups cause no traffic. Background: [research/power.md](research/power.md).
+- The MMI itself stays on for about 1–3 minutes after ignition off, wakes (or boots) again for a
+  while on unlock or door opening, and runs for a limited time when the driver switches it on
+  with its power button. The IOC alone decides this. Background:
+  [research/power.md](research/power.md).
+- **Awake reporting** (`awake_reporting` in settings.conf, default 1). With `0` the parked daemon
+  makes no network activity at all, exactly as before hamib 0.3.9: the MMI's wake-ups cause no
+  traffic, values changed meanwhile go out at the next ignition on. With `1`, while the MMI runs
+  parked, the daemon reports at a reduced level:
+  - pushes on change at least 10 s apart (`awake_min_gap_s`), a heartbeat every 120 s
+    (`awake_heartbeat_s`), each push on its own connection that it closes, with a 10 s deadline;
+    no control socket, no tunnel, no reboot; at most 30 min (`awake_max_s`) per ignition-off
+    period. A daemon that starts with the ignition off (the MMI booted after an unlock) reports
+    from its start (a `startup` push with `"ignition": false`) instead of staying silent;
+  - it stops as soon as the daemon sees the unit going down: the DSI stream closes (the HMI is
+    gone; an awake push in flight is aborted, nothing more is sent), or the MMI power state
+    (`updatePowerManagementState`) becomes `off`, `critical_temperature` or
+    `standby_power_save` (an awake push in flight is aborted; if none was, one last push says
+    `"awake": false`, one attempt of at most 3 s). The unit gives the daemon no other warning;
+    the daemon reads nothing under `/dev/ooc` and does not run `sloginfo`;
+  - it makes no request that the IOC or the power manager sees: pushes are plain HTTPS requests
+    of a user process, like the final push that every version sends after ignition off, and
+    no connection is held between them. That this traffic does not delay the shutdown is
+    proven only by the car test below.
 - The HMI module follows the same rule: no power-management call, its DSI subscriptions exist
-  only with the ignition on and are released at ignition off; with its page closed and the
+  only with the ignition on and are released at ignition off (also while the MMI runs with the
+  ignition off: awake reporting changes nothing in the module); with its page closed and the
   ignition off its thread only checks two small files every 10 s.
+
+### Car test: awake reporting must not delay the shutdown
+
+Only the car can prove it. Compare the time from the last car action to the MMI switching off,
+three runs with `awake_reporting=0` and three with `awake_reporting=1`, everything else equal.
+
+Preparation (once):
+- hamib 0.3.9 installed, `enabled=1`, LTE working; a battery maintainer clamped to the body
+  ground point (see [research/power.md](research/power.md#battery-energy-management-popup-and-chargers));
+- SSH to the unit (Wi-Fi or USB Ethernet; the SSH tunnel is no use here: it closes at ignition
+  off), Home Assistant open on a phone, a clock;
+- a way to see when the MMI is off that does not involve hamib, the same in all six runs: a
+  phone or laptop that *scans* for the MMI's Wi-Fi network without joining it (a Wi-Fi
+  analyser app: the network disappears when the unit powers down), or, if that is not possible,
+  a laptop joined to it that pings the unit once a second with timestamps (the reachability
+  log of [research/power.md](research/power.md#how-long-the-unit-stays-on));
+- read only: never `sloginfo -c`, nothing written under `/dev/ooc` (warnings at the top of
+  [research/power.md](research/power.md)).
+
+Switch the setting between the two series (the daemon re-reads it within 1 s; the other lines
+of the file stay):
+
+```sh
+cd /mnt/ota/app/hamib
+grep -v '^awake_reporting=' settings.conf > /tmp/settings.new
+echo awake_reporting=0 >> /tmp/settings.new          # =1 for the second series
+cat /tmp/settings.new > settings.conf
+grep awake /tmp/hamib_status                         # awake_reporting=0, awake=off
+```
+
+One run (the same sequence every time):
+1. Ignition on for at least 2 minutes (the daemon pushes, the control socket is up).
+2. Over SSH, before switching off: `ls -l /mnt/ota/system/logs/` and save the OOC power log
+   (`cat /mnt/ota/system/logs/ooc_power*`, copied to the PC or to an SD card as
+   `ooc_before_<run>.txt`): plain files of the unit's on/off controller with its "ON time",
+   "Standby time" and "Car time" counters. Then `grep awake /tmp/hamib_status` and close the
+   SSH session (an open session is network traffic too).
+3. Ignition off: time T0. Get out, close the door, lock the car with the key: time T1. Do not
+   touch the car again.
+4. The MMI powers down: time T2, from the Wi-Fi scan (or the last answered ping).
+   In Home Assistant, note the times of the pushes after T0 (history of
+   `sensor.<car>_last_seen`) and when `binary_sensor.<car>_mmi_awake` turns off.
+5. After 10 more minutes: unlock and open the door (the MMI wakes or boots), SSH in, save the
+   OOC power log again (`ooc_after_<run>.txt`).
+6. Ignition on for a minute and off, then leave the car closed for 15 minutes before the next
+   run (the car's buses asleep at the start of every run).
+
+Measure T2 − T0 (ignition off to MMI off) and T2 − T1 (lock to MMI off), and the change of the
+"ON time" and "Standby time" counters between the two copies of the OOC power log:
+
+| run | awake_reporting | T2 − T0 | T2 − T1 | ON / Standby time change | pushes after T0 (times) | mmi_awake off at |
+|---|---|---|---|---|---|---|
+
+Pass:
+- `awake_reporting=0` reproduces hamib 0.3.8: one `ignition_off` push without an `awake` key,
+  no push after it, `mmi_awake` off with that push, `awake=off` in the status file;
+- `awake_reporting=1`: the `ignition_off` push says `"awake": true`, pushes follow (on change,
+  heartbeats 120 s apart) and none after T2;
+- the three `=1` times are within the spread of the three `=0` times (no `=1` run longer than
+  the longest `=0` run plus 15 s), and the OOC counters show no extra on-time. Otherwise set
+  `awake_reporting=0` and report the six rows.
+
+Afterwards, one observation run (not timed, `awake_reporting=1`): before step 3 start the
+recorder on the M.I.B. SD card, `/mnt/ota/app/hamib/hamib record &` (it fsyncs every 2 s, so
+the lines before the power-down survive; it ignores the end of the SSH session and ends with
+the power-down; the files hold the VIN, keep them private). After the wake-up,
+`grep -e updatePowerManagementState -e updateClampSignal
+/fs/sda0/hamib_rec/T*.TXT` gives the power state sequence with the uptime of each line, and
+`RECSTAT.TXT` the uptime of the last line before the power-down: which `POWERSTATE_*` values
+arrive before the unit goes down, and how early, decides whether the `"awake": false` push can
+reach Home Assistant in time (hamib's own log is in `/tmp`, lost with the power-down).
 
 ## Data use
 
@@ -201,7 +298,11 @@ Measured on the host and estimated for LTE:
   with the schema, typically 150–300 bytes for updates);
 - while driving that is one small request every few seconds (when values change) to every
   60 s (heartbeat): typically well under 1 MB per hour, a few MB at most when many values change
-  all the time; **nothing while parked**;
+  all the time;
+- with the ignition off: nothing with `awake_reporting=0`; with awake reporting, while the MMI
+  runs, a TLS handshake plus a small push per change (at most one every 10 s) or heartbeat
+  (every 120 s): about 150–250 KB per hour of awake MMI when nothing changes, and nothing
+  once the unit is off;
 - the control socket: one more TLS handshake per drive (4–7 KB), then a ping and its pong
   every 45 s, about 220 bytes on the wire each time: about 18 KB per hour of driving. A poke
   costs about 150 bytes plus the push it triggers.

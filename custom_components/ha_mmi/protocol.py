@@ -189,6 +189,10 @@ class Push:
     ack: list[str]
     results: dict[str, CommandResult]
     warnings: list[str] = field(default_factory=list)
+    # Awake reporting (hamib 0.3.9): True = the MMI runs with the ignition off and the car
+    # keeps reporting; False = no more reports follow; None = not sent (ignition on or
+    # unknown, awake reporting off, older daemons).
+    awake: bool | None = None
 
 
 def _opt_str(value: Any, max_len: int) -> str | None:
@@ -282,6 +286,12 @@ def parse_push(obj: Any) -> Push:
     if ignition is not None and not isinstance(ignition, bool):
         raise PayloadError("invalid_field", "ignition must be a boolean")
 
+    # Optional and informational: a bad value is dropped, the push still counts.
+    awake = obj.get("awake")
+    if awake is not None and not isinstance(awake, bool):
+        warnings.append("awake must be a boolean")
+        awake = None
+
     schema: list[SchemaItem] | None = None
     raw_schema = obj.get("schema")
     if raw_schema is not None:
@@ -371,7 +381,20 @@ def parse_push(obj: Any) -> Push:
         ack=ack,
         results=results,
         warnings=warnings,
+        awake=awake,
     )
+
+
+def push_says_awake(push: Push) -> bool:
+    """Do more reports follow this push (the MMI is up and the car keeps pushing)?
+
+    An explicit "awake" decides. Without it (the ignition on or unknown, awake reporting
+    off, daemons before 0.3.9) every push but "ignition_off" means yes: after the
+    ignition-off push such a car stays silent until the ignition is on again.
+    """
+    if push.awake is not None:
+        return push.awake
+    return push.event != "ignition_off"
 
 
 def is_stale(

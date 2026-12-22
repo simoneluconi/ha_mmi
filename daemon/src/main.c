@@ -133,6 +133,19 @@ struct app {
     int extra_why, extra_code; /* last XW_* outcome (not XW_PAUSED), logged on change */
     int engine_why;            /* last EW_* applied (engine_running), logged on change */
 
+    /* awake reporting: pushes while the MMI runs with the ignition off (parked) */
+    int awake_on;              /* active now (see awake_block) */
+    int64_t awake_since;       /* first active in this ignition-off period (awake_max_s), 0 = not yet */
+    int awake_capped;          /* awake_max_s reached: no more until the ignition is on */
+    int awake_announced;       /* the last accepted push said "awake": true */
+    int sleep_push_due;        /* send one "awake": false push */
+    int awake_push;            /* the push in flight is an awake push: a shutdown signal aborts it */
+    int awake_aborted;         /* ... and one did */
+    int pwr_sid;               /* sensor index of mmi_power_state, -1 = none in the map */
+    unsigned pwr_seen;         /* its seen counter when last checked (values of this run only) */
+    int pwr_stop;              /* the last power state of this run says the MMI goes down */
+    char pwr_last[32];         /* the last value logged */
+
     char body[BODY_MAX];
     char resp[RESP_MAX];
 };
@@ -196,6 +209,87 @@ static const char *control_status(const struct app *a)
     return control_state(a->ctl) == CTL_UP ? "up" : "down";
 }
 
+/* ---------------- awake reporting ---------------- */
+
+/* Why awake reporting is not active now (AW_ACTIVE = it is). It runs only after a definite
+ * ignition off and its final push (parked), with enabled=1 and awake_reporting=1, while the DSI
+ * stream is connected (the HMI runs), while the last power state seen in this run does not say
+ * that the MMI goes down, and for at most awake_max_s per ignition-off period. */
+enum { AW_ACTIVE, AW_NOT_PARKED, AW_DISABLED, AW_SETTING, AW_STREAM, AW_POWER, AW_LIMIT };
+static const char *const k_awake_why[] = {
+    "active", "ignition not off, or not parked", "disabled (enabled=0)", "awake_reporting=0",
+    "DSI stream closed (the HMI is not running)", "the MMI power state says it goes down",
+    "awake_max_s reached"};
+
+static int awake_block(const struct app *a)
+{
+    if (!a->parked || a->final_pending || a->car.ignition != 0)
+        return AW_NOT_PARKED;
+    if (!a->set.enabled)
+        return AW_DISABLED;
+    if (!a->set.awake_reporting)
+        return AW_SETTING;
+    if (a->dsi_fd < 0)
+        return AW_STREAM;
+    if (a->pwr_stop)
+        return AW_POWER;
+    if (a->awake_capped)
+        return AW_LIMIT;
+    return AW_ACTIVE;
+}
+
+/* Awake state for the status file: on, stopped (ignition off, awake_reporting=1, but blocked:
+ * stream closed, power state, awake_max_s), off (not in that mode). */
+static const char *awake_status(const struct app *a)
+{
+    int b;
+    if (a->awake_on)
+        return "on";
+    b = awake_block(a);
+    return b == AW_STREAM || b == AW_POWER || b == AW_LIMIT ? "stopped" : "off";
+}
+
+/* Called at every loop round: start/stop awake reporting, the awake_max_s cap, and the one
+ * "going to sleep" push when Home Assistant was told that reports follow. */
+static void awake_update(struct app *a, int64_t now)
+{
+    int b = awake_block(a), on;
+    if (b == AW_ACTIVE && a->awake_since &&
+        now - a->awake_since >= (int64_t)a->conf.awake_max_s * 1000) {
+        a->awake_capped = 1;
+        b = AW_LIMIT;
+    }
+    on = b == AW_ACTIVE;
+    /* Home Assistant expects more reports: tell it that none follow (not when disabled, and
+     * not after the stream closed: the HMI is gone, the unit may be shutting down) */
+    if (!on && a->awake_announced && (b == AW_SETTING || b == AW_POWER || b == AW_LIMIT))
+        a->sleep_push_due = 1;
+    if (on == a->awake_on)
+        return;
+    a->awake_on = on;
+    a->status_dirty = 1;
+    if (on) {
+        if (!a->awake_since)
+            a->awake_since = now;
+        LOGI("awake reporting: the MMI runs with the ignition off; pushes on change at least %d s "
+             "apart, a heartbeat every %d s, at most %d s in all; no control socket, no tunnel",
+             a->conf.awake_min_gap_s, a->conf.awake_heartbeat_s, a->conf.awake_max_s);
+    } else {
+        LOGI("awake reporting stopped: %s", k_awake_why[b]);
+    }
+}
+
+/* A shutdown signal (stream closed, power state): an awake push in flight is cut short. */
+static void awake_abort_push(struct app *a, const char *why)
+{
+    if (!a->awake_push || !a->cur_deadline)
+        return;
+    *a->cur_deadline = now_ms();
+    a->awake_aborted = 1;
+    a->awake_announced = 0; /* and no "going to sleep" push after it */
+    LOGI("awake reporting: %s: push in flight aborted", why);
+}
+
 static void set_state(struct app *a, int st, const char *err)
 {
     if (a->state != st)
@@ -222,14 +316,14 @@ static void status_write(struct app *a, int force)
                  "version=%s\nenabled=%d\nsend_location=%d\nshow_popups=%d\ninterval_s=%d\n"
                  "parked=%d\ndsi_connected=%d\nboot=%u\nseq=%u\nuptime=%u\ntunnel=%s\n"
                  "tunnel_allowed=%d\nignition_known=%d\nconnection=%s\nlocation=%s\nextra=%s\n"
-                 "control=%s\n",
+                 "control=%s\nawake_reporting=%d\nawake=%s\n",
                  k_state[a->state], a->last_ok_s, a->last_error, a->car.nres,
                  a->car.ignition == 1, HAMIB_VERSION, a->set.enabled, a->set.send_location,
                  a->set.show_popups, effective_interval(a), a->parked, a->dsi_fd >= 0,
                  a->car.boot, a->car.seq, uptime_s(),
                  a->tun_connecting ? "connecting" : tunnel_state_name(a->tun), a->set.tunnel_allowed,
                  a->car.ignition >= 0, a->conn ? "kept" : "none", location_state(a), extra_state(a),
-                 control_status(a));
+                 control_status(a), a->set.awake_reporting, awake_status(a));
     if (n > 0 && write_file_atomic(a->conf.status_path, buf, (size_t)n) == 0) {
         a->status_dirty = 0;
         a->status_written = now;
@@ -351,6 +445,9 @@ static void on_ignition(struct app *a, int prev)
             a->final_pending = 0;
         }
         a->ign_on_pending = 1;
+        a->awake_since = 0; /* the next ignition-off period has its own awake_max_s */
+        a->awake_capped = 0;
+        a->sleep_push_due = 0;
         a->loc_clock = now; /* staleness counts ignition-on time only */
         a->hold_until = now + (int64_t)a->conf.first_push_delay_s * 1000;
         if (a->state != ST_AUTH) { /* a new drive: forget network backoff, keep the 401 pause */
@@ -358,6 +455,31 @@ static void on_ignition(struct app *a, int prev)
             a->net_backoff_s = 0;
         }
     }
+}
+
+/* The stream delivered mmi_power_state (changed or not). Every change is logged (the power
+ * sequence around a shutdown is what the car test looks at). A value that says the MMI goes
+ * down stops awake reporting and aborts an awake push in flight; another value lets it run
+ * again; null (invalid) changes nothing. Values restored from state.dat never count. */
+static void power_state_seen(struct app *a)
+{
+    const struct value *v = &a->car.st[a->pwr_sid].v;
+    const char *name = v->t == JT_STR || v->t == JT_NUM ? v->s : "null";
+    int stop = a->pwr_stop;
+    a->pwr_seen = a->car.st[a->pwr_sid].seen;
+    if (v->t == JT_STR || v->t == JT_NUM)
+        stop = v->t == JT_STR && car_power_state_stops(v->s);
+    if (strcmp(name, a->pwr_last) != 0) { /* each listener gets the update: log a change once */
+        LOGI("MMI power state %s (ignition %d)%s", name, a->car.ignition,
+             stop ? ": the MMI goes down" : "");
+        scopy(a->pwr_last, sizeof a->pwr_last, name, (size_t)-1);
+    }
+    if (stop == a->pwr_stop)
+        return;
+    a->pwr_stop = stop;
+    a->status_dirty = 1;
+    if (stop)
+        awake_abort_push(a, "the MMI power state says it goes down");
 }
 
 static void handle_line(struct app *a, const char *line, size_t len)
@@ -377,6 +499,8 @@ static void handle_line(struct app *a, const char *line, size_t len)
         LOGI("ignition %d -> %d from: %.*s", prev, a->car.ignition, (int)(len > 200 ? 200 : len), line);
         on_ignition(a, prev);
     }
+    if (a->pwr_sid >= 0 && a->car.st[a->pwr_sid].seen != a->pwr_seen)
+        power_state_seen(a);
 }
 
 /* Read what is available (bounded per call), split into lines. */
@@ -389,6 +513,7 @@ static void dsi_read(struct app *a)
         if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
             LOGW("DSI stream closed");
             dsi_close(a);
+            awake_abort_push(a, "DSI stream closed");
             a->dsi_backoff_s = 0;
             dsi_schedule_retry(a);
             return;
@@ -562,7 +687,9 @@ static void extra_file_check(struct app *a)
 
 enum { PUSH_OK = 0, PUSH_AUTH = 1, PUSH_HTTP = 2, PUSH_NET = 3, PUSH_BUILD = 4 };
 
-static int do_push(struct app *a, const char *event, int full, int64_t *deadline)
+/* awake = CAR_AWAKE_*: the body's "awake" key (none with the ignition on and with
+ * awake_reporting=0). Pushes while parked (awake reporting) are cut short by a shutdown signal. */
+static int do_push(struct app *a, const char *event, int full, int64_t *deadline, int awake)
 {
     static struct push_snap snap;
     char head[1024];
@@ -574,10 +701,13 @@ static int do_push(struct app *a, const char *event, int full, int64_t *deadline
     /* ignition_unknown=infer: report "on" while the stream is alive and the sensor unseen */
     a->car.ignition_assume_on = a->conf.ignition_infer && a->last_line_ms &&
                                 t0 - a->last_line_ms < 60000;
-    /* keep the connection only while driving; the ignition-off push always closes it */
+    /* keep the connection only while driving; the ignition-off push always closes it, and so
+     * does every push with the ignition off (awake reporting: one connection per push) */
     keep = a->conf.keepalive && a->car.ignition != 0 && strcmp(event, "ignition_off") != 0;
+    a->car.awake_field = awake;
     len = car_build_push(&a->car, event, full, a->set.send_location, uptime_s(), a->body,
                          sizeof a->body, &snap);
+    a->car.awake_field = CAR_AWAKE_NONE;
     if (len < 0) {
         LOGE("push body larger than %d bytes", BODY_MAX);
         set_state(a, ST_ERROR, "push body too large");
@@ -588,6 +718,7 @@ static int do_push(struct app *a, const char *event, int full, int64_t *deadline
         car_push_ok(&a->car, &snap);
         set_state(a, ST_OK, "");
         a->last_ok_s = uptime_s();
+        a->awake_announced = awake == CAR_AWAKE_TRUE;
         return PUSH_OK;
     }
     hlen = http_request_head(head, sizeof head, a->conf.host, a->conf.port, a->conf.path,
@@ -595,9 +726,12 @@ static int do_push(struct app *a, const char *event, int full, int64_t *deadline
     if (hlen < 0)
         return PUSH_BUILD;
     a->cur_deadline = deadline;
+    a->awake_push = a->parked && awake != CAR_AWAKE_NONE; /* not the final push */
+    a->awake_aborted = 0;
     rc = net_request(a->net, &a->conn, keep, head, (size_t)hlen, a->body, (size_t)len, deadline,
                      a->resp, sizeof a->resp, &r);
     a->cur_deadline = NULL;
+    a->awake_push = 0;
     a->conn_last_use = now_ms();
     if (!a->conn != !reused)
         a->status_dirty = 1;
@@ -627,6 +761,7 @@ static int do_push(struct app *a, const char *event, int full, int64_t *deadline
         return PUSH_HTTP;
     }
     car_push_ok(&a->car, &snap);
+    a->awake_announced = awake == CAR_AWAKE_TRUE && !a->awake_aborted;
     n = car_handle_response(&a->car, a->resp + r.body_off, r.body_len, uptime_s());
     if (n < 0)
         LOGW("push %s: response is not valid JSON", event);
@@ -769,7 +904,7 @@ static void reboot_step(struct app *a)
         dl = now + (int64_t)a->conf.net_timeout_s * 1000;
         if (dl > a->reboot_deadline)
             dl = a->reboot_deadline;
-        rc = do_push(a, "update", 0, &dl);
+        rc = do_push(a, "update", 0, &dl, CAR_AWAKE_NONE);
         a->last_push_try = now;
         if (rc == PUSH_OK || rc == PUSH_AUTH)
             after_push(a, rc); /* network failures: no backoff, this retry has its own pace */
@@ -1092,6 +1227,13 @@ static int setup_run(struct app *a, const char *cfg)
             a->extra.sid[i] = -1;
     }
     car_init(&a->car, &a->map);
+    {   /* the power state that tells awake reporting the MMI goes down */
+        int i;
+        a->pwr_sid = -1;
+        for (i = 0; i < a->map.n; i++)
+            if (strcmp(a->map.s[i].id, "mmi_power_state") == 0)
+                a->pwr_sid = i;
+    }
     a->car.cmd_hook = cmd_hook;
     a->car.cmd_ctx = a;
     scopy(a->car.car_id, sizeof a->car.car_id, a->conf.car_id, (size_t)-1);
@@ -1133,12 +1275,38 @@ static int setup_run(struct app *a, const char *cfg)
  * network/401 backoff. Never while parked.
  * A poke from Home Assistant (control socket) asks for a push at once: only CTL_POKE_GAP_MS
  * after the previous push start (not min_gap_ms), still after hold_until and any backoff.
- * Pokes that arrive before it starts are one push. */
+ * Pokes that arrive before it starts are one push.
+ * Parked with awake reporting active (the MMI runs with the ignition off): the same, with
+ * awake_min_gap_s instead of min_gap_ms and awake_heartbeat_s instead of heartbeat_s; no
+ * pokes (no control socket); the startup push (a boot with the ignition off) after
+ * first_push_delay_s. Parked otherwise: never. */
+static int64_t awake_push_time(struct app *a)
+{
+    int64_t t = NEVER, gate, hb;
+    if (!a->car.startup_done)
+        t = a->hold_until;
+    if (a->fast_due && a->fast_due < t)
+        t = a->fast_due;
+    if (a->next_push_at < t && car_has_changes(&a->car, a->set.send_location))
+        t = a->next_push_at;
+    hb = a->last_push_try + (int64_t)a->conf.awake_heartbeat_s * 1000;
+    if (hb < t)
+        t = hb;
+    gate = a->last_push_try + (int64_t)a->conf.awake_min_gap_s * 1000;
+    if (a->hold_until > gate)
+        gate = a->hold_until;
+    if (a->backoff_until > gate)
+        gate = a->backoff_until;
+    return t < gate ? gate : t;
+}
+
 static int64_t push_time(struct app *a)
 {
     int64_t t = NEVER, gate, poke = NEVER;
-    if (a->parked || a->final_pending) /* the final push has its own schedule */
+    if (a->final_pending) /* the final push has its own schedule */
         return NEVER;
+    if (a->parked)
+        return a->awake_on ? awake_push_time(a) : NEVER;
     if (a->reboot_pending) /* so has the push that delivers the reboot_mmi result */
         return NEVER;
     if (!a->car.startup_done || a->ign_on_pending)
@@ -1202,6 +1370,9 @@ static int run(struct app *a)
         LOGI("location: from %s (when send_location=1)", a->conf.location_path);
     if (a->conf.extra_path[0])
         LOGI("extra: AdBlue sensors from %s", a->conf.extra_path);
+    if (a->set.awake_reporting && a->pwr_sid < 0)
+        LOGW("awake reporting: the map has no mmi_power_state; only a closed DSI stream and "
+             "awake_max_s stop it");
 
     while (!g_stop) {
         int64_t now = now_ms(), wake;
@@ -1211,9 +1382,10 @@ static int run(struct app *a)
         if (now >= a->next_settings_check) {
             int was = a->set.enabled;
             if (settings_check(&a->set, a->conf.settings_path)) {
-                LOGI("settings: enabled=%d send_location=%d interval_s=%d show_popups=%d tunnel_allowed=%d",
+                LOGI("settings: enabled=%d send_location=%d interval_s=%d show_popups=%d tunnel_allowed=%d "
+                     "awake_reporting=%d",
                      a->set.enabled, a->set.send_location, a->set.interval_s, a->set.show_popups,
-                     a->set.tunnel_allowed);
+                     a->set.tunnel_allowed, a->set.awake_reporting);
                 a->status_dirty = 1;
                 if (!a->set.enabled || !a->set.tunnel_allowed)
                     tunnel_close(a->tun, "disabled by settings", TUN_CLOSE_DISABLED);
@@ -1237,6 +1409,7 @@ static int run(struct app *a)
 
         if (!a->set.enabled) {
             set_state(a, ST_DISABLED, "disabled by settings");
+            awake_update(a, now); /* stopped (no push: disabled means no network) */
             status_write(a, 0);
             poll(NULL, 0, 1000);
             continue;
@@ -1293,7 +1466,10 @@ static int run(struct app *a)
                     extra_file_check(a);
                 }
                 a->final_attempts++;
-                rc = do_push(a, "ignition_off", 1, &dl);
+                /* "awake": true when awake reporting will follow (else no key: the old body) */
+                rc = do_push(a, "ignition_off", 1, &dl,
+                             a->set.awake_reporting && !a->pwr_stop && a->dsi_fd >= 0
+                                 ? CAR_AWAKE_TRUE : CAR_AWAKE_NONE);
             } else
                 LOGW("ignition-off window passed before the final push could start");
             if (rc == PUSH_NET && a->last_net_rc != NET_ERR_TLS && a->last_net_rc != NET_ERR_PIN &&
@@ -1328,22 +1504,48 @@ static int run(struct app *a)
             tunnel_requests(a); /* refuses any tunnel_open: ignition is off */
             a->last_push_try = now;
             save_state(a);
-            LOGI("parked: no network activity until ignition on");
+            if (a->set.awake_reporting)
+                LOGI("parked: no control socket and no tunnel until ignition on; awake reporting "
+                     "while the MMI runs");
+            else
+                LOGI("parked: no network activity until ignition on");
             a->status_dirty = 1;
             status_write(a, 1);
             continue;
         }
 
+        awake_update(a, now);
+        if (a->sleep_push_due) {
+            /* one "awake": false push: no more reports follow. Only when pushes work (no DNS
+             * or connect waits on a network that is down), one attempt, 3 s at most. */
+            int64_t dl = now + 3000;
+            a->sleep_push_due = 0;
+            a->awake_announced = 0;
+            if (a->parked && a->state == ST_OK && now >= a->backoff_until && a->car.startup_done) {
+                int rc;
+                LOGI("awake reporting: telling Home Assistant that no more reports follow");
+                rc = do_push(a, "update", 0, &dl, CAR_AWAKE_FALSE);
+                if (rc != PUSH_OK)
+                    after_push(a, rc);
+                a->last_push_try = now;
+                a->fast_due = 0;
+                continue;
+            }
+        }
+
         if (now >= push_time(a)) {
+            /* parked: awake reporting (push_time is NEVER otherwise) */
+            int awake = a->parked;
             const char *ev = !a->car.startup_done ? "startup"
+                             : awake               ? "update"
                              : a->ign_on_pending  ? "ignition_on"
                                                   : "update";
-            int64_t dl = now + (int64_t)a->conf.net_timeout_s * 1000;
+            int64_t dl = now + (int64_t)(awake && a->conf.net_timeout_s > 10 ? 10 : a->conf.net_timeout_s) * 1000;
             int poked = a->poke_pending, rc;
             a->poke_pending = 0; /* every response carries all pending commands */
             if (poked)
                 LOGD("push for a poke");
-            rc = do_push(a, ev, !a->car.startup_done, &dl);
+            rc = do_push(a, ev, !a->car.startup_done, &dl, awake ? CAR_AWAKE_TRUE : CAR_AWAKE_NONE);
             after_push(a, rc);
             if (rc == PUSH_OK)
                 a->ign_on_pending = 0;

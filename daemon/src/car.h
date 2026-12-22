@@ -23,6 +23,8 @@ struct sstate {
     struct value v;
     unsigned ver;            /* bumps on every change */
     unsigned sent_ver;       /* ver last delivered to HA */
+    unsigned seen;           /* bumps on every value applied in this run, changed or not (not
+                                persisted: tells values of this run from restored ones) */
     /* hold:<ms> debounce */
     int64_t last_active_ms;  /* last time a non-rest value was seen */
     int has_held;            /* a rest value waits until held_until */
@@ -59,6 +61,7 @@ struct car {
     struct car_loc loc;     /* location file (not persisted: the file outlives a daemon restart) */
     int ignition;           /* -1 unknown, 0 off, 1 on */
     int ignition_assume_on; /* report "ignition": true while unknown (ignition_unknown=infer) */
+    int awake_field;        /* the next body's "awake": CAR_AWAKE_* (none = no key at all) */
     int64_t now_ms;         /* clock for hold:<ms>, set by the caller (monotonic ms) */
     unsigned boot;
     unsigned seq;
@@ -89,6 +92,15 @@ struct push_snap {
 };
 
 enum { CAR_CHANGED = 1, CAR_IGNITION = 2, CAR_FAST = 4 /* a change of a non-@slow sensor */ };
+
+/* "awake" in the push body: left out (every push with the ignition on or unknown, and every
+ * push with awake_reporting=0), true (the car keeps reporting while the MMI runs with the
+ * ignition off), false (it stops reporting now). */
+enum { CAR_AWAKE_NONE = 0, CAR_AWAKE_TRUE = 1, CAR_AWAKE_FALSE = 2 };
+
+/* Does this mmi_power_state value (the map's POWERSTATE_* enum target) say that the MMI goes
+ * down? off, critical_temperature, standby_power_save. Awake reporting stops on it. */
+int car_power_state_stops(const char *state);
 
 void car_init(struct car *c, const struct map *m);
 /* Parse and apply one raw line (without CR/LF). Returns CAR_* flags. */

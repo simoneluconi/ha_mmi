@@ -6,6 +6,45 @@ versions of its three parts: the daemon `hamib`, the Home Assistant integration 
 
 ## Unreleased
 
+- **Awake reporting** (hamib 0.3.9, ha_mmi 0.2.5; HMI module unchanged): the MMI also runs with
+  the ignition off (1–3 minutes after a drive, after an unlock or a door opening, when switched
+  on with its power button), and hamib now keeps reporting then instead of staying silent after
+  the `ignition_off` push. New setting `awake_reporting` in settings.conf (default 1; the key
+  only, no checkbox on the HMI page yet). While the MMI runs parked: pushes on change,
+  coalesced, at least `awake_min_gap_s` (10 s) apart, a heartbeat every `awake_heartbeat_s`
+  (120 s), at most `awake_max_s` (30 min) per ignition-off period; each push on its own
+  connection (`Connection: close`, 10 s deadline); `"ignition": false` and the new optional
+  key `"awake": true`. Never with the ignition off: the control socket, the tunnel, a reboot.
+  An MMI that boots with the ignition off (after an unlock) now sends its `startup` push.
+  Stop signals: the DSI stream closes (the HMI is gone; an awake push in flight is aborted,
+  nothing more is sent), the map's `mmi_power_state` becomes `off`, `critical_temperature` or
+  `standby_power_save` (a push in flight is aborted; else one `"awake": false` push, one
+  attempt, 3 s), `awake_max_s` and `awake_reporting=0` (one `"awake": false` push), `enabled=0`.
+  hamib still makes no power request, reads nothing under `/dev/ooc` and runs no `sloginfo`.
+  Every power state change is logged. `awake_reporting=0` is the behaviour of 0.3.8 (no
+  `awake` key, silence while parked). Status file: `awake_reporting=0|1`,
+  `awake=off|on|stopped`. The `ignition_off` push carries `"awake": true` when reports follow.
+  See [daemon/README.md](daemon/README.md#awake-reporting) and the car test that has to show
+  that the shutdown is not delayed:
+  [HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md#car-test-awake-reporting-must-not-delay-the-shutdown).
+  - ha_mmi: `binary_sensor.<car>_mmi_awake` ("MMI awake", it: "MMI sveglia", diagnostic,
+    "Awake" / "Asleep"): on while the last push says more reports follow (the `awake` key, or
+    any event but `ignition_off` without it) and is at most 3 minutes old; attributes
+    `ignition_off_reports` and `until`; stored across restarts. A non-boolean `awake` is
+    ignored with a warning.
+  - HMI module: unchanged (0.9). Its GPS, extra and engine subscriptions stay paused with the
+    ignition off: with the car standing still the position and the AdBlue values do not
+    change (the daemon keeps the last ones), the engine is off, and a new DSI subscription
+    with the ignition off could make the HMI's services ask the car for data. The page still
+    shows "parked" while the daemon reports with the ignition off.
+  - hamib tests: unit tests of the new keys, the bodies with and without `awake`, the power
+    states that stop it, the per-sensor `seen` counter (832 checks); e2e scenarios `awake`
+    (boot with the ignition off, a drive, the same drive with `awake_reporting=0`) and
+    `awake_stop` (a push in flight aborted by the power state, `awake_max_s`); every older
+    scenario runs with `awake_reporting=0`, so the suite also checks the 0.3.8 behaviour
+    (435 checks).
+  - ha_mmi tests: `tests/test_awake.py` and the `awake` parse rules in
+    `tests_standalone/test_protocol.py`.
 - **Notify entity** (ha_mmi 0.2.4): one `notify` entity per car, "Message" (it: "Messaggio"),
   e.g. `notify.audi_a4_message`, so the car is a target of Home Assistant's
   `notify.send_message` action and of the UI's notify actions. It queues the same `message`

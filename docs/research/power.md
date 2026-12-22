@@ -25,10 +25,14 @@ Confidence tags: **verified on car**, **from firmware**, **inferred**.
 clamp or "power down delay" holds, no writes to `/dev/ooc/*`. The one exception is the reboot that
 Home Assistant's "Reboot MMI" button asks for, with the ignition on (see
 [Rebooting the head unit](#rebooting-the-head-unit)). It is a plain process that QNX kills
-when the unit shuts down. At ignition off it sends one final push within at most 10 s and then
-stops all network activity until the ignition is on again. A push cut short by the shutdown is
-resent at the next start. Whatever the head unit does after ignition off, it would do the same
-without `hamib`. (Design rule; details in the daemon's README.)
+when the unit shuts down. At ignition off it sends one final push within at most 10 s. After
+that, with `awake_reporting=0` it stops all network activity until the ignition is on again;
+with `awake_reporting=1` (the default since 0.3.9) it keeps sending small pushes while the MMI
+runs (at least 10 s apart, a heartbeat every 120 s, at most 30 minutes) and stops when the DSI
+stream closes or the MMI power state says the unit goes down. A push cut short by the shutdown
+is resent at the next start. Whatever the head unit does after ignition off, it would do the
+same without `hamib`. (Design rule; details in the daemon's README, the car test that checks
+it in [HOW_IT_WORKS.md](../HOW_IT_WORKS.md#car-test-awake-reporting-must-not-delay-the-shutdown).)
 
 ## How long the unit stays on
 
@@ -49,9 +53,10 @@ system log):
 - The tracer stream simply stops when the MMI shuts down. A reader should treat a closed socket or a
   long silence as "car asleep" and keep the last values, not publish them as unavailable.
 
-Consequence: **no data while the car is parked**. The last state reaches Home Assistant with the
-ignition-off push. The "parked" values in HA are the last snapshot; `sensor.<car>_last_seen` shows
-when it was taken.
+Consequence: **no data while the car is parked and the MMI is off**. The last state reaches Home
+Assistant with the ignition-off push, or, with awake reporting, with the last push before the
+MMI goes down. The "parked" values in HA are the last snapshot; `sensor.<car>_last_seen` shows
+when it was taken, `binary_sensor.<car>_mmi_awake` whether reports are still coming.
 
 ### What the unit logs about power
 
@@ -63,6 +68,15 @@ when it was taken.
 - At start: `Startup mode: 1` (= normal) and `IOC shutdown request: SHUTDOWN_REQUEST_NONE`.
 - In `sloginfo` output the second numeric column (`10002`, `10119`) is the message's "major" code,
   not a process id. **inferred** from the standard `sloginfo` format.
+- The on/off controller keeps "ON time", "Standby time" and "Car time" counters in
+  `/mnt/ota/system/logs/ooc_power*` (plain files, read with `cat`). **from firmware** (the
+  strings in `libooc_fw.so`); their exact format is still to be seen on the car. The car test of
+  awake reporting compares them before and after each run.
+- In the DSITracer stream, `updatePowerManagementState` gives `POWERSTATE_*` (see
+  [dsi_fields.md](dsi_fields.md#powermanagementstate)): `on` with the ignition, `standby` after
+  ignition off. **verified on car**. Which values (if any) arrive right before the unit powers
+  down is not known yet; awake reporting stops on `off`, `critical_temperature` and
+  `standby_power_save`, and on a closed stream. **inferred**
 
 ## Rebooting the head unit
 

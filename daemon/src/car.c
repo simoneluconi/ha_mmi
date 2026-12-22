@@ -16,6 +16,12 @@ void car_init(struct car *c, const struct map *m)
     c->messages_keep = 50;
 }
 
+int car_power_state_stops(const char *state)
+{
+    return strcmp(state, "off") == 0 || strcmp(state, "critical_temperature") == 0 ||
+           strcmp(state, "standby_power_save") == 0;
+}
+
 /* the "rest" value of a hold:<ms> sensor: 0, off, false */
 static int is_rest(const struct value *v)
 {
@@ -83,6 +89,7 @@ static int apply_value(struct car *c, int sid, const struct value *v)
     const struct sensor_meta *meta = &c->map->s[sid];
     struct sstate *s = &c->st[sid];
     int flags = 0;
+    s->seen++;
     if (v->t != s->v.t || strcmp(v->s, s->v.s) != 0) {
         s->v = *v;
         s->ver++;
@@ -358,6 +365,8 @@ int car_build_push(struct car *c, const char *event, int full, int send_location
     /* unknown ignition (sensor not seen yet) is null, never false; optionally assumed on */
     jw_kv_raw(&w, "ignition", c->ignition < 0 ? (c->ignition_assume_on ? "true" : "null")
                                                : c->ignition ? "true" : "false");
+    if (c->awake_field == CAR_AWAKE_TRUE || c->awake_field == CAR_AWAKE_FALSE)
+        jw_kv_raw(&w, "awake", c->awake_field == CAR_AWAKE_TRUE ? "true" : "false");
     if (snap->startup)
         write_schema(&w, m);
 

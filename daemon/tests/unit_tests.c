@@ -393,6 +393,47 @@ static void test_push(void)
     car_push_ok(c, snap);
     CHECK(!car_has_changes(c, 1));
 
+    /* "awake": no key by default (car_init), true / false right after "ignition" */
+    CHECK(c->awake_field == CAR_AWAKE_NONE);
+    CHECK(strstr(buf, "awake") == NULL);
+    feed(c, "1#x.K#updateB#1|boolean:0|int:1");
+    CHECK(c->ignition == 0);
+    c->awake_field = CAR_AWAKE_TRUE;
+    n = car_build_push(c, "update", 0, 0, 52, buf, sizeof buf, snap);
+    CHECK_STR(buf, "{\"v\":1,\"car_id\":\"a4b9\",\"seq\":5,\"boot\":7,\"uptime_s\":52,\"event\":\"update\","
+                   "\"ignition\":false,\"awake\":true,\"sensors\":{}}");
+    c->awake_field = CAR_AWAKE_FALSE;
+    n = car_build_push(c, "update", 0, 0, 53, buf, sizeof buf, snap);
+    CHECK_STR(buf, "{\"v\":1,\"car_id\":\"a4b9\",\"seq\":6,\"boot\":7,\"uptime_s\":53,\"event\":\"update\","
+                   "\"ignition\":false,\"awake\":false,\"sensors\":{}}");
+    c->awake_field = CAR_AWAKE_NONE; /* awake_reporting=0: the body of 0.3.8 */
+    n = car_build_push(c, "ignition_off", 1, 0, 54, buf, sizeof buf, snap);
+    CHECK_STR(buf, "{\"v\":1,\"car_id\":\"a4b9\",\"seq\":7,\"boot\":7,\"uptime_s\":54,\"event\":\"ignition_off\","
+                   "\"ignition\":false,\"sensors\":{\"fuel\":54,\"mode\":\"sport\"}}");
+    car_push_ok(c, snap);
+    feed(c, "1#x.K#updateB#1|boolean:1|int:1");
+    CHECK(c->ignition == 1);
+
+    /* the power states that stop awake reporting (map enum targets of POWERSTATE_*) */
+    CHECK(car_power_state_stops("off") && car_power_state_stops("critical_temperature") &&
+          car_power_state_stops("standby_power_save"));
+    CHECK(!car_power_state_stops("on") && !car_power_state_stops("standby") &&
+          !car_power_state_stops("on_delay") && !car_power_state_stops("on_tel") &&
+          !car_power_state_stops("standby_restricted") && !car_power_state_stops("") &&
+          !car_power_state_stops("Off"));
+    { /* "seen" bumps on every value of this run, changed or not; ver only on a change */
+        int fid = 0;
+        unsigned seen = c->st[fid].seen, ver = c->st[fid].ver;
+        feed(c, "1#x.K#updateA#1|int:54|int:1");
+        CHECK(c->st[fid].seen == seen + 1 && c->st[fid].ver == ver);
+        feed(c, "1#x.K#updateA#1|int:53|int:1");
+        CHECK(c->st[fid].seen == seen + 2 && c->st[fid].ver == ver + 1);
+        feed(c, "1#x.K#updateA#1|int:54|int:1");
+        car_build_push(c, "update", 0, 0, 55, buf, sizeof buf, snap);
+        car_push_ok(c, snap);
+        CHECK(!car_has_changes(c, 1));
+    }
+
     /* response with commands */
     {
         const char *resp = "{\"ok\":true,\"interval_s\":5,\"commands\":["
@@ -1308,6 +1349,16 @@ static void test_conf(void)
     CHECK(conf_set(c, "control_ping_s", "20", err, sizeof err) == 0 && c->control_ping_s == 20);
     CHECK(conf_set(c, "control", "2", err, sizeof err) == -1);
     CHECK(conf_set(c, "control", "0", err, sizeof err) == 0 && c->control == 0);
+    /* awake reporting timers */
+    CHECK(c->awake_min_gap_s == 10 && c->awake_heartbeat_s == 120 && c->awake_max_s == 1800);
+    CHECK(conf_set(c, "awake_min_gap_s", "0", err, sizeof err) == -1);
+    CHECK(conf_set(c, "awake_min_gap_s", "301", err, sizeof err) == -1);
+    CHECK(conf_set(c, "awake_min_gap_s", "2", err, sizeof err) == 0 && c->awake_min_gap_s == 2);
+    CHECK(conf_set(c, "awake_heartbeat_s", "1", err, sizeof err) == -1);
+    CHECK(conf_set(c, "awake_heartbeat_s", "60", err, sizeof err) == 0 && c->awake_heartbeat_s == 60);
+    CHECK(conf_set(c, "awake_max_s", "9", err, sizeof err) == -1);
+    CHECK(conf_set(c, "awake_max_s", "86401", err, sizeof err) == -1);
+    CHECK(conf_set(c, "awake_max_s", "600", err, sizeof err) == 0 && c->awake_max_s == 600);
     free(c);
     c = malloc(sizeof *c); /* explicit paths are kept */
     conf_defaults(c);
@@ -1320,9 +1371,14 @@ static void test_conf(void)
     free(c);
 
     settings_defaults(&s);
-    CHECK(s.enabled && s.send_location && s.tunnel_allowed && s.interval_s == 0);
+    CHECK(s.enabled && s.send_location && s.tunnel_allowed && s.interval_s == 0 && s.awake_reporting);
     settings_parse(&s, "enabled=0\n# x\nsend_location = 0\ninterval_s=5\nshow_popups=0\ntunnel_allowed=0\n");
     CHECK(!s.enabled && !s.send_location && s.interval_s == 10 && !s.show_popups && !s.tunnel_allowed);
+    CHECK(s.awake_reporting); /* missing key: default 1 */
+    settings_parse(&s, "awake_reporting=0\n");
+    CHECK(!s.awake_reporting && s.enabled && s.tunnel_allowed);
+    settings_parse(&s, "awake_reporting = 1\n");
+    CHECK(s.awake_reporting);
 
     fd = mkstemp(sp);
     if (write(fd, "# hmi\nsend_location=0\nenabled=1\n", 32) != 32)
@@ -1340,8 +1396,10 @@ static void test_conf(void)
     }
     CHECK(settings_write_key(sp, "tunnel_allowed", "0") == 0);
     CHECK(settings_check(&s, sp) == 1 && !s.tunnel_allowed);
+    CHECK(settings_write_key(sp, "awake_reporting", "0") == 0);
+    CHECK(settings_check(&s, sp) == 1 && !s.awake_reporting && !s.tunnel_allowed && !s.enabled);
     unlink(sp);
-    CHECK(settings_check(&s, sp) == 1 && s.enabled && s.tunnel_allowed); /* vanished: defaults */
+    CHECK(settings_check(&s, sp) == 1 && s.enabled && s.tunnel_allowed && s.awake_reporting); /* vanished: defaults */
 }
 
 /* ------------------------------------------------------------------ websocket */

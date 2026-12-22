@@ -28,7 +28,7 @@ EXTRA_C = os.path.join(REPO, "daemon", "src", "extra.c")
 CONFIDENCE = {
     "ignition": ("verified", "Terminal 15 from ClampSignal (off 0:0:0:0, on 1:1:0:0). The daemon's power trigger. Shown as the built-in `binary_sensor.<car>_ignition`, no entity of its own."),
     "clamp_s": ("likely", "Terminal S (key present / comfort access), first ClampSignal field."),
-    "mmi_power_state": ("verified", "POWERSTATE_*: `on` with the ignition, `standby` after ignition off."),
+    "mmi_power_state": ("verified", "POWERSTATE_*: `on` with the ignition, `standby` after ignition off. hamib stops awake reporting on `off`, `critical_temperature` and `standby_power_save`."),
     "battery_energy_state": ("likely", "Battery energy management level, `BEMSTATE_*` enum (`bem_0`..`bem_4`, `bem_7`, `bem_21`). Rises before the \"battery low, system off\" popup; `bem_21` seen with the engine off."),
     "ignition_reason": ("verified", "Why the trip-computer view is unavailable: `kl15_off` = ignition off."),
     "active_key": ("likely", "Number of the recognised key (personalisation), 0 = none."),
@@ -172,7 +172,8 @@ def main() -> int:
         w(row(sl, lines))
     w("")
     w("Plus the entities the integration adds itself: `binary_sensor.<car>_ignition` (from the push's")
-    w("`ignition` field, the same signal as the map's `ignition`), `sensor.<car>_last_seen`,")
+    w("`ignition` field, the same signal as the map's `ignition`), `binary_sensor.<car>_mmi_awake`")
+    w("(the MMI is up and the car keeps reporting, also with the ignition off), `sensor.<car>_last_seen`,")
     w("`switch.<car>_ssh_tunnel`, `binary_sensor.<car>_tunnel`, and a `device_tracker` when a push")
     w("carries a location. Details: [HOME_ASSISTANT.md](HOME_ASSISTANT.md).")
     w("")

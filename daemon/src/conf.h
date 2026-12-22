@@ -54,6 +54,11 @@ struct conf {
     int ignition_infer;        /* ignition_unknown=infer: report true while unknown + stream active */
     int ignition_grace_ms;     /* a first "off" (or one right after connecting) must persist this long */
 
+    /* awake reporting: the MMI runs with the ignition off (settings.conf awake_reporting=1) */
+    int awake_min_gap_s;       /* minimum time between two push starts while awake */
+    int awake_heartbeat_s;     /* push without changes this often while awake */
+    int awake_max_s;           /* stop reporting after this long awake in one ignition-off period */
+
     /* files */
     char state_path[256];      /* "" = no persistence */
     int state_save_s;
@@ -86,7 +91,8 @@ struct settings {
     int interval_s;            /* 0 = not set (use server suggestion) */
     int show_popups;
     int tunnel_allowed;
-    time_t mtime;             /* change detection: mtime, size and inode (atomic */
+    int awake_reporting;       /* report while the MMI runs with the ignition off */
+    time_t mtime;            /* change detection: mtime, size and inode (atomic */
     long size;                 /* rename gives a new inode even within one second) */
     unsigned long ino;
     int exists;

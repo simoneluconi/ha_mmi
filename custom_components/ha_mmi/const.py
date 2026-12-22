@@ -76,6 +76,12 @@ MAX_TTL: Final = 7 * 24 * 3600
 # seconds (the daemon sends a heartbeat every 60 s while the ignition is on).
 REBOOT_ONLINE_WINDOW: Final = 180
 
+# binary_sensor.<car>_mmi_awake: on while the last push says more reports follow
+# and is at most this old (heartbeat 60 s with the ignition on, 120 s while the
+# car reports with the ignition off; the unit gives no warning when it powers
+# down).
+AWAKE_WINDOW: Final = 180
+
 # Dispatcher signals (formatted with the config entry id).
 SIGNAL_NEW_ENTITIES: Final = "ha_mmi_new_entities_{}"
 SIGNAL_REMOVED_ENTITIES: Final = "ha_mmi_removed_entities_{}"

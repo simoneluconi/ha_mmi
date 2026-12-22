@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict, deque
-from datetime import datetime
+from datetime import datetime, timedelta
 import logging
 from typing import Any
 
@@ -19,6 +19,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .const import (
+    AWAKE_WINDOW,
     CONF_CAR_ID,
     CONF_CAR_TOKEN,
     CONF_INTERVAL,
@@ -45,6 +46,7 @@ from .protocol import (
     Push,
     SchemaItem,
     is_stale,
+    push_says_awake,
 )
 from .control import CarControl
 from .tunnel import CarTunnel
@@ -56,6 +58,7 @@ KEY_LAST_SEEN = "__last_seen__"
 KEY_IGNITION = "__ignition__"
 KEY_LOCATION = "__location__"
 KEY_REBOOT = "__reboot__"
+KEY_AWAKE = "__awake__"
 
 # Outcome of the last "Reboot MMI" press (button attribute "result").
 REBOOT_PENDING = "pending"
@@ -100,6 +103,9 @@ class AudiCar:
         self.schema: dict[str, SchemaItem] = {}
         self.values: dict[str, Any] = {}
         self.ignition: bool | None = None
+        # Do more reports follow the last push (protocol.push_says_awake)? With
+        # last_seen it gives binary_sensor.<car>_mmi_awake.
+        self.awake: bool | None = None
         self.last_seen: datetime | None = None
         self.location: Location | None = None
         self.last_boot: int | None = None
@@ -228,6 +234,8 @@ class AudiCar:
             self.values = {k: v for k, v in values.items() if k in self.schema}
         ignition = data.get("ignition")
         self.ignition = ignition if isinstance(ignition, bool) else None
+        awake = data.get("awake")
+        self.awake = awake if isinstance(awake, bool) else None
         if isinstance(last_seen := data.get("last_seen"), str):
             self.last_seen = dt_util.parse_datetime(last_seen)
         if (location := data.get("location")) is not None:
@@ -246,6 +254,7 @@ class AudiCar:
             "schema": [item.as_dict() for item in self.schema.values()],
             "values": self.values,
             "ignition": self.ignition,
+            "awake": self.awake,
             "last_seen": self.last_seen.isoformat() if self.last_seen else None,
             "location": self.location.as_dict() if self.location else None,
             "boot": self.last_boot,
@@ -293,6 +302,25 @@ class AudiCar:
             return False
         now = now or dt_util.utcnow()
         return (now - self.last_seen).total_seconds() <= REBOOT_ONLINE_WINDOW
+
+    @callback
+    def awake_until(self) -> datetime | None:
+        """When mmi_awake turns off without a new push; None when it is off.
+
+        The car pushes at least every 60 s with the ignition on and every 120 s
+        while it reports with the ignition off; AWAKE_WINDOW (180 s) without a
+        push means it has gone to sleep (it gives no warning when the unit
+        powers down).
+        """
+        if not self.awake or self.last_seen is None:
+            return None
+        return self.last_seen + timedelta(seconds=AWAKE_WINDOW)
+
+    @callback
+    def is_awake(self, now: datetime | None = None) -> bool:
+        """Return True while the MMI is up and the car keeps reporting."""
+        until = self.awake_until()
+        return until is not None and (now or dt_util.utcnow()) < until
 
     @callback
     def async_request_reboot(self) -> dict[str, Any]:
@@ -481,15 +509,22 @@ class AudiCar:
                 # reopens it: end the request too.
                 self.tunnel.async_set_requested(False, "ignition_off")
 
+            awake = push_says_awake(push)
+            if awake != self.awake:
+                _LOGGER.debug("%s: awake %s -> %s (%s)", self.name, self.awake, awake, push.event)
+                self.awake = awake
+
             if push.location is not None:
                 if self.location is None:
                     new_items.append((KIND_DEVICE_TRACKER, KEY_LOCATION))
                 self.location = push.location
                 changed.add(KEY_LOCATION)
 
-        # Any authenticated, valid push proves the car is alive.
+        # Any authenticated, valid push proves the car is alive (and moves the
+        # end of the mmi_awake window).
         self.last_seen = now
         changed.add(KEY_LAST_SEEN)
+        changed.add(KEY_AWAKE)
 
         if self.queue.purge(now_ts):
             dirty = True
@@ -584,6 +619,8 @@ class AudiCar:
             "seq": self.last_seq,
             "uptime_s": self.uptime_s,
             "ignition": self.ignition,
+            "awake": self.awake,
+            "awake_now": self.is_awake(),
             "location": self.location.as_dict() if self.location else None,
             "schema": [item.as_dict() for item in self.schema.values()],
             "values": dict(self.values),

@@ -64,6 +64,21 @@
       "ignition": {
         "name": "Ignition"
       },
+      "mmi_awake": {
+        "name": "MMI awake",
+        "state": {
+          "on": "Awake",
+          "off": "Asleep"
+        },
+        "state_attributes": {
+          "ignition_off_reports": {
+            "name": "Reports with the ignition off"
+          },
+          "until": {
+            "name": "Until"
+          }
+        }
+      },
       "tunnel": {
         "name": "Tunnel"
       },

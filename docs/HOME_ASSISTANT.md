@@ -83,6 +83,7 @@ Entity IDs below assume the name "Audi A4".
 | `binary_sensor.audi_a4_engine_running` | "Engine running" (device class `running`), a schema item like the others, from the same extra file (HMI module 0.9 or later): on while the engine runs, off when it stops with the ignition on and at ignition off, unknown when the module gets no valid engine speed. A start or stop is pushed at once and arrives about 1 to 8 s after it happens (the module samples the engine speed every 4 s by default), so it suits automations such as "the engine has started"; for "the car is on" use the ignition. See [SENSORS.md](SENSORS.md#engine-running-from-the-hmi-modules-extra-file) |
 | `sensor.audi_a4_last_seen` | timestamp of the last valid push (diagnostic). Attributes: `event`, `boot`, `seq`, `uptime_s` (the last three are not recorded) |
 | `binary_sensor.audi_a4_ignition` | `ignition` field (or the `ignition_on`/`ignition_off` event when the field is missing). The map's `ignition` sensor shows the same signal, so it gets no entity of its own; a duplicate "Ignition" entity found in the registry is removed at setup |
+| `binary_sensor.audi_a4_mmi_awake` | "MMI awake" (it: "MMI sveglia"; diagnostic; states "Awake" / "Asleep"; integration 0.2.5 and later): on while the MMI is up and the car keeps reporting, i.e. the data is fresh. See [MMI awake](#mmi-awake). Attributes: `ignition_off_reports` (true while the car reports with the ignition off), `until` (when it turns off without a new push) |
 | `device_tracker.audi_a4` | GPS tracker from `location` (`acc_m` → GPS accuracy, 0 without it; `speed_kmh` and `heading` as attributes, absent when the push leaves them out). Created on the first push that carries a location; hamib sends one only with its HMI module's position file (or a map with `_gps_*` ids) and `send_location=1` |
 | `switch.audi_a4_ssh_tunnel` | requests the SSH tunnel; off after every restart |
 | `binary_sensor.audi_a4_tunnel` | on while the tunnel WebSocket is up and the LAN listener runs (diagnostic). Attributes: `listen`, `channels`, `connected_since` |
@@ -94,7 +95,7 @@ Behaviour:
 
 - **Dynamic entities**: a schema item or sensor id that has not been seen before
   creates an entity at once, without a reload. The schema, the last values,
-  ignition, location, last (boot, seq) and the command queue are stored in
+  ignition, the MMI awake flag, location, last (boot, seq) and the command queue are stored in
   `.storage/ha_mmi.<entry_id>` (private file), so entities and their last
   values survive restarts.
 - **Removed and changed ids**: a `startup` push carries the daemon's complete
@@ -121,6 +122,38 @@ Behaviour:
   outside its `options`, the state is `unknown`. This does not raise an error.
 - Timestamp sensors accept ISO 8601 strings or epoch seconds. Binary sensors
   accept booleans, numbers and `on/off/true/false/open/closed/...`.
+
+## MMI awake
+
+The head unit also runs with the ignition off: for 1–3 minutes after a drive, after an unlock
+or a door opening, and when the driver switches it on with its power button. hamib 0.3.9 keeps
+reporting then (*awake reporting*, `awake_reporting=1` in the car's settings.conf, the
+default): pushes on change at least 10 s apart and a heartbeat every 120 s, with
+`"ignition": false` and `"awake": true`. It never opens the control socket or the tunnel with
+the ignition off, so commands wait for the next push (at most about 2 minutes) and the SSH
+tunnel switch is turned off as usual.
+
+`binary_sensor.audi_a4_mmi_awake` tells automations whether the values are current:
+
+- **on** while the last push says that more reports follow and is at most 3 minutes old. Every
+  push with the ignition on says so; with the ignition off, a push with `"awake": true` (the
+  `ignition_off` push when awake reporting follows, the reports after it, the `startup` push
+  of an MMI that booted with the ignition off);
+- **off** at once after a push with `"awake": false` (the MMI power state says the unit goes
+  down, the 30-minute limit, or awake reporting switched off), after an `ignition_off` push
+  without `awake` (awake reporting off, or a daemon before 0.3.9), and 3 minutes after the last
+  push when none follows (the unit powered down without a warning, or no network);
+- the flag is stored with the other state, so after a Home Assistant restart it is on again
+  until the 3 minutes since the last push have passed.
+
+Example: notify only with fresh data.
+
+```yaml
+condition:
+  - condition: state
+    entity_id: binary_sensor.audi_a4_mmi_awake
+    state: "on"
+```
 
 ## Push handling
 
@@ -355,7 +388,9 @@ car         --POST /api/ha_mmi/push--> ... response with the command
 - The daemon (0.3.7 and later) opens `wss://<your-ha>/api/ha_mmi/control` with
   the car token while the ignition is on and `enabled=1`, after its
   `startup`/`ignition_on` push went through, and closes it at ignition off,
-  when disabled, and when it stops. It is never open with the ignition off.
+  when disabled, and when it stops. It is never open with the ignition off, also
+  not while the car reports with the ignition off ([MMI awake](#mmi-awake)): a
+  command queued then arrives with the next report, at most about 2 minutes later.
 - Authentication as for the push: a missing or wrong token returns 401 and counts
   as a failed login (ip_ban); a disabled entry returns 403, an entry not loaded
   503. A plain GET without a WebSocket upgrade returns 400 `websocket_required`.
@@ -396,8 +431,9 @@ triggers:
     from: "off"
     to: "on"
 conditions:
-  # Only useful while driving: with the ignition off the car does not push,
-  # and the message would expire unseen.
+  # Only useful while driving: with the ignition off the HMI module shows no
+  # pop-ups (and the car pushes only while the MMI is awake), so the message
+  # would expire unseen.
   - condition: state
     entity_id: binary_sensor.audi_a4_ignition
     state: "on"
@@ -765,7 +801,7 @@ custom_components/ha_mmi/     the integration
 tests/                        pytest-homeassistant-custom-component tests (Linux/WSL),
                               including a loopback tunnel test (fake car + echo server)
                               and the control socket (pokes, replace, timeout, unload),
-                              the Reboot MMI button and the notify entity
+                              the Reboot MMI button, the notify entity and MMI awake
 tests/fixtures/               sample payloads (no VIN)
 tests_standalone/             protocol tests, no Home Assistant needed
 ```
