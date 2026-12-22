@@ -1,9 +1,9 @@
 # The HMI module: Home Assistant in the car's own menu
 
-The HMI module (`HamibMenu.jar`, version 0.8) is the part of the bridge that lives inside the
+The HMI module (`HamibMenu.jar`, version 0.9) is the part of the bridge that lives inside the
 MMI's own user interface. It adds a **"Home Assistant" page** to the Car menu, shows **messages
-from Home Assistant as pop-ups**, and gives the daemon the car's **GPS position** and the
-**AdBlue** data, which the stock HMI does not provide. The SD installer installs it with the
+from Home Assistant as pop-ups**, and gives the daemon the car's **GPS position**, the
+**AdBlue** data and whether the **engine is running**, which the stock HMI does not provide. The SD installer installs it with the
 daemon on firmware **K3346**; on any other firmware it skips it and the rest of the bridge works
 without it.
 
@@ -58,9 +58,11 @@ screens that allow none) take precedence. Characters the MMI font lacks (most em
 boxes.
 
 **What you do not see:** with the ignition on, the module subscribes to the navigation position
-(no map needs to be open) and to the AdBlue data, and hands both to the daemon through files in
-`/tmp`. In Home Assistant they become the `device_tracker` and the `adblue_*` sensors
-([SENSORS.md](SENSORS.md)).
+(no map needs to be open) and to the AdBlue data, samples the engine speed for a moment every
+few seconds, and hands all of it to the daemon through files in `/tmp`. In Home Assistant they
+become the `device_tracker`, the `adblue_*` sensors and the `engine_running` binary sensor
+([SENSORS.md](SENSORS.md)). A start or stop of the engine reaches Home Assistant a few seconds
+later (about 1 to 8 s with the default `engine_period=4`); no engine speed is published.
 
 No photo of the in-car page is included in this repository yet.
 
@@ -77,7 +79,7 @@ The console then shows one of:
 
 ```
 5/5 HMI module (Home Assistant menu in the car)
-   installed: jars/HamibMenu.jar (cksum 2300984580 145028)
+   installed: jars/HamibMenu.jar (cksum 2386373678 149385)
    hmi.conf written: mode=on row_style=submenu
 ```
 
@@ -101,8 +103,8 @@ hmi_module=no
 **Check:** the `status` action prints, for example,
 
 ```
-hmi module: yes (cksum 2300984580 145028), firmware K3346: yes, hmi.conf: mode=on row_style=submenu
-hmi log: start, hmi 0.8 (K3346), mode on (hmi.conf), target_screen 600003, ...
+hmi module: yes (cksum 2386373678 149385), firmware K3346: yes, hmi.conf: mode=on row_style=submenu
+hmi log: start, hmi 0.9 (K3346), mode on (hmi.conf), target_screen 600003, ...
 ```
 
 The second line is the first line of the module's log since the MMI start: it says what the
@@ -119,7 +121,7 @@ hidden).
 | `hmi_off` action (SD card) | stock Car menu, the module does nothing; the jar stays installed | next MMI start |
 | `hmi_on` action (SD card) | undoes `hmi_off` (and writes the default `hmi.conf` if there is none) | next MMI start |
 | empty file `hamib_hmi_off` in the root of an SD card or USB stick | stock Car menu while it is inserted at the MMI start (only if the medium is mounted in time; prefer `hmi_off`) | next MMI start |
-| `hmi.conf` (SSH) | single features: `popups=off`, `gps=off`, `extra=off`, `cursor=off`, `row_style=checkbox` (a single checkbox row instead of the page), `mode=off` | next MMI start |
+| `hmi.conf` (SSH) | single features: `popups=off`, `gps=off`, `extra=off`, `engine=off` (no engine sampling, no `engine_running`), `engine_period=<2..60>` (seconds between two engine samples, default 4), `cursor=off`, `row_style=checkbox` (a single checkbox row instead of the page), `mode=off` | next MMI start |
 | `uninstall` action | removes the bridge and moves the jar out of the HMI's class path | next MMI start |
 
 All `hmi.conf` keys: [hmi_module/README.md](../hmi_module/README.md#switches).

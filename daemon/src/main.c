@@ -131,6 +131,7 @@ struct app {
     int extra_last_rc;         /* last extra_check result, to log each problem once */
     int extra_state;           /* for the status file: 0 none, EXTRA_ON, EXTRA_PAUSED */
     int extra_why, extra_code; /* last XW_* outcome (not XW_PAUSED), logged on change */
+    int engine_why;            /* last EW_* applied (engine_running), logged on change */
 
     char body[BODY_MAX];
     char resp[RESP_MAX];
@@ -285,7 +286,9 @@ static void dsi_connect(struct app *a)
     LOGI("DSI stream connected (%s:%d)", a->conf.dsi_host, a->conf.dsi_port);
 }
 
-/* A confirmed switch-off: close the tunnel, schedule the one final push. */
+static void engine_off_at_ignition_off(struct app *a);
+
+/* A confirmed switch-off: close the tunnel, engine_running off, schedule the one final push. */
 static void ignition_off_now(struct app *a)
 {
     int64_t now = now_ms();
@@ -294,6 +297,7 @@ static void ignition_off_now(struct app *a)
         tunnel_close(a->tun, "ignition off", TUN_CLOSE_IGNITION_OFF);
     control_close(a->ctl, "ignition off", CTL_CLOSE_IGNITION_OFF);
     a->poke_pending = 0;
+    engine_off_at_ignition_off(a);
     if (a->parked || a->final_pending)
         return;
     a->final_pending = 1;
@@ -474,12 +478,29 @@ static void location_check(struct app *a, int64_t now)
     }
 }
 
-/* ---------------- extra file (AdBlue) ---------------- */
+/* ---------------- extra file (AdBlue, engine_running) ---------------- */
+
+/* engine_running = off at a confirmed ignition off (no engine runs without terminal 15; the
+ * module stops sampling then), so the final push carries it. */
+static void engine_off_at_ignition_off(struct app *a)
+{
+    struct value v;
+    int sid = a->extra.sid[XS_ENGINE];
+    if (!a->conf.extra_path[0] || sid < 0)
+        return;
+    v.t = JT_BOOL;
+    scopy(v.s, sizeof v.s, "false", (size_t)-1);
+    if (car_set(&a->car, sid, &v) & CAR_CHANGED)
+        LOGI("extra: engine stopped (ignition off)");
+    a->engine_why = EW_STOPPED;
+}
 
 /* Poll the HMI module's extra file (a stat; a read only when it changed). The adblue_* sensors
  * are @slow: a change waits for the regular interval or rides along, it never opens a
  * coalescing window. A missing file and extra_state=paused keep the last values (the car still
- * has its AdBlue with the ignition off). Only states and codes are logged, never values. */
+ * has its AdBlue with the ignition off). engine_running is applied only with the ignition on
+ * (off is set at ignition off) and is not @slow: a change opens the coalescing window like a
+ * tracer value. Only states and codes are logged, never values (the engine's on/off is a state). */
 static void extra_file_check(struct app *a)
 {
     struct extra_data d;
@@ -489,11 +510,21 @@ static void extra_file_check(struct app *a)
         return;
     rc = extra_check(&a->extra_src, a->conf.extra_path, &d);
     if (rc == EXTRA_OK) {
-        int n = 0;
+        int n = 0, f;
         extra_eval(&d, &o);
-        for (i = 0; i < XS_N; i++)
+        for (i = 0; i < XS_ADBLUE_N; i++)
             if (o.set[i] && a->extra.sid[i] >= 0 && (car_set(&a->car, a->extra.sid[i], &o.v[i]) & CAR_CHANGED))
                 n++;
+        if (o.set[XS_ENGINE] && a->extra.sid[XS_ENGINE] >= 0 && a->car.ignition == 1) {
+            a->car.now_ms = now_ms();
+            f = car_set(&a->car, a->extra.sid[XS_ENGINE], &o.v[XS_ENGINE]);
+            if ((f & CAR_FAST) && !a->fast_due)
+                a->fast_due = a->car.now_ms + a->conf.coalesce_ms;
+            if (o.engine != a->engine_why) {
+                LOGI("extra: engine %s", extra_engine_why(o.engine));
+                a->engine_why = o.engine;
+            }
+        }
         st = d.state;
         /* the outcome, once per change (paused: the state line below says it) */
         if (o.why != XW_PAUSED && (o.why != a->extra_why || o.code != a->extra_code)) {
@@ -1159,6 +1190,7 @@ static int run(struct app *a)
     a->loc_last_rc = -1;
     a->extra_last_rc = -1;
     a->extra_why = -1;
+    a->engine_why = -1;
     a->status_dirty = 1;
     LOGI("hamib %s started: %d sensors, boot %u, push to %s:%s%s%s", HAMIB_VERSION, a->map.n,
          a->car.boot, a->conf.host, a->conf.port, a->conf.dry_run ? " (dry run)" : "",

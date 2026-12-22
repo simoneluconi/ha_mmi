@@ -1781,7 +1781,8 @@ def test_extra(hamib, tmp):
                   "the status enum has no unit/state_class")
             # nothing from the invalid / not existing groups (start/stop, BCmE, temperatures, battery)
             extra_ids = {k for k in schema if k not in MAP_IDS}
-            check(extra_ids == set(ADBLUE), f"no sensors besides adblue_* from the file ({sorted(extra_ids)})")
+            check(extra_ids == set(ADBLUE) | {"engine_running"},
+                  f"no sensors besides adblue_* and engine_running from the file ({sorted(extra_ids)})")
             check(not any(k.startswith("adblue_") for k in r[1]["sensors"]), "no AdBlue values before the file")
         check(wait_for(lambda: status(st).get("extra") == "none", 4), "status extra=none")
 
@@ -1924,9 +1925,126 @@ def test_extra(hamib, tmp):
         check(wait_for(lambda: dsi.client, 5), "extra_path empty: connects")
         dsi.send([CLAMP_ON, fuel(60)])
         r = wait_for(lambda: ha.find_push(lambda j: j["event"] == "startup"), 6)
-        check(r and not any(s["id"].startswith("adblue_") for s in r[1]["schema"]),
-              "extra_path empty: no adblue_* in the schema")
+        check(r and not any(s["id"].startswith("adblue_") or s["id"] == "engine_running" for s in r[1]["schema"]),
+              "extra_path empty: no adblue_* or engine_running in the schema")
         check(wait_for(lambda: status(st).get("extra") == "off", 4), "status extra=off")
+    finally:
+        stop(proc)
+        ha.close()
+
+
+def test_engine(hamib, tmp):
+    print("extra file: engine_running (binary_sensor running, pushed at once, only with the ignition on, "
+          "off at ignition off)")
+    ha = FakeHA("leaf_ec_chain.pem", "leaf_ec.key")
+    dsi = FakeDSI()
+    t = f"{tmp}/engine"
+    os.makedirs(t, exist_ok=True)
+    xp, st, conf = f"{t}/hamib_extra", f"{t}/status", f"{t}/c.conf"
+    coal, gap = ms(1500) / 1000, ms(2000) / 1000
+    grace = ms(3000) / 1000
+    write_conf(conf, **base_conf(t, ha, dsi.port, 1))  # interval 30 s: a change must not wait for it
+    seq = [40000]
+
+    def engine_file(**kv):
+        seq[0] += 1
+        write_extra(xp, ts=str(seq[0]), **kv)
+
+    def eng_push(value, start):
+        return ha.find_push(lambda j: "engine_running" in j["sensors"] and j["sensors"]["engine_running"] is value,
+                            start)
+
+    def stop(p):
+        p.send_signal(signal.SIGTERM)
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+
+    proc = subprocess.Popen([hamib, "-c", conf])
+    try:
+        check(wait_for(lambda: dsi.client, 5), "connects")
+        t_conn = time.time()
+        dsi.send([CLAMP_ON, fuel(60)])
+        r = wait_for(lambda: ha.find_push(lambda j: j["event"] == "startup"), 6)
+        if check(r, "startup push"):
+            schema = {s["id"]: s for s in r[1]["schema"]}
+            check(schema.get("engine_running") == {"id": "engine_running", "name": "Engine running",
+                                                   "kind": "binary_sensor", "device_class": "running",
+                                                   "icon": "mdi:engine"},
+                  f"schema: engine_running is a binary_sensor 'running' ({schema.get('engine_running')})")
+            check("engine_running" not in r[1]["sensors"], "no value before the file")
+
+        # ---- jar 0.8's file (no engine_running): nothing
+        time.sleep(gap + 0.2)
+        n0 = len(ha.pushes)
+        engine_file()
+        time.sleep(2 * gap + coal + 0.5)
+        check(not ha.find_push(lambda j: "engine_running" in j["sensors"], n0), "no engine_running key: nothing pushed")
+
+        # ---- engine start: pushed at once (file check every 2 s + coalescing), not after the 30 s interval
+        n1 = len(ha.pushes)
+        t0 = time.time()
+        engine_file(engine_running="1")
+        r = wait_for(lambda: eng_push(True, n1), 8)
+        dt = time.time() - t0
+        if check(r, "engine start pushed as true"):
+            check(dt <= 2.0 + coal + 2.5, f"within a file check and the coalescing window ({dt:.1f} s)")
+            check(r[1]["event"] == "update", "in an update push")
+
+        # ---- stall / engine off with the ignition on
+        time.sleep(gap + 0.2)
+        n2 = len(ha.pushes)
+        engine_file(engine_running="0")
+        check(wait_for(lambda: eng_push(False, n2), 8), "engine stop with the ignition on pushed as false")
+
+        # ---- unknown -> null; then running again
+        time.sleep(gap + 0.2)
+        n3 = len(ha.pushes)
+        engine_file(engine_running="-1")
+        check(wait_for(lambda: eng_push(None, n3), 8), "engine_running=-1 pushed as null")
+        time.sleep(gap + 0.2)
+        n4 = len(ha.pushes)
+        engine_file(engine_running="1")
+        check(wait_for(lambda: eng_push(True, n4), 8), "running again")
+
+        # ---- ignition off: false in the final push, whatever the file says
+        time.sleep(max(0.0, grace + 0.3 - (time.time() - t_conn)))
+        time.sleep(gap + 0.2)
+        n5 = len(ha.pushes)
+        dsi.send(CLAMP_OFF)
+        r = wait_for(lambda: ha.find_push(lambda j: j["event"] == "ignition_off", n5), 8)
+        if check(r, "ignition_off push"):
+            check(r[1]["sensors"].get("engine_running") is False, f"engine_running false in it ({r[1]['sensors']})")
+        engine_file(extra_state="paused")  # the module: paused, the key left out
+        time.sleep(gap + 0.5)
+        # a stale "running" file while the ignition is off is not applied
+        engine_file(engine_running="1")
+        time.sleep(2 * gap + 0.5)
+        engine_file()  # the module at a new cycle: on, no engine_running before its first window
+        time.sleep(gap + 0.5)
+        n6 = len(ha.pushes)
+        dsi.send(CLAMP_ON)
+        r = wait_for(lambda: ha.find_push(lambda j: j["event"] == "ignition_on", n6), 8)
+        if check(r, "ignition_on push"):
+            check(r[1]["sensors"].get("engine_running", False) is False,
+                  f"the stale file of the ignition-off time was not applied ({r[1]['sensors'].get('engine_running')})")
+        check(not eng_push(True, n5), "no engine_running=true pushed between ignition off and on")
+
+        # ---- the first window after ignition on
+        time.sleep(gap + 0.2)
+        n7 = len(ha.pushes)
+        engine_file(engine_running="1")
+        check(wait_for(lambda: eng_push(True, n7), 8), "engine start after ignition on pushed")
+
+        # ---- a car without engine speed (view option 0): null
+        time.sleep(gap + 0.2)
+        n8 = len(ha.pushes)
+        engine_file(engine_running="-1", view_engine_speed="0")
+        check(wait_for(lambda: eng_push(None, n8), 8), "view_engine_speed=0: null")
+        log = open(f"{t}/hamib.log", errors="replace").read()
+        check("extra: engine running" in log and "extra: engine stopped (ignition off)" in log
+              and "extra: engine not existing on this car" in log, "engine states logged")
     finally:
         stop(proc)
         ha.close()
@@ -2216,6 +2334,7 @@ SCENARIOS = {
     "reboot": test_reboot,
     "location": test_location,
     "extra": test_extra,
+    "engine": test_engine,
     "control": test_control,
     "control_dead": test_control_dead,
 }

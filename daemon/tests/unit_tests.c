@@ -784,7 +784,8 @@ static void test_extra(void)
     CHECK_STR(extra_error(EXTRA_TRUNCATED), "truncated (no final newline)");
 
     /* publish rules: the car's file -> every sensor */
-    CHECK(ev(k_car_extra, &o) == EXTRA_OK && o.why == XW_PUBLISHED && nset(&o) == XS_N);
+    CHECK(ev(k_car_extra, &o) == EXTRA_OK && o.why == XW_PUBLISHED && nset(&o) == XS_ADBLUE_N);
+    CHECK(o.engine == EW_NONE && !o.set[XS_ENGINE]); /* jar 0.8's file: no engine_running */
     CHECK(is_num(&o, XS_RANGE, "4000") && is_num(&o, XS_LEVEL, "45") && is_num(&o, XS_REFILL, "6"));
     CHECK(is_num(&o, XS_REFILL_MAX, "6") && is_num(&o, XS_TANK, "12"));
     CHECK(o.set[XS_STATUS] && o.v[XS_STATUS].t == JT_STR && strcmp(o.v[XS_STATUS].s, "init") == 0);
@@ -804,8 +805,9 @@ static void test_extra(void)
     CHECK(ev(xset(k_car_extra, "scr_view", "1"), &o) == EXTRA_OK && o.why == XW_NOT_ACCESSIBLE && o.code == 1 &&
           nset(&o) == 0);
     CHECK(ev(xset(k_car_extra, "scr_view", "-1"), &o) == EXTRA_OK && o.why == XW_NOT_ACCESSIBLE && o.code == -1);
-    CHECK(ev(xset(k_car_extra, "scr_view", "0"), &o) == EXTRA_OK && o.why == XW_NOT_EXISTING && nset(&o) == XS_N);
-    for (i = 0; i < XS_N; i++)
+    CHECK(ev(xset(k_car_extra, "scr_view", "0"), &o) == EXTRA_OK && o.why == XW_NOT_EXISTING &&
+          nset(&o) == XS_ADBLUE_N);
+    for (i = 0; i < XS_ADBLUE_N; i++)
         CHECK(is_null(&o, i));
     /* no data yet: the module leaves out the keys of a group with <g>_n=0 */
     CHECK(ev("ts=1\nextra_state=on\nsvc_vehiclestates=waiting\nvinfo_n=0\nscr_n=0\n", &o) == EXTRA_OK &&
@@ -831,11 +833,45 @@ static void test_extra(void)
     CHECK(ev(xset(k_car_extra, "scr_status", "8"), &o) == EXTRA_OK && is_null(&o, XS_STATUS));
     CHECK(ev(xset(k_car_extra, "scr_status", "1.5"), &o) == EXTRA_OK && is_null(&o, XS_STATUS));
     CHECK(ev(xset(k_car_extra, "scr_level", NULL), &o) == EXTRA_OK && o.why == XW_PUBLISHED &&
-          !o.set[XS_LEVEL] && nset(&o) == XS_N - 1);
+          !o.set[XS_LEVEL] && nset(&o) == XS_ADBLUE_N - 1);
     CHECK(ev(xset(k_car_extra, "scr_status", NULL), &o) == EXTRA_OK && !o.set[XS_STATUS]);
     CHECK(ev(xset(k_car_extra, "scr_range_unit", NULL), &o) == EXTRA_OK && !o.set[XS_RANGE]);
 
-    /* the sensors in the map: declared like map lines, @slow, tank @diag, status enum options */
+    /* engine_running (jar 0.9): 1 / 0 -> true / false, -1 or junk -> null, missing -> kept */
+    CHECK(xparse("extra_state=on\nengine_running=1\nview_engine_speed=2\n", &d) == EXTRA_OK &&
+          d.has[XK_ENGINE_RUNNING] && d.v[XK_ENGINE_RUNNING] == 1 && d.v[XK_VIEW_ENGINE_SPEED] == 2);
+    CHECK(ev(xset(k_car_extra, "engine_running", "1"), &o) == EXTRA_OK && o.engine == EW_RUNNING &&
+          o.set[XS_ENGINE] && o.v[XS_ENGINE].t == JT_BOOL && strcmp(o.v[XS_ENGINE].s, "true") == 0);
+    CHECK(o.why == XW_PUBLISHED && nset(&o) == XS_ADBLUE_N + 1); /* AdBlue as before */
+    CHECK(ev(xset(k_car_extra, "engine_running", "0"), &o) == EXTRA_OK && o.engine == EW_STOPPED &&
+          o.v[XS_ENGINE].t == JT_BOOL && strcmp(o.v[XS_ENGINE].s, "false") == 0);
+    CHECK(ev(xset(k_car_extra, "engine_running", "-1"), &o) == EXTRA_OK && o.engine == EW_UNKNOWN &&
+          is_null(&o, XS_ENGINE));
+    CHECK(ev(xset(k_car_extra, "engine_running", "2"), &o) == EXTRA_OK && o.engine == EW_UNKNOWN &&
+          is_null(&o, XS_ENGINE));
+    CHECK(ev(xset(k_car_extra, "engine_running", "on"), &o) == EXTRA_OK && is_null(&o, XS_ENGINE));
+    CHECK(ev(xset(k_car_extra, "engine_running", "0.5"), &o) == EXTRA_OK && is_null(&o, XS_ENGINE));
+    CHECK(ev(k_car_extra, &o) == EXTRA_OK && o.engine == EW_NONE && !o.set[XS_ENGINE]);
+    /* the car has no engine speed (view option 0): null, whatever the module wrote */
+    CHECK(ev(xset(xset(k_car_extra, "engine_running", "1"), "view_engine_speed", "0"), &o) == EXTRA_OK &&
+          o.engine == EW_NOT_EXISTING && is_null(&o, XS_ENGINE));
+    CHECK(ev(xset(xset(k_car_extra, "engine_running", "1"), "view_engine_speed", NULL), &o) == EXTRA_OK &&
+          o.engine == EW_RUNNING); /* no view key: the module decides */
+    /* paused: nothing (the daemon sets off itself at ignition off) */
+    CHECK(ev(xset(xset(k_car_extra, "engine_running", "1"), "extra_state", "paused"), &o) == EXTRA_OK &&
+          o.engine == EW_NONE && !o.set[XS_ENGINE] && nset(&o) == 0);
+    /* not gated by the AdBlue group */
+    CHECK(ev(xset(xset(k_car_extra, "engine_running", "1"), "scr_valid", "2"), &o) == EXTRA_OK &&
+          o.why == XW_INVALID && o.engine == EW_RUNNING && nset(&o) == 1);
+    CHECK(ev("ts=1\nextra_state=on\nvinfo_n=0\nscr_n=0\nengine_running=0\n", &o) == EXTRA_OK &&
+          o.why == XW_NO_DATA && o.engine == EW_STOPPED && nset(&o) == 1);
+    CHECK(ev(xset(xset(k_car_extra, "engine_running", "1"), "scr_view", "0"), &o) == EXTRA_OK &&
+          o.why == XW_NOT_EXISTING && o.engine == EW_RUNNING && nset(&o) == XS_N);
+    CHECK_STR(extra_engine_why(EW_NOT_EXISTING), "not existing on this car (view_engine_speed=0), null");
+    CHECK_STR(extra_engine_why(EW_RUNNING), "running");
+
+    /* the sensors in the map: declared like map lines, AdBlue @slow, tank @diag, status enum
+     * options; engine_running a binary_sensor "running", not @slow */
     map_init(m);
     map_add_line(m, "K#updateA - fuel int % - mdi:fuel Fuel level", err, sizeof err);
     map_add_line(m, "K#updateB - _ignition bool - - - Ign", err, sizeof err);
@@ -843,12 +879,16 @@ static void test_extra(void)
     CHECK(extra_add_sensors(m, &x, err, sizeof err) == XS_N);
     for (i = 0; i < XS_N; i++) {
         char id[48];
-        CHECK(x.sid[i] >= 2 && m->s[x.sid[i]].slow && !m->s[x.sid[i]].internal);
+        CHECK(x.sid[i] >= 2 && m->s[x.sid[i]].slow == (i < XS_ADBLUE_N) && !m->s[x.sid[i]].internal);
         CHECK(m->s[x.sid[i]].diag == (i == XS_TANK));
+        CHECK(m->s[x.sid[i]].binary == (i == XS_ENGINE));
         CHECK(extra_sensor_id(i, id, sizeof id) == 0 && strcmp(id, m->s[x.sid[i]].id) == 0);
     }
     CHECK_STR(m->s[x.sid[XS_RANGE]].id, "adblue_range");
     CHECK_STR(m->s[x.sid[XS_REFILL]].device_class, "volume_storage");
+    CHECK_STR(m->s[x.sid[XS_ENGINE]].id, "engine_running");
+    CHECK_STR(m->s[x.sid[XS_ENGINE]].device_class, "running");
+    CHECK_STR(m->s[x.sid[XS_ENGINE]].name, "Engine running");
     car_init(c, m);
     scopy(c->car_id, sizeof c->car_id, "a4b9", (size_t)-1);
     c->boot = 3;
@@ -867,16 +907,19 @@ static void test_extra(void)
     CHECK(strstr(buf, "{\"id\":\"adblue_status\",\"name\":\"AdBlue status\",\"kind\":\"sensor\","
                       "\"device_class\":\"enum\",\"icon\":\"mdi:water-check\",\"options\":[\"init\",\"normal\","
                       "\"warning_1\",\"warning_2\",\"system_error\",\"tilt\",\"frozen\",\"warning_3\"]}") != NULL);
+    CHECK(strstr(buf, "{\"id\":\"engine_running\",\"name\":\"Engine running\",\"kind\":\"binary_sensor\","
+                      "\"device_class\":\"running\",\"icon\":\"mdi:engine\"}") != NULL);
     {
         const char *ec = strstr(buf, "\"entity_category\"");
         CHECK(ec && strstr(ec + 1, "\"entity_category\"") == NULL); /* the tank only */
     }
     CHECK(strstr(buf, "adblue_range\":") == NULL); /* no value yet: not in "sensors" */
+    CHECK(strstr(buf, "engine_running\":") == NULL);
     car_push_ok(c, snap);
     CHECK(!car_has_changes(c, 1));
     /* values: pending like @slow values (no fast push), sent once */
     ev(k_car_extra, &o);
-    for (i = 0, rc = 0; i < XS_N; i++)
+    for (i = 0, rc = 0; i < XS_ADBLUE_N; i++)
         rc |= car_set(c, x.sid[i], &o.v[i]);
     CHECK(rc == CAR_CHANGED); /* never CAR_FAST */
     CHECK(car_has_changes(c, 1) && !car_has_fast_changes(c));
@@ -885,9 +928,30 @@ static void test_extra(void)
                       "\"adblue_refill_max\":6,\"adblue_tank_volume\":12,\"adblue_status\":\"init\"}") != NULL);
     car_push_ok(c, snap);
     CHECK(!car_has_changes(c, 1));
-    for (i = 0, rc = 0; i < XS_N; i++) /* the same values again (re-read): no change */
+    for (i = 0, rc = 0; i < XS_ADBLUE_N; i++) /* the same values again (re-read): no change */
         rc |= car_set(c, x.sid[i], &o.v[i]);
     CHECK(rc == 0 && !car_has_changes(c, 1));
+    /* engine_running: a change is a fast change (pushed at once), sent as a JSON boolean */
+    ev(xset(k_car_extra, "engine_running", "1"), &o);
+    CHECK(car_set(c, x.sid[XS_ENGINE], &o.v[XS_ENGINE]) == (CAR_CHANGED | CAR_FAST));
+    CHECK(car_has_fast_changes(c));
+    car_build_push(c, "update", 0, 1, 3, buf, 16384, snap);
+    CHECK(strstr(buf, "\"sensors\":{\"engine_running\":true}") != NULL);
+    car_push_ok(c, snap);
+    CHECK(car_set(c, x.sid[XS_ENGINE], &o.v[XS_ENGINE]) == 0); /* the same again: nothing */
+    ev(xset(k_car_extra, "engine_running", "0"), &o);
+    CHECK(car_set(c, x.sid[XS_ENGINE], &o.v[XS_ENGINE]) == (CAR_CHANGED | CAR_FAST));
+    car_build_push(c, "update", 0, 1, 4, buf, 16384, snap);
+    CHECK(strstr(buf, "\"sensors\":{\"engine_running\":false}") != NULL);
+    car_push_ok(c, snap);
+    ev(xset(k_car_extra, "engine_running", "-1"), &o);
+    CHECK(car_set(c, x.sid[XS_ENGINE], &o.v[XS_ENGINE]) == (CAR_CHANGED | CAR_FAST));
+    car_build_push(c, "update", 0, 1, 5, buf, 16384, snap);
+    CHECK(strstr(buf, "\"sensors\":{\"engine_running\":null}") != NULL);
+    car_push_ok(c, snap);
+    ev(xset(k_car_extra, "engine_running", "0"), &o);
+    car_set(c, x.sid[XS_ENGINE], &o.v[XS_ENGINE]);
+    car_push_ok(c, snap);
     /* persisted in state.dat: the last values survive a restart (the car still has its AdBlue) */
     fd = mkstemp(sp);
     close(fd);
@@ -896,12 +960,14 @@ static void test_extra(void)
     CHECK(car_state_load(c, sp) == 0);
     CHECK_STR(val(c, "adblue_range"), "4000");
     CHECK_STR(val(c, "adblue_status"), "init");
+    CHECK_STR(val(c, "engine_running"), "false");
     unlink(sp);
     /* not existing -> null */
     ev(xset(k_car_extra, "scr_view", "0"), &o);
-    for (i = 0; i < XS_N; i++)
+    for (i = 0; i < XS_ADBLUE_N; i++)
         car_set(c, x.sid[i], &o.v[i]);
     CHECK_STR(val(c, "adblue_level"), "null");
+    CHECK_STR(val(c, "engine_running"), "false"); /* not touched by the AdBlue view */
 
     /* the map defines one of the ids: the map is the source, the line is not added */
     map_init(m);

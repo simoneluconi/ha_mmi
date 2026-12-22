@@ -156,6 +156,13 @@ public class DynamicVehicleInfoHighFrequentViewOptions {
         acceleratorPosition, vehicleSpeed, systemCycleDistance, torqueDistributionFrontLeft,
         torqueDistributionFrontRight, torqueDistributionRearLeft, torqueDistributionRearRight, realVehicleSpeed;
 }""",
+    # 0.9 engine sampler: only engineSpeed is read (public int, field 1 of the K3346 class)
+    "org/dsi/ifc/carvehiclestates/DynamicVehicleInfoHighFrequent.java": """
+package org.dsi.ifc.carvehiclestates;
+public class DynamicVehicleInfoHighFrequent {
+    public float longitudinalAcceleration;
+    public int engineSpeed;
+}""",
     "org/dsi/ifc/careco/BCmEViewOptions.java": """
 package org.dsi.ifc.careco;
 import org.dsi.ifc.global.CarViewOption;

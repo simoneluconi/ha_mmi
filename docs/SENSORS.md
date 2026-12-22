@@ -105,6 +105,24 @@ option as normal (`scr_view=2`) and the data as valid (`scr_valid=1`). With the 
 | `adblue_tank_volume` | AdBlue tank volume (@slow) | L | sensor | likely | `scr_tank_volume` | `tankVolume` in litres; the stock HMI tells a 12 l tank from a 24 l one with it. 12 l on the test car. Diagnostic entity. |
 | `adblue_status` | AdBlue status (@slow) |  | sensor | likely | `scr_status` | `SCRSTATE_*` names from the firmware: `init`, `normal`, `warning_1`, `warning_2`, `system_error`, `tilt`, `frozen`, `warning_3`. `init` (0) on the test car. |
 
+## Engine running (from the HMI module's extra file)
+
+The car offers no low-rate "engine running" signal to the MMI: the start/stop state is
+invalid on the test car, `ClampSignal` has only the ignition and the starter (`clamp50`), and
+the oil level warning stays `ok` with the engine running. The engine speed
+(`DynamicVehicleInfoHighFrequent.engineSpeed`) exists, but it updates at a high rate and every
+update would also be a line of the DSITracer stream. So the HMI module
+([HMI_MODULE.md](HMI_MODULE.md), 0.9 or later) subscribes it only for a short window (0.6 to
+1.5 s) every `engine_period` seconds (default 4) while the ignition is on, and writes
+`engine_running=0|1|-1` to `/tmp/hamib_extra` as soon as it changes. hamib publishes it only
+with the ignition on, pushes a change at once (it is not `@slow`), and sets it off at ignition
+off. No engine speed entity is published. Details:
+[daemon/README.md](../daemon/README.md#engine-running).
+
+| id | name | unit | kind | confidence | source (key in `/tmp/hamib_extra`) | notes |
+|---|---|---|---|---|---|---|
+| `engine_running` | Engine running |  | binary_sensor | likely | `engine_running` | On at `engineSpeed` >= 400 rpm, off at <= 100 rpm, the previous state in between (cranking, spinning down); sampled by the HMI module in short windows (default every 4 s). Off at ignition off; unknown (null) when 3 windows in a row bring no valid value, or when the car has no engine speed (`view_engine_speed=0`). Not @slow: a change is pushed at once. Engine speed view option verified on the test car (state 2); the values themselves are still to be checked in the car. |
+
 ## Not available on the test car
 
 These are **not** delivered to the MMI on the test car, or no source is proven. Better no
@@ -122,8 +140,9 @@ entity than a wrong "off":
   with the HMI module's own subscription (0.0 in every capture);
 - **start/stop state** and **BCmE consumption** (`DSICarEco`): the HMI module subscribes
   them, the car answers with the validity flag *invalid*;
-- **engine speed** and **vehicle speed**: their view options exist (state 2) in
-  `DynamicVehicleInfoHighFrequent`, but the data attribute is not subscribed (update rate);
+- **engine speed** and **vehicle speed** as values: their view options exist (state 2) in
+  `DynamicVehicleInfoHighFrequent`, but the data attribute is not subscribed all the time
+  (update rate); the engine speed is only sampled briefly for `engine_running`;
 - adaptive cruise control state;
 
 ## Disabled lines in the map

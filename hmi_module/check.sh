@@ -41,6 +41,12 @@
 #      ignition=1 and the daemon enabled, the listeners without I/O, the file's format, atomic and
 #      change-only writer, the log, asyncException, release on ignition off / daemon disabled, the
 #      next cycle, the instance filter, extra=off); the switch scenarios extra=off.
+#   9. 0.9 (engine sampler): HaFeaturesTest (engine=off, engine_period); HaExtra.onHigh in the
+#      bytecode scan of step 8; HaEngineUi inside HaCarUiTest (ATTR 14 only in short windows with
+#      the same listener, at most 1500 ms, one per period, the last value of a window, running /
+#      stopped thresholds with hysteresis, unknown after 3 empty windows, the prompt write, the
+#      view option gate, release on ignition off and asyncException, the page shown,
+#      engine_period, engine=off); the switch scenarios engine=off and engine_period.
 # Runs javac/java in a public JDK image (default eclipse-temurin:21-jdk; any JDK 11+ image
 # whose javac accepts --release 8 works, set JDK_IMAGE to use another one), as root (to create
 # /ifs and /mnt/ota in the throw-away container) and with --network none. Needs Docker and a
@@ -118,7 +124,7 @@ for L in HaVsListener HaEcoListener HaAuxListener HaKombiListener; do
   total=$((total + $(grep -c "^  public " xl.txt)))
 done
 javap -c -p -cp cls local.hamib.hmi.HaExtra > extra.txt
-for m in onInfoView onScr onMidView onHighView onBcmeView onBcme onSsView onSs onAuxView onBcView onAsync cv none; do
+for m in onInfoView onScr onMidView onHighView onHigh onBcmeView onBcme onSsView onSs onAuxView onBcView onAsync cv none; do
   body=$(sed -n "/ static void $m(/,/^\$/p" extra.txt)
   [ -n "$body" ] || { echo "HaExtra.$m not found"; exit 1; }
   if printf "%s\n" "$body" | grep -q -E "new |newarray|anewarray|multianewarray"; then
@@ -132,7 +138,8 @@ echo "0.8 DSI listener scan: ok ($total methods in 4 generated listeners call on
 
 mkdir scls
 javac --release 8 -nowarn -Xlint:-options -encoding UTF-8 -cp cls -d scls tests/ActivatorSwitchTest.java \
-    tests/local/hamib/hmi/HaCarUiTest.java tests/local/hamib/hmi/HaFeaturesUi.java tests/local/hamib/hmi/HaExtraUi.java
+    tests/local/hamib/hmi/HaCarUiTest.java tests/local/hamib/hmi/HaFeaturesUi.java tests/local/hamib/hmi/HaExtraUi.java \
+    tests/local/hamib/hmi/HaEngineUi.java
 n=0
 VM=""
 sw() {
@@ -142,7 +149,7 @@ sw() {
 }
 CP=cls:scls
 rm -rf /ifs /mnt/ota/app/hamib /fs/sda0
-sw stock stock "start, hmi 0.8 (K3346), mode off (firmware guard: /ifs/lsd.jxe -1 bytes, built for 58131096)"
+sw stock stock "start, hmi 0.9 (K3346), mode off (firmware guard: /ifs/lsd.jxe -1 bytes, built for 58131096)"
 mkdir -p /ifs /mnt/ota/app/hamib /fs/sda0
 truncate -s 58131095 /ifs/lsd.jxe
 sw stock stock "mode off (firmware guard: /ifs/lsd.jxe 58131095 bytes, built for 58131096)"
@@ -150,7 +157,7 @@ printf "mode=on\n" > /mnt/ota/app/hamib/hmi.conf
 sw stock stock "mode off (firmware guard: /ifs/lsd.jxe 58131095 bytes, built for 58131096)"
 rm /mnt/ota/app/hamib/hmi.conf
 truncate -s 58131096 /ifs/lsd.jxe
-sw stock ours "start, hmi 0.8 (K3346), mode probe (default, hmi.conf mode=none)"
+sw stock ours "start, hmi 0.9 (K3346), mode probe (default, hmi.conf mode=none)"
 touch /mnt/ota/app/hamib/hmi_off
 printf "mode=on\n" > /mnt/ota/app/hamib/hmi.conf
 sw stock stock "mode off (off file /mnt/ota/app/hamib/hmi_off)"
@@ -165,13 +172,19 @@ sw stock ours "mode probe (hmi.conf)"
 printf "mode=on\ntarget_screen=600123\n" > /mnt/ota/app/hamib/hmi.conf
 sw ours ours "mode on (hmi.conf), target_screen 600123, target_drawer -1, row_style checkbox (submenu needs target_screen 600003)"
 printf "mode=on\n" > /mnt/ota/app/hamib/hmi.conf
-sw ours ours "mode on (hmi.conf), target_screen 600003, target_drawer -1, row_style submenu, popups on, gps on, extra on, cursor on"
+sw ours ours "mode on (hmi.conf), target_screen 600003, target_drawer -1, row_style submenu, popups on, gps on, extra on, engine on, cursor on"
 printf "mode=on\ncursor=off\n" > /mnt/ota/app/hamib/hmi.conf
-sw ours ours "row_style submenu, popups on, gps on, extra on, cursor off (hmi.conf)"
+sw ours ours "row_style submenu, popups on, gps on, extra on, engine on, cursor off (hmi.conf)"
 printf "mode=on\nextra=off\n" > /mnt/ota/app/hamib/hmi.conf
-sw ours ours "row_style submenu, popups on, gps on, extra off (hmi.conf), cursor on"
+sw ours ours "row_style submenu, popups on, gps on, extra off (hmi.conf), engine off (extra off), cursor on"
 printf "mode=on\npopups=off\ngps=off\nextra=off\n" > /mnt/ota/app/hamib/hmi.conf
-sw ours ours "row_style submenu, popups off (hmi.conf), gps off (hmi.conf), extra off (hmi.conf), cursor on"
+sw ours ours "row_style submenu, popups off (hmi.conf), gps off (hmi.conf), extra off (hmi.conf), engine off (extra off), cursor on"
+printf "mode=on\nengine=off\n" > /mnt/ota/app/hamib/hmi.conf
+sw ours ours "row_style submenu, popups on, gps on, extra on, engine off (hmi.conf), cursor on"
+printf "mode=on\nengine_period=10\n" > /mnt/ota/app/hamib/hmi.conf
+sw ours ours "row_style submenu, popups on, gps on, extra on, engine on (every 10 s), cursor on"
+printf "mode=on\nengine_period=1\n" > /mnt/ota/app/hamib/hmi.conf
+sw ours ours "row_style submenu, popups on, gps on, extra on, engine on, cursor on"
 printf "mode=on\npopups=off\n" > /mnt/ota/app/hamib/hmi.conf
 sw ours ours "row_style submenu, popups off (hmi.conf), gps on"
 printf "mode=on\ngps=off\n" > /mnt/ota/app/hamib/hmi.conf

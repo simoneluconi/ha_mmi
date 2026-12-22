@@ -4,7 +4,8 @@
  * Do not edit by hand; regenerate for another firmware.
  *
  * The listener hamib's HMI module (0.8) registers for DSICarVehicleStates ATTR 11 (VehicleInfoViewOptions), 18 (DynamicVehicleInfoSCR),
- * 13 (DynamicVehicleInfoMidFrequentViewOptions), 12 (DynamicVehicleInfoHighFrequentViewOptions) only.
+ * 13 (DynamicVehicleInfoMidFrequentViewOptions), 12 (DynamicVehicleInfoHighFrequentViewOptions)
+ * and, from 0.9, 14 (DynamicVehicleInfoHighFrequent) in the engine sampler's short windows only.
  * Runs on the stock DSI dispatcher threads: the handled methods copy a few numbers into
  * HaExtra under its lock (HaExtra.on*), asyncException counts the error; no I/O, no log, no
  * allocation, never throws. Every other method is empty: the interface must be complete
@@ -52,6 +53,7 @@ final class HaVsListener implements org.dsi.ifc.carvehiclestates.DSICarVehicleSt
     }
 
     public void updateDynamicVehicleInfoHighFrequent(org.dsi.ifc.carvehiclestates.DynamicVehicleInfoHighFrequent a0, int a1) {
+        HaExtra.onHigh(a0, a1);
     }
 
     public void updateDynamicVehicleInfoMidFrequent(org.dsi.ifc.carvehiclestates.DynamicVehicleInfoMidFrequent a0, int a1) {

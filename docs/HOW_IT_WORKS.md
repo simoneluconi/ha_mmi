@@ -20,8 +20,8 @@ Five pieces:
 2. **`hamib`**, a small native daemon on the head unit. It reads that text stream, turns the
    interesting lines into sensor values with `ha_sensors.map`, and pushes them to Home Assistant.
 3. **The HMI module** (`HamibMenu.jar`, firmware K3346 only), a small Java module inside the
-   HMI: the "Home Assistant" page in the Car menu, pop-ups for messages, and the two data
-   sources the tracer cannot give (GPS position, AdBlue), handed to the daemon through files.
+   HMI: the "Home Assistant" page in the Car menu, pop-ups for messages, and the data the
+   tracer cannot give (GPS position, AdBlue, engine running), handed to the daemon through files.
 4. **The protocol**: one HTTPS request per push, commands ride back in the response; while the
    ignition is on, a small WebSocket lets Home Assistant ask for a push at once.
 5. **`ha_mmi`**, the Home Assistant custom integration that receives the pushes and creates the
@@ -88,6 +88,11 @@ What it does:
   `/tmp/hamib_extra`; the daemon checks it like the position file and publishes the values
   only while the car reports them as existing and valid, as `@slow` sensors. With the
   ignition off the module pauses and the sensors keep their last values;
+- sends `engine_running` (a binary sensor): the car has no low-rate engine signal, so the HMI
+  module subscribes the engine speed for a fraction of a second every few seconds (it updates
+  at a high rate, and every update is also a tracer line), writes `engine_running=0|1|-1` to
+  the same file at once when it changes, and the daemon pushes the change at once (not
+  `@slow`), only with the ignition on; at ignition off it is off;
 - keeps the HTTPS connection open while the ignition is on (one TLS handshake per drive instead
   of per push);
 - keeps a control WebSocket (`/api/ha_mmi/control`) open while the ignition is on: when Home
@@ -123,7 +128,8 @@ Installed by the SD installer on K3346 only.
  │   checkboxes Active, Send location, ... ─── writes ──> settings.conf        ──> reads
  │ pop-up "HA: <text>"              <── reads ─────────── messages.log        <── writes
  │ DSINavigation (ATTR 28)  ─────────────────── writes ──> /tmp/hamib_location ──> location
- │ DSICarVehicleStates/Eco/... ──────────────── writes ──> /tmp/hamib_extra    ──> adblue_*
+ │ DSICarVehicleStates/Eco/... ──────────────── writes ──> /tmp/hamib_extra    ──> adblue_*,
+ │   (+ ATTR 14 in short windows: engine speed)                                    engine_running
  └─────────────────────────────────────────────┘
 ```
 
@@ -216,7 +222,7 @@ The optional SSH tunnel uses what your SSH session uses, plus a WebSocket ping e
 | `/mnt/ota/app/hamib/off` | off switch (created by the `disable` action) |
 | `/tmp/hamib_status`, `/tmp/hamib.log` | status and log (RAM, gone after a restart) |
 | `/tmp/hamib_location` | last GPS position, written by the HMI module, read by the daemon (RAM) |
-| `/tmp/hamib_extra` | AdBlue and other extra DSI data, written by the HMI module, read by the daemon (RAM) |
+| `/tmp/hamib_extra` | AdBlue, engine running and other extra DSI data, written by the HMI module, read by the daemon (RAM) |
 | `/mnt/app/eso/hmi/lsd/jars/HamibMenu.jar` | the HMI module (K3346 only; moved to `jars_off/` by `uninstall`) |
 | `/mnt/ota/app/hamib/hmi.conf`, `hmi_off` | the module's switches; `hmi_off` = stock Car menu (`hmi_off` / `hmi_on` actions) |
 | `/tmp/hamib_hmi.log` | the module's log (RAM, 64 KB) |

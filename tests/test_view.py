@@ -537,6 +537,40 @@ async def test_adblue_schema_from_hamib(
     assert hass.states.get("sensor.audi_a4_adblue_status").state == STATE_UNKNOWN
 
 
+async def test_engine_running_schema_from_hamib(
+    hass: HomeAssistant, client, caplog
+) -> None:
+    """hamib 0.3.8's engine_running schema entry (extra file) gives a binary_sensor 'running'."""
+    engine = {"id": "engine_running", "name": "Engine running", "kind": "binary_sensor",
+              "device_class": "running", "icon": "mdi:engine"}  # as hamib sends it (extra.c)
+    payload = load_payload("startup")
+    payload["schema"] = [s for s in payload["schema"] if s["id"] != "engine_running"] + [engine]
+    payload["sensors"]["engine_running"] = True
+    status, _ = await _push(client, payload)
+    await hass.async_block_till_done()
+    assert status == 200
+    assert "unknown binary_sensor device_class" not in caplog.text
+
+    st = hass.states.get("binary_sensor.audi_a4_engine_running")
+    assert st.state == STATE_ON
+    assert st.attributes["device_class"] == "running"
+    assert hass.states.get("sensor.audi_a4_engine_running") is None  # not also a sensor
+    ent_reg = er.async_get(hass)
+    assert ent_reg.async_get("binary_sensor.audi_a4_engine_running").entity_category is None
+
+    seq = payload["seq"]
+    for value, want in ((False, STATE_OFF), (None, STATE_UNKNOWN), (True, STATE_ON)):
+        seq += 1
+        update = {
+            "v": 1, "car_id": "a4b9", "seq": seq, "boot": payload["boot"],
+            "uptime_s": 90 + seq, "event": "update", "ignition": True,
+            "sensors": {"engine_running": value},
+        }
+        await _push(client, update)
+        await hass.async_block_till_done()
+        assert hass.states.get("binary_sensor.audi_a4_engine_running").state == want, value
+
+
 async def test_no_duplicate_ignition(
     hass: HomeAssistant, config_entry
 ) -> None:

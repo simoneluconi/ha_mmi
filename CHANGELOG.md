@@ -13,6 +13,29 @@ versions of its three parts: the daemon `hamib`, the Home Assistant integration 
   socket); a title makes the text `<title>: <message>`; an empty message is refused. Unlike the
   Reboot MMI button it also works with the car off: the message waits for the TTL. See
   [HOME_ASSISTANT.md](docs/HOME_ASSISTANT.md#notify-entity).
+- **Engine running** (hamib 0.3.8, HMI module 0.9): a `binary_sensor` `engine_running`
+  (device class `running`, "Engine running"), e.g. `binary_sensor.audi_a4_engine_running`; no
+  engine speed entity. The car gives the MMI no low-rate engine signal (start/stop state and
+  BCmE invalid on the test car, `ClampSignal` only ignition and starter, the oil level warning
+  unchanged with the engine running, nothing in the MidFrequent data or the saved captures), so
+  the HMI module samples `DynamicVehicleInfoHighFrequent.engineSpeed` (`DSICarVehicleStates`
+  attribute 14) in short windows: 0.6 s (at most 1.5 s) every `engine_period` seconds
+  (`hmi.conf`, 2 to 60, default 4), only with the ignition on and the engine speed view option
+  at 2. Running at >= 400 rpm, stopped at <= 100 rpm, the previous state in between; unknown
+  after 3 windows without a valid value. The module writes `engine_running=0|1|-1` to
+  `/tmp/hamib_extra` as soon as it changes; hamib applies it only with the ignition on, pushes a
+  change at once (not `@slow`) and sets it off at ignition off. `engine=off` in `hmi.conf`
+  turns the sampling off. With the engine sampler on, the module re-reads the daemon's status
+  every 4 s (instead of 10 s) while the ignition is off, so that the first window follows the
+  ignition promptly. See [daemon/README.md](daemon/README.md#engine-running) and
+  [hmi_module/README.md](hmi_module/README.md#engine-sampler). To be checked in the car: the
+  thresholds and the update rate of the engine speed (logged by the module).
+  - `hmi_module/check.sh`: the engine sampler test (`HaEngineUi`, 48 checks), the switch
+    scenarios `engine=off` and `engine_period`; the listener `HaVsListener` regenerated
+    (`updateDynamicVehicleInfoHighFrequent` → `HaExtra.onHigh`, copy only).
+  - hamib: unit tests of the publish rules and the schema entry; e2e scenario `engine`.
+  - ha_mmi: a test that hamib's schema entry gives a `binary_sensor` with device class `running`
+    (no code change).
 
 ## v0.4.0 (2026-12-22)
 

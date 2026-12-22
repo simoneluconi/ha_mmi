@@ -18,8 +18,8 @@ over the MMI's own LTE connection. No OBD dongle, no cloud service, no Audi acco
   the ignition is on, commands reach the car in about 1–2 s.
 - An **HMI module** for the MMI's own screens (firmware K3346): a **"Home Assistant" page** in
   the Car menu (*Servicing & checks*) with the live connection status and switches, **pop-ups**
-  for messages from Home Assistant, and the car's **GPS position** and **AdBlue** data for
-  Home Assistant ([docs/HMI_MODULE.md](docs/HMI_MODULE.md)).
+  for messages from Home Assistant, and the car's **GPS position**, **AdBlue** data and
+  **engine running** state for Home Assistant ([docs/HMI_MODULE.md](docs/HMI_MODULE.md)).
 - An **SD-card installer** for the M.I.B. green menu: installs, updates, checks and removes
   everything **without an Ethernet adapter and without SSH**.
 

@@ -88,9 +88,14 @@
  *           ATTR 4 (AdBlue, start/stop, BCmE consumption, view options), same pattern as gps,
  *           only while the daemon is enabled and ignition=1; the listeners only copy numbers; the
  *           worker writes /tmp/hamib_extra (key=value lines) at most every 5 s when a value changed.
+ *   engine  (0.9, part of extra; hmi.conf "engine=off" turns it off, "engine_period=<s>" sets the
+ *           period, 2..60, default 4) HaExtra: DSICarVehicleStates ATTR 14 (engineSpeed) subscribed
+ *           for one short window per period only, engine_running=0|1|-1 in /tmp/hamib_extra,
+ *           written at once when it changes.
  *   The worker stats messages.log and /tmp/hamib_status every 2 s while a feature is on (10 s
- *   while the ignition is off or the daemon is not running); a file is read only when its size
- *   or time changed.
+ *   while the ignition is off or the daemon is not running; 4 s with the engine sampler on, so
+ *   that the first engine window follows the ignition promptly); a file is read only when its
+ *   size or time changed.
  *
  * Modes, from /mnt/ota/app/hamib/hmi.conf ("mode=probe|on|off", "target_screen=<id>",
  * "target_drawer=<id>", "row_style=submenu|checkbox"); no file or no mode = probe:
@@ -163,8 +168,8 @@ import de.esolutions.hmi.widgets.audi.evo.widgets.menu.MenuItemController;
 import de.esolutions.hmi.widgets.audi.evo.widgets.menu.MenuItemIndex;
 
 public final class HaCarUi implements Runnable {
-    static final String VERSION = "hmi 0.8 (K3346)";
-    static final String MENU_VERSION = "0.8";
+    static final String VERSION = "hmi 0.9 (K3346)";
+    static final String MENU_VERSION = "0.9";
     static final int MODE_OFF = HamibFiles.MODE_OFF, MODE_PROBE = HamibFiles.MODE_PROBE, MODE_ON = HamibFiles.MODE_ON;
 
     /* Models (Car module 6, index = id % 100000; the stock Car models end at 602332). */
@@ -260,6 +265,7 @@ public final class HaCarUi implements Runnable {
     private static final long START_DELAY_MS = 15000L;      // probe only
     static final long POLL_MS = 2000L;                       // re-read while shown; 0.6 side work
     static final long SLOW_POLL_MS = 10000L;                 // 0.6 side work, ignition off / no daemon
+    static final long ENGINE_SLOW_POLL_MS = 4000L;           // 0.9: the same with the engine sampler on
     static final long VERIFY_SHOWN_MS = 900000L;             // 15 min shown: re-check on the HMI thread
     private static final long PROBE_RESCAN_MS = 10000L;
     private static final int PROBE_RESCANS = 180;           // 30 minutes
@@ -342,6 +348,8 @@ public final class HaCarUi implements Runnable {
     static volatile boolean gpsOn;
     /* 0.8: the extra DSI subscriptions (HaExtra), hmi.conf "extra=off" turns them off */
     static volatile boolean extraOn;
+    /* 0.9: the engine sampler of HaExtra (needs extraOn), hmi.conf "engine=off" turns it off */
+    static volatile boolean engineOn;
     /* 0.7: add the focus cursor to the page's list (hmi.conf "cursor=off" = 0.6); default on, also in the tests */
     static volatile boolean cursorOn = true;
     /* Test hook: >= 0 replaces the clock (IFrameworkAccess.getMonotonicTime, ms). */
@@ -428,6 +436,11 @@ public final class HaCarUi implements Runnable {
             popupsOn = m == MODE_ON && HamibFiles.featureOn(conf, "popups");
             gpsOn = m == MODE_ON && HamibFiles.featureOn(conf, "gps");
             extraOn = m == MODE_ON && HamibFiles.featureOn(conf, "extra");
+            engineOn = extraOn && HamibFiles.featureOn(conf, "engine");
+            int period = HamibFiles.enginePeriodS(conf);
+            if (engineOn) {
+                HaExtra.enginePeriodMs = period * 1000L;
+            }
             cursorOn = HamibFiles.featureOn(conf, "cursor");
             mode = m;
             StringBuffer sb = new StringBuffer(160).append("start, ").append(VERSION).append(", mode ")
@@ -440,7 +453,11 @@ public final class HaCarUi implements Runnable {
                 }
                 sb.append(", popups ").append(popupsOn ? "on" : "off (hmi.conf)").append(", gps ")
                         .append(gpsOn ? "on" : "off (hmi.conf)").append(", extra ")
-                        .append(extraOn ? "on" : "off (hmi.conf)");
+                        .append(extraOn ? "on" : "off (hmi.conf)").append(", engine ")
+                        .append(engineOn ? "on" : extraOn ? "off (hmi.conf)" : "off (extra off)");
+                if (engineOn && period != HamibFiles.ENGINE_PERIOD_DEFAULT_S) {
+                    sb.append(" (every ").append(period).append(" s)");
+                }
                 if (submenu) {
                     sb.append(", cursor ").append(cursorOn ? "on" : "off (hmi.conf)");
                 }
@@ -451,6 +468,7 @@ public final class HaCarUi implements Runnable {
             popupsOn = false;
             gpsOn = false;
             extraOn = false;
+            engineOn = false;
             HaLog.w("start, mode off (error): ", t);
         }
     }
@@ -1825,7 +1843,8 @@ public final class HaCarUi implements Runnable {
         }
         HaLog.flush();
         if (shown) {
-            return POLL_MS;
+            long ew = HaExtra.engineWait;                           // 0.9: an engine window ends on time
+            return extraOn && engineOn && ew > 0L && ew < POLL_MS ? ew : POLL_MS;
         }
         return side;
     }
@@ -1850,7 +1869,7 @@ public final class HaCarUi implements Runnable {
         boolean known = HamibFiles.statusFlag(stCache, "ignition_known", 1) != 0;
         boolean ignOn = stFound && ign == 1;
         boolean ignOff = stFound && ign == 0 && known;
-        long wait = ignOn || (stFound && !ignOff) ? POLL_MS : SLOW_POLL_MS;
+        long wait = ignOn || (stFound && !ignOff) ? POLL_MS : extraOn && engineOn ? ENGINE_SLOW_POLL_MS : SLOW_POLL_MS;
         if (popupsOn) {
             long gate = popupRound(now, ignOff);
             if (gate > 0L && gate < wait) {
@@ -1872,6 +1891,11 @@ public final class HaCarUi implements Runnable {
             String why = !stFound ? "daemon status missing" : !enabled ? "daemon disabled"
                     : !ignOn ? (ignOff ? "ignition off" : "ignition unknown") : "";
             HaExtra.step(ignOn && enabled, why, now, framework);
+            // 0.9: an engine window open, or the next one due before the next round
+            long ew = HaExtra.engineWait;
+            if (ew > 0L && ew < wait) {
+                wait = ew;
+            }
         }
         return wait;
     }

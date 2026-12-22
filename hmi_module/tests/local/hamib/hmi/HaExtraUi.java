@@ -160,6 +160,7 @@ final class HaExtraUi {
         HaCarUi.popupsOn = false;
         HaCarUi.gpsOn = false;
         HaCarUi.extraOn = true;
+        HaCarUi.engineOn = false;                   // 0.9: the engine sampler has its own test (HaEngineUi)
         HaCarUi.shownRows = 0;
         HaCarUi.subShown = 0;
         HaCarUi.prefetch = false;

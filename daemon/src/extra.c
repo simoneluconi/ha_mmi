@@ -1,4 +1,4 @@
-/* hamib: AdBlue data from the HMI module's extra file. See extra.h. */
+/* hamib: AdBlue data and engine_running from the HMI module's extra file. See extra.h. */
 #include "extra.h"
 #include "util.h"
 
@@ -8,8 +8,8 @@
 
 /* Map lines of the published sensors. The method is the file key the value comes from; the
  * values are set by extra_eval, so only the meta data (unit, class, icon, name, enum options,
- * @slow, @diag) of these lines is used. Every sensor is @slow: AdBlue changes never open a
- * coalescing window. */
+ * @slow, @diag) of these lines is used. The AdBlue sensors are @slow: their changes never open
+ * a coalescing window. engine_running is not: a start or stop is pushed at once (automations). */
 const char *const extra_lines[XS_N] = {
     [XS_RANGE] = "hamib_extra#scr_range - adblue_range int km distance mdi:water AdBlue range @slow",
     [XS_LEVEL] = "hamib_extra#scr_level - adblue_level int % - mdi:water-percent AdBlue level @slow",
@@ -21,6 +21,7 @@ const char *const extra_lines[XS_N] = {
                 "AdBlue tank volume @slow @diag",
     [XS_STATUS] = "hamib_extra#scr_status - adblue_status enum:0=init,1=normal,2=warning_1,3=warning_2,"
                   "4=system_error,5=tilt,6=frozen,7=warning_3 - enum mdi:water-check AdBlue status @slow",
+    [XS_ENGINE] = "hamib_extra#engine_running - engine_running bool - running mdi:engine Engine running",
 };
 
 const char *const extra_scr_states[8] = {"init", "normal", "warning_1", "warning_2",
@@ -32,7 +33,8 @@ static const char *const k_keys[XK_N] = {
     [XK_SCR_RANGE_UNIT] = "scr_range_unit", [XK_SCR_LEVEL] = "scr_level",
     [XK_SCR_REFILL_MIN] = "scr_refill_min", [XK_SCR_REFILL_MAX] = "scr_refill_max",
     [XK_SCR_TANK_VOLUME] = "scr_tank_volume", [XK_SCR_VOLUME_UNIT] = "scr_volume_unit",
-    [XK_SCR_STATUS] = "scr_status",
+    [XK_SCR_STATUS] = "scr_status", [XK_VIEW_ENGINE_SPEED] = "view_engine_speed",
+    [XK_ENGINE_RUNNING] = "engine_running",
 };
 
 /* no libm (see map.c) */
@@ -172,14 +174,42 @@ static void put_volume(const struct extra_data *d, struct extra_out *o, int i, i
         put_null(o, i); /* nan, implausible, or another unit */
 }
 
+/* engine_running: on/off from the module's samples, null when unknown or not on this car,
+ * kept when the file has no value (no sample yet in this ignition cycle, engine=off). */
+static void engine_eval(const struct extra_data *d, struct extra_out *o)
+{
+    int x;
+    if (d->has[XK_VIEW_ENGINE_SPEED] && ival(d, XK_VIEW_ENGINE_SPEED) == 0) {
+        o->engine = EW_NOT_EXISTING; /* the car says it has no engine speed */
+        put_null(o, XS_ENGINE);
+        return;
+    }
+    if (!d->has[XK_ENGINE_RUNNING]) {
+        o->engine = EW_NONE;
+        return;
+    }
+    x = ival(d, XK_ENGINE_RUNNING);
+    if (x == 0 || x == 1) {
+        o->engine = x ? EW_RUNNING : EW_STOPPED;
+        o->set[XS_ENGINE] = 1;
+        o->v[XS_ENGINE].t = JT_BOOL;
+        scopy(o->v[XS_ENGINE].s, sizeof o->v[XS_ENGINE].s, x ? "true" : "false", (size_t)-1);
+    } else {
+        o->engine = EW_UNKNOWN; /* -1, or anything else */
+        put_null(o, XS_ENGINE);
+    }
+}
+
 void extra_eval(const struct extra_data *d, struct extra_out *o)
 {
     int i, view, x;
     memset(o, 0, sizeof *o);
     if (d->state != EXTRA_ON) {
         o->why = XW_PAUSED;
+        o->engine = EW_NONE;
         return;
     }
+    engine_eval(d, o); /* not gated by the AdBlue view options and validity below */
     if (ival(d, XK_VINFO_N) <= 0 || !d->has[XK_SCR_VIEW]) {
         o->why = XW_NO_DATA;
         return;
@@ -192,7 +222,7 @@ void extra_eval(const struct extra_data *d, struct extra_out *o)
     view = ival(d, XK_SCR_VIEW);
     if (view == 0) { /* the car says AdBlue does not exist */
         o->why = XW_NOT_EXISTING;
-        for (i = 0; i < XS_N; i++)
+        for (i = 0; i < XS_ADBLUE_N; i++)
             put_null(o, i);
         return;
     }
@@ -253,6 +283,18 @@ const char *extra_why(int why)
     case XW_NOT_EXISTING: return "not existing on this car (scr_view=0), values cleared";
     case XW_NOT_ACCESSIBLE: return "not accessible, last values kept: scr_view";
     case XW_INVALID: return "data not valid, last values kept: scr_valid";
+    }
+    return "?";
+}
+
+const char *extra_engine_why(int engine)
+{
+    switch (engine) {
+    case EW_NONE: return "no value in the file, last value kept";
+    case EW_RUNNING: return "running";
+    case EW_STOPPED: return "stopped";
+    case EW_UNKNOWN: return "unknown (no valid engine speed), null";
+    case EW_NOT_EXISTING: return "not existing on this car (view_engine_speed=0), null";
     }
     return "?";
 }

@@ -285,7 +285,7 @@ running too.
 | Interior temperature | no DSI field for it | from firmware |
 | Seat heating and ventilation, climate set temperatures, A/C compressor flag | zone view options and `airconAC` NOT_EXISTING; updates invalid | verified on car |
 | Headlight low/high/fog, daytime running lights, ACC | MidFrequent fields always 0 (see above); only night design usable | verified on car |
-| Engine speed / vehicle speed (`DynamicVehicleInfoHighFrequent`) | their view options exist: `engineSpeed` and `vehicleSpeed` are state 2 (normal) in `DynamicVehicleInfoHighFrequentViewOptions` (attribute 12, subscribed by the HMI module). The data attribute (14) is not subscribed, by the stock HMI (its Sport and driving school components are not active on this car) or by the module (update rate), so no value is read | view options verified on car, data not read |
+| Engine speed / vehicle speed (`DynamicVehicleInfoHighFrequent`) as values | their view options exist: `engineSpeed` and `vehicleSpeed` are state 2 (normal) in `DynamicVehicleInfoHighFrequentViewOptions` (attribute 12, subscribed by the HMI module). The data attribute (14) is not subscribed by the stock HMI (its Sport and driving school components are not active on this car); the HMI module 0.9 subscribes it only in short windows for [engine running](#engine-running) and publishes no speed | view options verified on car, values not yet seen |
 | Torque / boost (`DynamicVehicleInfoHighFrequent`), `SemiStaticVehicleData` | the interfaces exist, but their HMI components (Sport, driving school) are not active on this car, so the passive tracer never shows them | verified on car (absence), layout from firmware, coding inferred |
 | Battery voltage | MidFrequent field 16 always 0.0; its view option (`DynamicVehicleInfoMidFrequentViewOptions` field 15 `batteryVoltage`) is NOT_EXISTING through the HMI module's active subscription (`view_batt_voltage=0`) | verified on car |
 | Start/stop state | `DSICarEco` `StartStopViewOptions` and `updateStartStopState`, subscribed by the HMI module: both arrive with the validity flag *invalid* (`ssview_valid=2`, `startstop_valid=2`) | verified on car |
@@ -310,6 +310,33 @@ turns `level` into tank segments with the thresholds 0/16/33/50/66/83/100 (12 l 
 segments) or 0/8/16/25/33/41/50/58/66/75/83/91/100 (24 l, 12 segments) (**from firmware**): so
 `level` is a percent, **inferred** (consistent with 45 % of a 12 l tank and 6 l to refill; the
 car shows no level to compare with).
+
+## Engine running
+
+There is no low-rate "engine running" signal on this car. Checked in the K3346 classes (`javap`
+of the converted image: listener methods, struct fields, constants) and in the saved captures
+(`capture1`, ignition on with the engine off, against `capture2_engine`, engine running at a
+standstill; plus the light, climate and drive captures):
+
+| Candidate | Finding | Tag |
+|---|---|---|
+| `DSICarVehicleStatesListener` (15 `update*`) | no engine state. `OilLevelData.warnings` has `OILLEVELWARNINGS_RUNNINGENGINE` (8), but it is 4 (OK) in `capture2_engine` with the engine running, as with the engine off | from firmware, verified on car |
+| `DynamicVehicleInfoMidFrequent` (22 fields, subscribed by the stock HMI) | no engine field; between the engine-off and the engine-running captures only the gearbox oil temperature, the brake and the selector differ | verified on car |
+| `DSIPowerManagementListener` | `ClampSignal {clampS, clamp15, clampX, clamp50}`: ignition and starter (`clamp50` = cranking only); `PowerManagementState` 1 with the ignition on; `BEMState`. The stock `PowerEventDispatcher` and `Navigation` use only the clamps. No capture has an engine start with `DSIPowerManagement` traced, but nothing in the API says "running" | from firmware |
+| `DSIGeneralVehicleStatesListener` (25 methods) | standstill, reverse gear, parking brake, velocity thresholds, day/night design; no engine state (`TLOSTARTSTOPINFO_*` belong to the traffic-light setter `setTLOData`) | from firmware |
+| `DSICarEcoListener` | `updateStartStopState` (`STARTSTOPSTATE_*`) and its view options: subscribed by the HMI module, both arrive *invalid* on this car | verified on car |
+| `DSICarKombiListener` (~100 methods) | trip computer, service, HUD, displays: no engine state. Indirect only: while idling, `updateBCShortTermAverageConsumption1` (unit km/l) drops every ~30 s (fuel used, no distance); the "since start" time ticks once a minute with the engine off too. Too slow and only at a standstill | verified on car |
+| `DSICarDrivingCharacteristicsListener`, `DSICarComfortListener` | drive select (`CHARISMAFUNCTIONS_ENGINESTARTSTOP` is a profile setting), suspension, tyres, locks, wipers, brakes: settings, no engine state | from firmware |
+| `DSICarHybridListener` | `HybridEnergyFlowState.iCEState` (combustion engine state) exists, for hybrids; the interface is not traced, no stock component subscribes it on this car | from firmware, inferred not available |
+| `DynamicVehicleInfoHighFrequent` (`DSICarVehicleStates` attribute 14) | `engineSpeed` (int, rpm; a published log of the stock Sport page shows 699 at idle). View option state 2 on the test car (HMI module, attribute 12). The stock users (`SportComponentEvo`, `AbstractDrivingSchoolComponent`, `AbstractAddInfoTADComponent`) draw gauges from each update; there is no throttle on the Java side, so the rate is set by the native service and is not known from the firmware | from firmware, view option verified on car |
+
+So `engine_running` comes from `engineSpeed`, sampled by the HMI module 0.9 in short windows
+(0.6 s, at most 1.5 s, every `engine_period` = 4 s by default) to bound the extra DSITracer
+lines: running at >= 400 rpm, stopped at <= 100 rpm, the previous state in between. Details:
+[hmi_module/README.md](../../hmi_module/README.md#engine-sampler),
+[daemon/README.md](../../daemon/README.md#engine-running). The thresholds, the update rate (the
+module logs the updates per window) and the behaviour at a stall are to be checked in the car.
+**inferred** until then.
 
 Other trains and other cars may well differ: a car with door status on the infotainment bus, or an
 HMI build that subscribes the high-frequent data, would show more. Check the view options first.

@@ -265,6 +265,20 @@ public final class HamibFiles {
         return !"off".equals(parse(confText).get(key));
     }
 
+    /* 0.9 engine sampler: hmi.conf "engine_period" in seconds */
+    public static final int ENGINE_PERIOD_DEFAULT_S = 4;
+    public static final int ENGINE_PERIOD_MIN_S = 2;
+    public static final int ENGINE_PERIOD_MAX_S = 60;
+
+    /**
+     * hmi.conf "engine_period=<s>" (0.9): seconds between two engine windows, 2..60; no key, not a
+     * whole number or out of range = ENGINE_PERIOD_DEFAULT_S.
+     */
+    public static int enginePeriodS(String confText) {
+        long s = toLong((String) parse(confText).get("engine_period"), -1);
+        return s >= ENGINE_PERIOD_MIN_S && s <= ENGINE_PERIOD_MAX_S ? (int) s : ENGINE_PERIOD_DEFAULT_S;
+    }
+
     /**
      * A 0/1 key of /tmp/hamib_status as the daemon writes it ("%d"): 1, 0, or dflt when the key
      * is missing or not a number.

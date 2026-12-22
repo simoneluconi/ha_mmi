@@ -1,8 +1,26 @@
 /*
- * hamib HMI module (0.8): active DSI subscriptions for data the stock HMI does not
- * subscribe to on this car (AdBlue, start/stop, efficiency-program consumption) and the view
- * options that say whether the car has them. The values go to /tmp/hamib_extra for the daemon;
- * nothing depends on the DSITracer seeing our subscriptions. Plan section 17.
+ * hamib HMI module (0.8, engine sampler 0.9): active DSI subscriptions for data the stock HMI
+ * does not subscribe to on this car (AdBlue, start/stop, efficiency-program consumption) and the
+ * view options that say whether the car has them. The values go to /tmp/hamib_extra for the
+ * daemon; nothing depends on the DSITracer seeing our subscriptions. Plan section 17.
+ *
+ * 0.9 engine sampler (hmi.conf "engine=off" turns it off, "engine_period=<s>" sets the period):
+ * the car has no low-rate "engine running" signal (StartStopState and BCmE are invalid on the
+ * test car, ClampSignal has only clamp15 / clamp50 = cranking, OilLevelData.warnings stays 4 with
+ * the engine running, MidFrequent has no engine field), so whether the engine runs comes from
+ * DynamicVehicleInfoHighFrequent.engineSpeed (rpm), DSICarVehicleStates ATTR 14. That attribute
+ * updates at a high rate (the stock Sport page draws gauges from it; no Java-side throttle in
+ * SportComponentEvo / AbstractDrivingSchoolComponent) and DSICarVehicleStates is traced at
+ * "full", so every update is also a line in the DSITracer stream. It is therefore subscribed
+ * only for one short WINDOW per period: setNotification({14}) with the same HaVsListener, at
+ * least ENGINE_WINDOW_MS (the LAST value counts: a first value may be the provider's cached
+ * one), at most ENGINE_WINDOW_MAX_MS, then clearNotification({14}). Only while the view option
+ * engineSpeed (ATTR 12) is 2 (exists) and the extra subscriptions are on (ignition on, daemon
+ * enabled). running = engineSpeed >= ENGINE_ON_RPM, stopped = engineSpeed <= ENGINE_OFF_RPM,
+ * in between (cranking, spinning down) = the previous state (stopped if none): hysteresis.
+ * ENGINE_MISSES windows in a row without a valid value = unknown (-1). A change is written to
+ * /tmp/hamib_extra at once (not after the 5 s of the other values), as engine_running=0|1|-1;
+ * the key is left out until the first window of an ignition cycle.
  *
  * Services, attributes and listener methods (javap of the K3346 lsd.jxe; the attribute id of
  * every update method checked in the stock dispatchers, e.g. DSICarEcoDispatcher.
@@ -12,7 +30,8 @@
  *                            subscribes exactly {11, 18})
  *                         13 updateDynamicVehicleInfoMidFrequentViewOptions (15 batteryVoltage)
  *                         12 updateDynamicVehicleInfoHighFrequentViewOptions (1 engineSpeed,
- *                            12 vehicleSpeed); NOT 14, the high-frequency data itself
+ *                            12 vehicleSpeed); 14 updateDynamicVehicleInfoHighFrequent (1
+ *                            engineSpeed) only in the 0.9 engine windows, never all the time
  *   DSICarEco             1 updateBCmEViewOptions (1 consumption), 3 updateBCmEConsumption(
  *                         consumptionValue, maxConsumptionValue, consumptionUnit, validFlag) (the
  *                         stock AbstractConsumerDisplayComponent log text), 12
@@ -56,6 +75,7 @@ import org.dsi.ifc.careco.StartStopViewOptions;
 import org.dsi.ifc.carkombi.BCViewOptions;
 import org.dsi.ifc.carkombi.DSICarKombi;
 import org.dsi.ifc.carvehiclestates.DSICarVehicleStates;
+import org.dsi.ifc.carvehiclestates.DynamicVehicleInfoHighFrequent;
 import org.dsi.ifc.carvehiclestates.DynamicVehicleInfoHighFrequentViewOptions;
 import org.dsi.ifc.carvehiclestates.DynamicVehicleInfoMidFrequentViewOptions;
 import org.dsi.ifc.carvehiclestates.DynamicVehicleInfoSCR;
@@ -102,6 +122,18 @@ final class HaExtra implements ServiceTrackerCustomizer {
     static final int ASYNC_MAX = 3;                 // asyncExceptions per service and ignition cycle
     static final int VIEW_LOG_MAX = 40;             // "extra view changed" lines per module run
 
+    /* 0.9 engine sampler: DSICarVehicleStates ATTR 14 in short windows (see the header). */
+    static final int[] ENGINE_ATTRS = new int[] {14};
+    static final int ENGINE_VIEW_PAIR = 1;          // engineSpeed: pair 1 of the ATTR 12 view options
+    static final long ENGINE_WINDOW_MS = 600L;
+    static final long ENGINE_WINDOW_MAX_MS = 1500L;
+    static final int ENGINE_ON_RPM = 400;           // idle is about 700; cranking about 200-300
+    static final int ENGINE_OFF_RPM = 100;
+    static final int ENGINE_MISSES = 3;
+    static final int ENGINE_STATS_EVERY = 100;      // a statistics line every 100 windows
+    /* set by HaCarUi.loadConfig from hmi.conf ("engine", "engine_period") */
+    static volatile long enginePeriodMs = HamibFiles.ENGINE_PERIOD_DEFAULT_S * 1000L;
+
     static String extraPath = HamibFiles.EXTRA;
 
     /* ---- written by the DSI threads (on*), read by the worker; guarded by VAL ---- */
@@ -119,6 +151,8 @@ final class HaExtra implements ServiceTrackerCustomizer {
     private static final float[] FLO = new float[3];
     private static final int[] ASYNC_N = new int[SERVICES];
     private static final int[] ASYNC_CODE = new int[SERVICES];
+    /* 0.9: the last DynamicVehicleInfoHighFrequent (ATTR 14): engineSpeed, validity, count */
+    private static int engRpm = -1, engValid, engSeq;
 
     /* ---- the tracked services (tracker callbacks write, the worker reads); guarded by SVC ---- */
     private static final Object SVC = new Object();
@@ -149,6 +183,21 @@ final class HaExtra implements ServiceTrackerCustomizer {
     private static String writtenCmp;
     private static long lastWrite = Long.MIN_VALUE;
     static int subscribes, releases, writes, writeFails, errors;   // test / log counters
+
+    /* ---- 0.9 engine sampler, worker only ---- */
+    static boolean engSubscribed;                  // ATTR 14 subscribed: a window is open
+    private static long engOpenedAt;
+    private static long engNextAt = Long.MIN_VALUE;
+    private static int engSeqAtOpen;
+    /* -2 no window yet in this ignition cycle (key left out), -1 unknown, 0 stopped, 1 running */
+    static int engRunning = -2;
+    private static int engWritten = -2;            // engRunning of the last file written
+    private static int engMisses;
+    private static String engViewLogged = "";      // the view state last logged ("" = none)
+    static int engWindows, engSamples, engUpdates; // windows opened, with a valid value, updates seen
+    private static int engStatN, engStatSum, engStatMax;
+    /* ms until the worker should look again for the sampler (0 = no need), read by HaCarUi.sideWork */
+    static long engineWait;
 
     private final int idx;
 
@@ -294,6 +343,24 @@ final class HaExtra implements ServiceTrackerCustomizer {
                 }
                 VALID[G_HIGHVIEW] = valid;
                 SEQ[G_HIGHVIEW]++;
+            }
+        } catch (Throwable ignored) {
+            // never into the DSI dispatcher
+        }
+    }
+
+    /** DSICarVehicleStates ATTR 14 (0.9, only during an engine window): engineSpeed only. */
+    static void onHigh(DynamicVehicleInfoHighFrequent o, int valid) {
+        try {
+            synchronized (VAL) {
+                if (o == null) {
+                    engRpm = -1;
+                    engValid = 0;
+                } else {
+                    engRpm = o.engineSpeed;
+                    engValid = valid;
+                }
+                engSeq++;
             }
         } catch (Throwable ignored) {
             // never into the DSI dispatcher
@@ -539,6 +606,9 @@ final class HaExtra implements ServiceTrackerCustomizer {
                 }
                 if (lost != seenLost[i]) {
                     seenLost[i] = lost;
+                    if (i == S_VS) {
+                        engSubscribed = false;  // the engine window went with the service
+                    }
                     if (subscribed[i]) {
                         subscribed[i] = false;  // the service went away, with its subscriptions
                         HaLog.w(new StringBuffer(80).append("extra: ").append(SHORT[i])
@@ -546,11 +616,13 @@ final class HaExtra implements ServiceTrackerCustomizer {
                     }
                 }
             }
+            engineWait = 0L;
             if (!want) {
                 if (cycleOn || anyTracker()) {
                     releaseAll(reason);
                 }
                 cycleOn = false;
+                engRunning = -2;            // not sampled while paused: the key is left out
                 state = "paused";
                 why = reason;
                 consume(now);
@@ -563,6 +635,10 @@ final class HaExtra implements ServiceTrackerCustomizer {
                     gaveUp[i] = false;
                     retryAt[i] = Long.MIN_VALUE;
                 }
+                engRunning = -2;            // the engine: first window of this cycle at once
+                engMisses = 0;
+                engNextAt = Long.MIN_VALUE;
+                engViewLogged = "";
             }
             state = "on";
             why = "";
@@ -575,6 +651,9 @@ final class HaExtra implements ServiceTrackerCustomizer {
                 ctx = bc;
                 for (int i = 0; i < SERVICES; i++) {
                     service(i, now, bc);
+                }
+                if (HaCarUi.engineOn) {
+                    engine(now);
                 }
             }
             consume(now);
@@ -638,6 +717,127 @@ final class HaExtra implements ServiceTrackerCustomizer {
         }
     }
 
+    /**
+     * Worker, 0.9 engine sampler, one round (extra subscriptions on, HaCarUi.engineOn): close a
+     * window that is due and evaluate it, or open the next one when the period has passed. Sets
+     * engineWait (when to look again). Never throws.
+     */
+    private static void engine(long now) {
+        try {
+            DSIBase s;
+            synchronized (SVC) {
+                s = svc[S_VS];
+            }
+            if (s == null || !subscribed[S_VS] || listeners[S_VS] == null) {
+                engSubscribed = false;      // no service: no window (it went with the service)
+                return;
+            }
+            int seq, rpm, valid, viewSeq, view;
+            synchronized (VAL) {
+                seq = engSeq;
+                rpm = engRpm;
+                valid = engValid;
+                viewSeq = SEQ[G_HIGHVIEW];
+                view = VIEW[G_HIGHVIEW][2 * ENGINE_VIEW_PAIR];
+            }
+            if (engSubscribed) {
+                int n = seq - engSeqAtOpen;
+                long open = now - engOpenedAt;
+                if (open >= 0L && open < ENGINE_WINDOW_MAX_MS && (n <= 0 || open < ENGINE_WINDOW_MS)) {
+                    engineWait = (n <= 0 ? ENGINE_WINDOW_MAX_MS : ENGINE_WINDOW_MS) - open;
+                    return;                 // the window stays open a little longer
+                }
+                engClose(s);
+                engEvaluate(n, rpm, valid, open);
+                engNextAt = engOpenedAt + enginePeriodMs;
+                engineWait = engNextAt - now;
+                return;
+            }
+            // closed: the view option decides whether there is anything to sample
+            String vs = viewSeq == 0 ? "" : view == 2 ? "2" : String.valueOf(view);
+            if (!vs.equals(engViewLogged)) {
+                engViewLogged = vs;
+                if (vs.length() > 0 && view != 2) {
+                    HaLog.w(new StringBuffer(96).append("engine: view option engineSpeed ").append(view)
+                            .append(view == 0 ? " (not existing)" : " (not accessible)").append(", not sampled")
+                            .toString());
+                }
+            }
+            if (viewSeq == 0) {
+                return;                     // ATTR 12 not here yet (it comes with the subscription)
+            }
+            if (view != 2) {
+                engRunning = view == 0 ? -1 : engRunning == -2 ? -2 : -1;
+                return;
+            }
+            if (engNextAt != Long.MIN_VALUE && now < engNextAt) {
+                engineWait = engNextAt - now;
+                return;
+            }
+            s.setNotification(ENGINE_ATTRS, listeners[S_VS]);
+            engSubscribed = true;
+            engOpenedAt = now;
+            engSeqAtOpen = seq;
+            engWindows++;
+            engineWait = ENGINE_WINDOW_MS;
+        } catch (Throwable t) {
+            if (errors++ % 60 == 0) {
+                HaLog.w("engine: error: ", t);
+            }
+            engSubscribed = false;
+            engNextAt = now + enginePeriodMs;
+        }
+    }
+
+    /** Worker: clearNotification of the engine window (ATTR 14 only). Never throws. */
+    private static void engClose(DSIBase s) {
+        engSubscribed = false;
+        try {
+            if (s != null && listeners[S_VS] != null) {
+                s.clearNotification(ENGINE_ATTRS, listeners[S_VS]);
+            }
+        } catch (Throwable ignored) {
+            // the service may be gone; the window is closed for us anyway
+        }
+    }
+
+    /** Worker: the result of one window: n updates, the last engineSpeed and validity. */
+    private static void engEvaluate(int n, int rpm, int valid, long open) {
+        if (n > 0) {
+            engUpdates += n;
+            engStatN++;
+            engStatSum += n;
+            if (n > engStatMax) {
+                engStatMax = n;
+            }
+        }
+        if (engWindows == 1 || engStatN >= ENGINE_STATS_EVERY) {
+            HaLog.w(new StringBuffer(128).append("engine: window ").append(engWindows).append(": ").append(n)
+                    .append(" updates in ").append(open).append(" ms, engineSpeed ").append(rpm).append(", valid ")
+                    .append(valid).append("; last ").append(engStatN).append(" windows: ").append(engStatSum)
+                    .append(" updates, max ").append(engStatMax).toString());
+            engStatN = 0;
+            engStatSum = 0;
+            engStatMax = 0;
+        }
+        int prev = engRunning;
+        int next;
+        if (n > 0 && valid == 1 && rpm >= 0) {
+            engMisses = 0;
+            engSamples++;
+            next = rpm >= ENGINE_ON_RPM ? 1 : rpm <= ENGINE_OFF_RPM ? 0 : prev == 1 ? 1 : 0;
+        } else {
+            engMisses++;
+            next = engMisses >= ENGINE_MISSES ? -1 : prev;
+        }
+        engRunning = next;
+        if (next != prev && next != -2) {
+            HaLog.w(new StringBuffer(96).append("engine: ").append(next == 1 ? "running" : next == 0 ? "stopped"
+                    : "unknown").append(" (engineSpeed ").append(rpm).append(", valid ").append(valid).append(", ")
+                    .append(n).append(" updates in ").append(open).append(" ms)").toString());
+        }
+    }
+
     /** Worker: an asyncException of a service releases it; the 3rd in a cycle stops it until the next. */
     private static void asyncs(long now) {
         for (int i = 0; i < SERVICES; i++) {
@@ -681,6 +881,9 @@ final class HaExtra implements ServiceTrackerCustomizer {
             s = svc[i];
         }
         boolean was = subscribed[i];
+        if (i == S_VS && engSubscribed) {
+            engClose(s);                    // an open engine window first (its own attribute)
+        }
         try {
             if (was && s != null && listeners[i] != null) {
                 s.clearNotification(ATTRS[i], listeners[i]);
@@ -719,6 +922,9 @@ final class HaExtra implements ServiceTrackerCustomizer {
             for (int g = 0; g < GROUPS; g++) {
                 sb.append(' ').append(GNAME[g]).append(' ').append(SEQ[g]);
             }
+        }
+        if (HaCarUi.engineOn) {
+            sb.append("; engine windows ").append(engWindows).append(", with a value ").append(engSamples);
         }
         HaLog.w(sb.toString());
     }
@@ -759,15 +965,18 @@ final class HaExtra implements ServiceTrackerCustomizer {
         if (cmp.equals(writtenCmp)) {
             return;
         }
-        if (lastWrite != Long.MIN_VALUE && now >= lastWrite && now - lastWrite < WRITE_MS) {
+        // 0.9: a change of engine_running is written at once (automations), the rest at most every 5 s
+        if (lastWrite != Long.MIN_VALUE && now >= lastWrite && now - lastWrite < WRITE_MS && engRunning == engWritten) {
             return;
         }
+        int engNow = engRunning;
         StringBuffer file = new StringBuffer(cmp.length() + 256).append("ts=").append(HaCarUi.uptimeMs(now)).append('\n')
                 .append(body(true));
         boolean ok = HamibFiles.writeAtomic(extraPath, file.toString());
         lastWrite = now;
         if (ok) {
             writtenCmp = cmp;
+            engWritten = engNow;
             writes++;
             if (writes == 1 || writes % 60 == 0) {
                 HaLog.w(new StringBuffer(96).append("extra: written (").append(writes).append("), ").append(file.length())
@@ -852,6 +1061,16 @@ final class HaExtra implements ServiceTrackerCustomizer {
             }
             if (gText[g] != null) {
                 sb.append(gText[g]);
+            }
+        }
+        if (HaCarUi.engineOn) {
+            // 0.9: windows opened, windows with a valid value, ATTR 14 updates (counters, not compared)
+            if (withCounts) {
+                sb.append("engine_windows=").append(engWindows).append("\nengine_n=").append(engSamples)
+                        .append("\nengine_updates=").append(engUpdates).append('\n');
+            }
+            if (engRunning != -2) {
+                sb.append("engine_running=").append(engRunning).append('\n');
             }
         }
         return sb.toString();

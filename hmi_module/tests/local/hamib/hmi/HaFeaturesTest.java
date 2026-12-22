@@ -7,7 +7,7 @@
  *   - location: the int -> degrees scale, the line format, km/h, invalid values, the writer
  *     (atomic temp file + rename, in-place fallback), removeOrEmpty for send_location=0;
  *   - 0.8 extra: the hmi.conf switch extra=off, the /tmp/hamib_extra value texts (viewPairs,
- *     floatText).
+ *     floatText); 0.9: engine=off and engine_period (2..60 s, default 4).
  * String "+" is fine here (desktop JDK only).
  *
  * SPDX-License-Identifier: GPL-3.0-or-later
@@ -209,5 +209,18 @@ public class HaFeaturesTest {
         eq("float infinite", "nan", HamibFiles.floatText(Float.POSITIVE_INFINITY));
         eq("float huge", "nan", HamibFiles.floatText(3.0e9f));
         eq("extra path", "/tmp/hamib_extra", HamibFiles.EXTRA);
+        // 0.9 engine sampler switches
+        eq("engine default on", Boolean.TRUE, Boolean.valueOf(HamibFiles.featureOn("mode=on\n", "engine")));
+        eq("engine=off", Boolean.FALSE, Boolean.valueOf(HamibFiles.featureOn("mode=on\nengine=off\n", "engine")));
+        eq("engine=off leaves extra on", Boolean.TRUE, Boolean.valueOf(HamibFiles.featureOn("engine=off\n", "extra")));
+        eq("engine_period default", Integer.valueOf(4), Integer.valueOf(HamibFiles.enginePeriodS("mode=on\n")));
+        eq("engine_period default (no file)", Integer.valueOf(4), Integer.valueOf(HamibFiles.enginePeriodS(null)));
+        eq("engine_period=10", Integer.valueOf(10), Integer.valueOf(HamibFiles.enginePeriodS("engine_period = 10\n")));
+        eq("engine_period=2 (min)", Integer.valueOf(2), Integer.valueOf(HamibFiles.enginePeriodS("engine_period=2\n")));
+        eq("engine_period=60 (max)", Integer.valueOf(60), Integer.valueOf(HamibFiles.enginePeriodS("engine_period=60\n")));
+        eq("engine_period=1 (too short)", Integer.valueOf(4), Integer.valueOf(HamibFiles.enginePeriodS("engine_period=1\n")));
+        eq("engine_period=61 (too long)", Integer.valueOf(4), Integer.valueOf(HamibFiles.enginePeriodS("engine_period=61\n")));
+        eq("engine_period=2.5", Integer.valueOf(4), Integer.valueOf(HamibFiles.enginePeriodS("engine_period=2.5\n")));
+        eq("engine_period=x", Integer.valueOf(4), Integer.valueOf(HamibFiles.enginePeriodS("engine_period=x\n")));
     }
 }

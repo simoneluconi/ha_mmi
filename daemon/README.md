@@ -129,7 +129,7 @@ are git-ignored (`*.conf`).
 | `reboot_path` | `/mnt/ota/app/hamib/reboot.dat` | `reboot_mmi` rate-limit record; empty = kept in memory only (lost with the reboot) |
 | `location_path` | `/tmp/hamib_location` | GPS position written by the HMI module (see [Location](#location)); empty = not read |
 | `location_stale_s` | 600 | a position whose `ts` does not change for this long with the ignition on is stale (0 = never) |
-| `extra_path` | `/tmp/hamib_extra` | AdBlue data written by the HMI module (see [AdBlue](#adblue-extra-file)); empty = not read and no `adblue_*` sensors |
+| `extra_path` | `/tmp/hamib_extra` | AdBlue data and `engine_running` written by the HMI module (see [AdBlue](#adblue-extra-file), [Engine running](#engine-running)); empty = not read and no `adblue_*` / `engine_running` sensors |
 | `log_path`, `log_max_kb`, `log_level` | `/tmp/hamib.log`, 256, 2 | `-` = stderr; levels 0 error … 3 debug |
 | `tunnel_target_port` | 22 | local port the tunnel connects to |
 | `tunnel_idle_s` | 600 | close the tunnel after this long without channel traffic |
@@ -279,6 +279,7 @@ HMI subscribes avoids the gap altogether.
   after a poke push that brought new commands push promptly (one push, ~2 s later; it does not
   repeat).
 - **Location**: see [Location](#location). **AdBlue**: see [AdBlue](#adblue-extra-file).
+  **Engine running**: see [Engine running](#engine-running) (not `@slow`).
 - **Offline**: values stay in RAM until a push is accepted (a value that changes during a push
   stays pending). Network errors back off 15 s → 300 s while the ignition is on. HTTP 401/403
   pauses all pushes for 10 minutes (HA's ip_ban). `state.dat` keeps the last values and which
@@ -383,7 +384,51 @@ scr_status=<SCRSTATE 0..7>
   (NOT_EXISTING, also with the module's own subscription), start/stop state and BCmE
   consumption (`DSICarEco`, validity flag invalid). The view options of engine speed and
   vehicle speed exist (state 2) in `DynamicVehicleInfoHighFrequent`; their data attribute is
-  not subscribed (update rate). See [docs/research/dsi_fields.md](../docs/research/dsi_fields.md).
+  not subscribed all the time (update rate), and no engine speed or vehicle speed value is
+  published: the engine speed is only sampled for [Engine running](#engine-running). See
+  [docs/research/dsi_fields.md](../docs/research/dsi_fields.md).
+
+## Engine running
+
+`engine_running` is a `binary_sensor` (device class `running`, name "Engine running") from the
+same extra file, written by the HMI module 0.9 or later. The car gives the MMI no low-rate
+"engine running" signal (see [docs/research/dsi_fields.md](../docs/research/dsi_fields.md#engine-running)),
+so the module samples `DynamicVehicleInfoHighFrequent.engineSpeed` (`DSICarVehicleStates`
+attribute 14) in short windows: subscribed for 0.6 s (up to 1.5 s when no value comes), once
+every `engine_period` seconds (`hmi.conf`, default 4), only with the ignition on and the engine
+speed view option at 2. The keys hamib reads:
+
+```
+engine_running=<1 running, 0 stopped, -1 unknown>   (left out until the first window of an ignition cycle)
+view_engine_speed=<0 not existing, 1 not accessible, 2 normal, -1 null>
+```
+
+- **Module side** (details: [hmi_module/README.md](../hmi_module/README.md#engine-sampler)):
+  running at `engineSpeed` >= 400 rpm, stopped at <= 100 rpm, in between (cranking, spinning
+  down) the previous state, stopped if there is none; the last value of a window counts. Three
+  windows in a row without a valid value: `-1`. A change of `engine_running` is written at once,
+  not after the 5 s of the other keys.
+- **Declared** like a map line, built into hamib (`extra_lines` in `src/extra.c`):
+  `hamib_extra#engine_running - engine_running bool - running mdi:engine Engine running`.
+  Not `@slow`: a change opens the coalescing window like a tracer value, so a start or a stop
+  reaches Home Assistant within about 2 s (file check) + `coalesce_ms` of the module's write.
+- **Publish rules**: applied only while the ignition is on (`ignition` = 1); with the ignition
+  off or unknown the file's value is ignored. `1` = on, `0` = off, `-1` or anything else = `null`
+  (unknown). `view_engine_speed=0` (the car has no engine speed) = `null`. No `engine_running`
+  key (no window yet in this ignition cycle, `engine=off`, a module before 0.9), `extra_state=paused`
+  and a missing file keep the last value. Not gated by the AdBlue view options or validity.
+- **Ignition off**: at a confirmed ignition off (after `ignition_grace_ms` when it applies)
+  hamib sets `engine_running` off itself, before the final push: no engine runs without
+  terminal 15, and the module stops sampling then. With the ignition on again it stays off until
+  the module's first window says otherwise. The value is stored in `state.dat` like the others.
+- **Log**: each change of the outcome, for example `extra: engine running`,
+  `extra: engine unknown (no valid engine speed), null`, `extra: engine stopped (ignition off)`.
+- **Load**: each window adds the updates of `DynamicVehicleInfoHighFrequent` during that window
+  to the DSITracer stream (the attribute is traced at `full`; one line per update, a few hundred
+  bytes). hamib parses the header of each line and finds no map line for the method: no sensor
+  work. The rate is not known from the firmware; the module logs the update count of its first
+  window and every 100 windows (`/tmp/hamib_hmi.log`), so the car test measures it.
+  `engine_period` (2 to 60 s) trades the delay against that load; `engine=off` turns it off.
 
 ## Power rules
 
@@ -451,7 +496,7 @@ last_push_ok=<uptime s of the last accepted push, 0 = never>
 last_error=<text>
 pending_cmds=<command results waiting for the next push>
 ignition=0|1
-version=0.3.7
+version=0.3.8
 enabled=1  send_location=1  show_popups=1  interval_s=30  tunnel_allowed=1
 parked=0|1  dsi_connected=0|1  boot=<n>  seq=<n>  uptime=<s>
 tunnel=off|connecting|up  ignition_known=0|1  connection=kept|none
@@ -672,7 +717,7 @@ in whole seconds (DNS 2 s per try, final-push retry 5 s, settings poll 1 s, stat
 `first_push_delay_s`, `keepalive_idle_s`) are not scaled: the daemon has no test-only code,
 except the `HAMIB_REBOOT_ROOT` path prefix for `reboot_mmi`, which exists in host builds only.
 
-- `tests/unit_tests.c` (763 checks): DSI parser, field paths, map grammar and every transform
+- `tests/unit_tests.c` (806 checks): DSI parser, field paths, map grammar and every transform
   (incl. `na_le`, `@slow`, `@diag`, `hold`, `round` without libm), the nine masked captures through `conf/ha_sensors.map`
   (odometer 170295, gearbox -58 → null in `capture3_lights`, lights/selector/brake in
   `capture5_lights`, ClampSignal ignition off → on in `capture6_lightswitch`, blinker as one
@@ -704,11 +749,14 @@ except the `HAMIB_REBOOT_ROOT` path prefix for `reboot_mmi`, which exists in hos
   (exact schema entries, `@slow`, only the tank `@diag`, enum options), values pending without
   a fast push, sent once, unchanged re-read no change, `state.dat` round trip, an id the map
   defines is skipped; `@diag` with `@slow` in either order; `stat` change detection as above.
+  `engine_running`: 1 / 0 / -1 / junk / missing, `view_engine_speed=0`, paused, not gated by the
+  AdBlue group; the schema entry (`binary_sensor`, `running`, not `@slow`); a change is a fast
+  change and goes out as `true` / `false` / `null`; kept in `state.dat`.
   Control socket: the config keys (`control`, `control_path` derived from the push path or
   kept, `control_ping_s` limits), the poke parser (spacing and extra keys accepted; other
   types, other keys, non-objects, trailing bytes, truncated JSON rejected), the backoff steps
   and their 0–25 % jitter bounds.
-- `tests/e2e.py` (338 checks): a fake `ha_mmi` server (HTTPS keep-alive + WebSocket; like the
+- `tests/e2e.py` (357 checks): a fake `ha_mmi` server (HTTPS keep-alive + WebSocket; like the
   real integration it keeps reading while it sends), a fake DNS
   server, a fake DSITracer and an echo "sshd". TLS: expired and not-yet-valid certificates
   accepted, ECDSA and RSA, TLS 1.2 and 1.3, wrong hostname / unknown CA / built-in bundle vs
@@ -753,7 +801,12 @@ except the `HAMIB_REBOOT_ROOT` path prefix for `reboot_mmi`, which exists in hos
   published, the full `ignition_off` push keeps the last ones; file removed → `extra=none`, no
   `null`; `scr_view=0` → every sensor `null`, values back after `scr_view=2`; no values in the
   log; a restart without the file sends the last values from `state.dat`; `extra_path=` → no
-  `adblue_*` in the schema, `extra=off`. The fake server accepts the control socket by default,
+  `adblue_*` or `engine_running` in the schema, `extra=off`. Engine (`engine`): the schema
+  entry, no key → nothing, a start pushed as `true` within a file check and the coalescing
+  window (30 s interval), a stop with the ignition on → `false`, `-1` → `null`, `false` in the
+  `ignition_off` push, a stale "running" file written while the ignition is off never applied,
+  the first window after ignition on pushed, `view_engine_speed=0` → `null`, the states logged.
+  The fake server accepts the control socket by default,
   so every scenario runs with it up (the `daemon` scenario checks it beside the tunnel).
   Control (`control`, with `control_ping_s=2`): no socket while the ignition is unknown
   (`control=off`), opened after the `ignition_on` push with the car token, `control=up`; pings
@@ -798,6 +851,12 @@ except the `HAMIB_REBOOT_ROOT` path prefix for `reboot_mmi`, which exists in hos
   inferred (consistent with the 12 l tank and the 6 l refill, and with the stock HMI's segment
   thresholds), not compared with a stock display; ranges in miles and volumes in gallons are
   not converted (unavailable).
+- `engine_running` only with the HMI module 0.9 or later installed. It is a sample, not a
+  stream: a start or a stop is seen at the next window (every `engine_period` s, 4 by default),
+  so it reaches Home Assistant about 1 to 8 s after it happens; a stop and a restart within one
+  period (an automatic engine stop at a traffic light, if the car has one) can go unseen. The
+  400 / 100 rpm thresholds and the update rate of the engine speed are still to be checked in
+  the car.
 - While a push is in flight the tunnel pauses (single thread), and so does a control socket
   connect: a push due meanwhile waits for it (at most 10 s).
 - A poke push after more than `keepalive_idle_s` (60 s) without pushes pays a new TLS

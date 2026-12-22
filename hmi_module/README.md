@@ -2,7 +2,7 @@
 
 A small Java module for the MHI2 head unit's HMI, **for firmware K3346 only**, that brings the
 bridge into the car's own screens and gives the daemon two data sources the stock HMI does not
-provide. It is version **0.8**. The SD installer installs it together with the daemon
+provide. It is version **0.9**. The SD installer installs it together with the daemon
 ([docs/INSTALL.md](../docs/INSTALL.md)); the user guide is
 [docs/HMI_MODULE.md](../docs/HMI_MODULE.md). This file explains how it works, its switches and
 files, and how to build and check it.
@@ -29,6 +29,9 @@ What it does:
   `DSICarEco` 1/3/12/8, `DSICarAuxHeaterCooler` 1, `DSICarKombi` 4: AdBlue, start/stop,
   efficiency-program consumption and their view options) and writes `/tmp/hamib_extra`, from
   which the daemon publishes the `adblue_*` sensors ([daemon/README.md](../daemon/README.md#adblue-extra-file)).
+- **Engine running** (0.9): with the extra subscriptions on, it samples the engine speed in
+  short windows and writes `engine_running=0|1|-1` to the same file, from which the daemon
+  publishes the `engine_running` binary sensor; see [Engine sampler](#engine-sampler).
 
 The module sends nothing to the car: it only reads (DSI notifications) and shows things on the
 screen. See [What it never does](#what-it-never-does).
@@ -74,6 +77,45 @@ screen. See [What it never does](#what-it-never-does).
 - **Failure**: every hook catches every `Throwable` and leaves the stock screen, pop-up or
   bank in place, with a line in the log.
 
+## Engine sampler
+
+Whether the engine runs comes from `DynamicVehicleInfoHighFrequent.engineSpeed` (rpm),
+`DSICarVehicleStates` attribute 14. The car offers no low-rate signal for it (the evidence is in
+[docs/research/dsi_fields.md](../docs/research/dsi_fields.md#engine-running)), and attribute 14
+updates at a high rate: the stock Sport page draws its gauges from it, with no throttle on the
+Java side. `DSICarVehicleStates` is traced at `full`, so every update is also a line of the
+DSITracer stream that the daemon reads. The module therefore subscribes it only in short
+windows:
+
+- **When**: with the extra subscriptions on (ignition on, daemon enabled, `extra` and `engine`
+  not off) and the engine speed view option (attribute 12, subscribed with the other extra
+  attributes) at 2. The first window of an ignition cycle opens as soon as the subscriptions
+  are made; then one window every `engine_period` seconds (default 4).
+- **Window**: `setNotification({14})` with the same `HaVsListener` as attributes 11, 18, 13 and
+  12, from the worker thread; `clearNotification({14})` 0.6 s later if a value came, after
+  1.5 s if none came. The worker wakes for the window's end (also while the page is shown).
+  Never two windows at once. Released at once at ignition off, with the daemon disabled, on an
+  `asyncException` of the service and on any error, like the other extra subscriptions.
+- **Value**: the **last** value of the window counts (a first value may be the provider's cached
+  one). Running at `engineSpeed` >= 400 rpm (idle is about 700), stopped at <= 100 rpm; in
+  between (cranking, spinning down) the previous state, stopped if there is none. A window
+  without a valid value (no update, validity not 1, a null value) keeps the previous state; 3 in
+  a row make it unknown (`-1`). With the view option at 0 (not existing) it is `-1` and no
+  window opens.
+- **File**: `engine_running=0|1|-1` in `/tmp/hamib_extra`, left out until the first window of
+  an ignition cycle and while paused; a change is written in the same round, not after the 5 s
+  of the other values. Counters (`engine_windows`, `engine_n` = windows with a value,
+  `engine_updates`) are written with the file but never cause a write.
+- **Load**: per window the updates that arrive in 0.6 s (plus the first one). The firmware does
+  not tell the rate: the log shows the update count of the first window and, every 100 windows,
+  the total and the maximum per window (`engine: window N: ...`), so the car test measures it.
+  At 10 updates/s that is about 7 lines per 4 s; at 50/s about 31. The DSI listener method only
+  copies the number, its validity and a counter (`check.sh` scans it). `engine_period` (2 to
+  60 s) trades the delay of a start or stop against that load; `engine=off` turns it off.
+- **Ignition off**: with the sampler on, the worker re-reads `/tmp/hamib_status` every 4 s
+  instead of 10 s while the ignition is off, so the first window follows the ignition within
+  about 4 s. Nothing is subscribed while the ignition is off.
+
 ## Switches
 
 The module decides **once, when the Car bundle starts** (about 50 s after the MMI starts), in
@@ -94,7 +136,9 @@ this order; the first that applies wins:
 | `target_drawer` | drawer id | none | a checkbox row in this options drawer (e.g. `600042`, the Car menu's *Options*); `target_drawer` without `target_screen` = no row in a list |
 | `popups` | `off` | on | no pop-ups; `messages.log` is not read while the page is closed |
 | `gps` | `off` | on | no `DSINavigation` subscription, `/tmp/hamib_location` not touched |
-| `extra` | `off` | on | no extra subscriptions, `/tmp/hamib_extra` not touched |
+| `extra` | `off` | on | no extra subscriptions, `/tmp/hamib_extra` not touched (and no engine sampler) |
+| `engine` | `off` | on (with `extra` on) | no engine sampler: `DSICarVehicleStates` attribute 14 never subscribed, no `engine_*` keys in `/tmp/hamib_extra` |
+| `engine_period` | seconds, 2 to 60 | `4` (no key, not a whole number, out of range) | time between two engine windows |
 | `cursor` | `off` | on | no focus cursor on the page |
 
 4. Any error while deciding → stock behaviour.
@@ -128,7 +172,7 @@ must be removed (`uninstall`). A firmware update usually rewrites `/mnt/app`, ja
 | `/tmp/hamib_status` | read | daemon state for the status rows and the pop-up/subscription conditions |
 | `/mnt/ota/app/hamib/messages.log` | read (last 8 KB) | messages from Home Assistant |
 | `/tmp/hamib_location` | written | GPS position, one line, at most every 5 s and only when it changed ([format](../daemon/README.md#location)) |
-| `/tmp/hamib_extra` | written | extra DSI data, `key=value` lines, at most every 5 s and only when something changed ([format](../daemon/README.md#adblue-extra-file)) |
+| `/tmp/hamib_extra` | written | extra DSI data, `key=value` lines, at most every 5 s and only when something changed, a change of `engine_running` at once ([format](../daemon/README.md#adblue-extra-file), [engine](../daemon/README.md#engine-running)) |
 | `/tmp/hamib_hmi.log` | written | the module's log |
 
 ## Logs
@@ -138,25 +182,31 @@ per character, ISO-8859-1). Each line starts with the HMI's clock in ms. The fir
 what the module decided:
 
 ```
-49648 start, hmi 0.8 (K3346), mode on (hmi.conf), target_screen 600003, target_drawer -1, row_style submenu, popups on, gps on, extra on, cursor on
+49648 start, hmi 0.9 (K3346), mode on (hmi.conf), target_screen 600003, target_drawer -1, row_style submenu, popups on, gps on, extra on, engine on, cursor on
 ```
 
-or, for example, `start, hmi 0.8 (K3346), mode off (off file /mnt/ota/app/hamib/hmi_off)` or
+(`engine on (every 10 s)` with `engine_period=10`; `engine off (hmi.conf)` with `engine=off`,
+`engine off (extra off)` with `extra=off`), or, for example,
+`start, hmi 0.9 (K3346), mode off (off file /mnt/ota/app/hamib/hmi_off)` or
 `mode off (firmware guard: /ifs/lsd.jxe 58125000 bytes, built for 58131096)`. No log at all
 after an MMI start means the jar is not loaded (not in `jars/`). Other lines: the row and the
 page being built (`submenu row added to screen 600003 ...`, `submenu screen 600068 built: ...`),
 `submenu shown` / `submenu hidden`, checkbox presses (`toggle send_location=0`,
 `settings.conf send_location=0`), pop-ups (`popup shown id=...`, `popup skipped (...)`), the
 subscriptions (`gps subscribed: DSINavigation ATTR 28 ...`, `gps released (ignition off) ...`,
-`extra ...`) and every caught error. The position lines contain coordinates; the SD
-installer's `status` action copies the last 40 lines to the card with the coordinates hidden.
+`extra ...`), the engine sampler (`engine: window 1: 3 updates in 600 ms, engineSpeed 742,
+valid 1; ...` for the first window and every 100 windows; `engine: running (engineSpeed 742,
+valid 1, 3 updates in 600 ms)`, `engine: stopped (...)`, `engine: unknown (...)` on each change;
+`engine: view option engineSpeed 0 (not existing), not sampled`) and every caught error. The
+position lines contain coordinates; the SD installer's `status` action copies the last 40 lines
+to the card with the coordinates hidden.
 
 ## Rollback
 
 From the lightest to the complete one; each applies at the next MMI start.
 
-1. **Single features**, same jar: `popups=off`, `gps=off`, `extra=off`, `cursor=off` or
-   `row_style=checkbox` in `hmi.conf` (SSH).
+1. **Single features**, same jar: `popups=off`, `gps=off`, `extra=off`, `engine=off`,
+   `cursor=off` or `row_style=checkbox` in `hmi.conf` (SSH).
 2. **Stock Car menu, jar stays**: the SD card's `hmi_off` action (`hmi_on` undoes it), or by SSH
    `touch /mnt/ota/app/hamib/hmi_off`, or `mode=off` in `hmi.conf`. Without a PC: a file
    `hamib_hmi_off` in the root of an SD card or USB stick that is inserted before the MMI
@@ -182,7 +232,8 @@ firmware update from SD rewrites `/mnt/app` and removes the jar too.
 ## What it never does
 
 - No DSI setter, no request to any car function: only `setNotification` / `clearNotification`
-  on the services named above, from its own thread, through a stock `ServiceTracker`.
+  on the services named above, from its own thread, through a stock `ServiceTracker`. The
+  high-frequency `DSICarVehicleStates` attribute 14 only in the engine sampler's short windows.
 - Never keeps the MMI awake: no power-management call (`IPowerManager`, OOC,
   `setCarMenuState`), no `startDSIService` / `stopDSIService`; subscriptions only with the
   ignition on, released at ignition off.
@@ -223,8 +274,8 @@ STOCK_JAR=/path/to/lsd.jar sh hmi_module/build.sh
 5. SHA-256 of the jar and of each class.
 
 Output: `hmi_module/build/HamibMenu.jar` (git-ignored), `HamibMenu.jar.sha256`,
-`linkage_audit.txt`. The same sources give the same bytes: module 0.8 is `cksum`
-`2300984580 145028` (as the SD installer's `status` action shows it), SHA-256 `be1202cf...f049`
+`linkage_audit.txt`. The same sources give the same bytes: module 0.9 is `cksum`
+`2386373678 149385` (as the SD installer's `status` action shows it), SHA-256 `321ce9cb...f149`
 (in full in `HamibMenu.jar.sha256` and in the release notes). Then
 `sh sd_installer/make_sd.sh` puts the jar on the card ([DEVELOPMENT.md](../docs/DEVELOPMENT.md#building-the-sd-card-folder)).
 
@@ -244,10 +295,11 @@ It compiles `src/` against `stubs_k3346.py` (interoperability stubs: the names, 
 modifiers of the stock members the module calls, with empty bodies written here), scans the
 bytecode for what J9 cannot run and the DSI listeners for anything but copying numbers, and runs
 the tests in `tests/`: the file logic (`settings.conf`, status texts, messages, switches,
-firmware guard), the real Activator in 22 switch scenarios (each in a fresh JVM, with
+firmware guard), the real Activator in 25 switch scenarios (each in a fresh JVM, with
 `/ifs/lsd.jxe`, the off files and `hmi.conf` created in the container, also with the module's
-classes deleted from the class path), and the row, the page, the focus cursor, the pop-ups and
-the subscriptions against stand-ins of the stock widgets.
+classes deleted from the class path), and the row, the page, the focus cursor, the pop-ups, the
+subscriptions and the engine sampler's windows against stand-ins of the stock widgets and DSI
+services.
 
 ## Layout
 
@@ -256,7 +308,7 @@ src/de/audi/tghu/car/hmi/Activator.java   the replaced stock class (same members
 src/local/hamib/hmi/HaCarUi.java          model bank, screen factory, rows, page, pop-up, worker
 src/local/hamib/hmi/HamibFiles.java       files shared with the daemon, switches, firmware guard
 src/local/hamib/hmi/HaGps.java            DSINavigation subscription, /tmp/hamib_location
-src/local/hamib/hmi/HaExtra.java          extra subscriptions, /tmp/hamib_extra
+src/local/hamib/hmi/HaExtra.java          extra subscriptions, engine sampler, /tmp/hamib_extra
 src/local/hamib/hmi/HaMsgWatch.java       which messages are new, pop-up rate limit
 src/local/hamib/hmi/HaLog.java            /tmp/hamib_hmi.log
 src/local/hamib/hmi/Ha*Listener.java      generated DSI listeners (one empty method per interface method)

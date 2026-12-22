@@ -45,8 +45,13 @@ LISTENERS = [
         ("updateDynamicVehicleInfoHighFrequentViewOptions",
          "org.dsi.ifc.carvehiclestates.DynamicVehicleInfoHighFrequentViewOptions,int"):
             "        HaExtra.onHighView(a0, a1);",
+        # 0.9: the engine sampler's short windows on ATTR 14 (engineSpeed)
+        ("updateDynamicVehicleInfoHighFrequent",
+         "org.dsi.ifc.carvehiclestates.DynamicVehicleInfoHighFrequent,int"):
+            "        HaExtra.onHigh(a0, a1);",
     }, "DSICarVehicleStates ATTR 11 (VehicleInfoViewOptions), 18 (DynamicVehicleInfoSCR),\n"
-       " * 13 (DynamicVehicleInfoMidFrequentViewOptions), 12 (DynamicVehicleInfoHighFrequentViewOptions)"),
+       " * 13 (DynamicVehicleInfoMidFrequentViewOptions), 12 (DynamicVehicleInfoHighFrequentViewOptions)\n"
+       " * and, from 0.9, 14 (DynamicVehicleInfoHighFrequent) in the engine sampler's short windows"),
     ("HaEcoListener", "org.dsi.ifc.careco.DSICarEcoListener", 1, {
         ("updateBCmEViewOptions", "org.dsi.ifc.careco.BCmEViewOptions,int"):
             "        HaExtra.onBcmeView(a0, a1);",

@@ -87,6 +87,9 @@ public class HaCarUiTest {
         before = checks;
         HaExtraUi.run();
         System.out.println("0.8 extra subscriptions: " + (checks - before) + " checks, " + fails + " failed in total");
+        before = checks;
+        HaEngineUi.run();
+        System.out.println("0.9 engine sampler: " + (checks - before) + " checks, " + fails + " failed in total");
         System.exit(fails == 0 ? 0 : 1);
     }
 
@@ -721,7 +724,7 @@ public class HaCarUiTest {
         ok("status row 3", "Connessione: HA aperta, dati auto collegati".equals(t[2]), t[2]);
         ok("status row 4", "Quadro: acceso".equals(t[3]), t[3]);
         ok("status row 5", "Tunnel SSH: aperto".equals(t[4]), t[4]);
-        ok("status row 6", "Versione: demone 0.3.3, menu 0.8".equals(t[5]), t[5]);
+        ok("status row 6", "Versione: demone 0.3.3, menu 0.9".equals(t[5]), t[5]);
         ok("message 1 = newest", t[6] != null && t[6].startsWith("Messaggio, 14 min fa: Quarto 😀"), t[6]);
         ok("message 2", t[7] != null && t[7].startsWith("Messaggio, 15 min fa: Terzo è ok"), t[7]);
         ok("message 3", t[8] != null && t[8].startsWith("Messaggio, 17 min fa: Secondo"), t[8]);

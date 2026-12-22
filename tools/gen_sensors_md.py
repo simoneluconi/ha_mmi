@@ -74,6 +74,8 @@ CONFIDENCE = {
     "adblue_refill_max": ("likely", "`refillLevelMax`, as `adblue_refill`; the stock HMI shows both. Equal to the minimum (6 l) on the test car."),
     "adblue_tank_volume": ("likely", "`tankVolume` in litres; the stock HMI tells a 12 l tank from a 24 l one with it. 12 l on the test car. Diagnostic entity."),
     "adblue_status": ("likely", "`SCRSTATE_*` names from the firmware: `init`, `normal`, `warning_1`, `warning_2`, `system_error`, `tilt`, `frozen`, `warning_3`. `init` (0) on the test car."),
+    # extra file (HMI module jar 0.9)
+    "engine_running": ("likely", "On at `engineSpeed` >= 400 rpm, off at <= 100 rpm, the previous state in between (cranking, spinning down); sampled by the HMI module in short windows (default every 4 s). Off at ignition off; unknown (null) when 3 windows in a row bring no valid value, or when the car has no engine speed (`view_engine_speed=0`). Not @slow: a change is pushed at once. Engine speed view option verified on the test car (state 2); the values themselves are still to be checked in the car."),
 }
 for _w, _n in (("fl", "front left"), ("fr", "front right"), ("rl", "rear left"), ("rr", "rear right")):
     _tm = "Subscribed at HMI start; values seen with the tyre menu open (other times unknown). Keeps the last reading."
@@ -193,7 +195,28 @@ def main() -> int:
     w("| id | name | unit | kind | confidence | source (key in `/tmp/hamib_extra`) | notes |")
     w("|---|---|---|---|---|---|---|")
     for sl in xl:
-        w(row(sl, xl))
+        if sl.sensor_id.startswith("adblue_"):
+            w(row(sl, xl))
+    w("")
+    w("## Engine running (from the HMI module's extra file)")
+    w("")
+    w("The car offers no low-rate \"engine running\" signal to the MMI: the start/stop state is")
+    w("invalid on the test car, `ClampSignal` has only the ignition and the starter (`clamp50`), and")
+    w("the oil level warning stays `ok` with the engine running. The engine speed")
+    w("(`DynamicVehicleInfoHighFrequent.engineSpeed`) exists, but it updates at a high rate and every")
+    w("update would also be a line of the DSITracer stream. So the HMI module")
+    w("([HMI_MODULE.md](HMI_MODULE.md), 0.9 or later) subscribes it only for a short window (0.6 to")
+    w("1.5 s) every `engine_period` seconds (default 4) while the ignition is on, and writes")
+    w("`engine_running=0|1|-1` to `/tmp/hamib_extra` as soon as it changes. hamib publishes it only")
+    w("with the ignition on, pushes a change at once (it is not `@slow`), and sets it off at ignition")
+    w("off. No engine speed entity is published. Details:")
+    w("[daemon/README.md](../daemon/README.md#engine-running).")
+    w("")
+    w("| id | name | unit | kind | confidence | source (key in `/tmp/hamib_extra`) | notes |")
+    w("|---|---|---|---|---|---|---|")
+    for sl in xl:
+        if not sl.sensor_id.startswith("adblue_"):
+            w(row(sl, xl))
     w("")
     w("## Not available on the test car")
     w("")
@@ -212,8 +235,9 @@ def main() -> int:
     w("  with the HMI module's own subscription (0.0 in every capture);")
     w("- **start/stop state** and **BCmE consumption** (`DSICarEco`): the HMI module subscribes")
     w("  them, the car answers with the validity flag *invalid*;")
-    w("- **engine speed** and **vehicle speed**: their view options exist (state 2) in")
-    w("  `DynamicVehicleInfoHighFrequent`, but the data attribute is not subscribed (update rate);")
+    w("- **engine speed** and **vehicle speed** as values: their view options exist (state 2) in")
+    w("  `DynamicVehicleInfoHighFrequent`, but the data attribute is not subscribed all the time")
+    w("  (update rate); the engine speed is only sampled briefly for `engine_running`;")
     w("- adaptive cruise control state;")
     w("")
     w("## Disabled lines in the map")
