@@ -43,7 +43,8 @@ if [ -n "${HA_MMI_FORCE_FORWARD:-}" ] ||
     rm -f "$CARD/ha_mmi/.result" 2>/dev/null
     on -f mmx /bin/ksh "$0" "$CARD" "$tok"
     rc=$?
-    got=$(awk 'NR == 1 { print $1; exit }' "$CARD/ha_mmi/.result" 2>/dev/null)
+    got=
+    [ -f "$CARD/ha_mmi/.result" ] && got=$(awk 'NR == 1 { print $1; exit }' "$CARD/ha_mmi/.result" 2>/dev/null)
     if [ "$got" != "$tok" ]; then
         echo "FAILED: could not run on the MMX (on -f mmx: rc $rc, no result from the MMX run)"
         [ "$rc" = 0 ] && rc=1
@@ -83,7 +84,8 @@ mkdir -p "$WORK" "$OUT/backup" || { echo "FAILED: cannot create $WORK"; exit 1; 
 . "$OUT/scripts/extras.sh" || { echo "FAILED: $OUT/scripts/extras.sh missing"; result_exit 1; }
 
 # Run counter instead of a timestamp (the unit has no date command and its clock says 1970).
-RUN=$(awk '{ print $1 + 1; exit }' "$OUT/.runs" 2>/dev/null)
+RUN=
+[ -f "$OUT/.runs" ] && RUN=$(awk '{ print $1 + 1; exit }' "$OUT/.runs" 2>/dev/null)
 [ -n "$RUN" ] || RUN=1
 echo "$RUN" > "$OUT/.runs"
 
@@ -202,6 +204,7 @@ install_daemon() {
         mkdir -p "$DST" && : > "$DST/.write_test" || { fail "cannot write to $DST"; return 1; }
     fi
     rm -f "$DST/.write_test"
+    hamib_running && HAMIB_WAS_RUNNING=1
     hamib_stop || { fail "cannot stop the running hamib"; return 1; }
     put_file "$CARD/hamib/hamib" "$DST/hamib" 755 bin || { fail "copying hamib"; return 1; }
     put_file "$CARD/hamib/start.sh" "$DST/start.sh" 755 text || { fail "copying start.sh"; return 1; }
@@ -376,6 +379,7 @@ HMI_CARD_JAR=$CARD/hamib/HamibMenu.jar
 
 # hmi_settings: the active lines of hmi.conf on one line ("mode=on row_style=submenu").
 hmi_settings() {
+    [ -f "$HMI_CONF" ] || return 0
     awk '{ sub(/\r$/, ""); sub(/#.*/, ""); gsub(/[ \t]/, "") } $0 != "" { printf "%s%s", s, $0; s = " " }' "$HMI_CONF" 2>/dev/null
 }
 
@@ -437,7 +441,19 @@ install_hmi() {
     return 0
 }
 
+# do_install: the steps, then hamib is started again if the install stopped a running one
+# (the bridge keeps working until the MMI restarts; a new HMI module needs the restart).
 do_install() {
+    HAMIB_WAS_RUNNING=
+    do_install_steps
+    di_rc=$?
+    if [ -n "$HAMIB_WAS_RUNNING" ] && ! hamib_running; then
+        if hamib_start; then say "   hamib started again"; else say "   hamib not started again: it starts at the next MMI start"; fi
+    fi
+    return $di_rc
+}
+
+do_install_steps() {
     preflight_install || return 1
     install_daemon || return 1
     if [ ! -f "$STATE" ]; then
@@ -616,19 +632,28 @@ do_status() {
         [ -f "$R$c/hamib_hmi_off" ] && echo "$c/hamib_hmi_off present: module OFF when this medium is in at the MMI start" >> "$S"
     done
     # the first line of the log says what the module decided at the MMI start
-    st_start=$(awk '/ start, hmi / { sub(/\r$/, ""); print; exit }' "$HMI_LOG" 2>/dev/null)
-    [ -n "$st_start" ] || st_start=$(awk '/ start, hmi / { sub(/\r$/, ""); print; exit }' "$HMI_LOG.1" 2>/dev/null)
+    st_start=
+    [ -f "$HMI_LOG" ] && st_start=$(awk '/ start, hmi / { sub(/\r$/, ""); print; exit }' "$HMI_LOG" 2>/dev/null)
+    [ -n "$st_start" ] || { [ -f "$HMI_LOG.1" ] && st_start=$(awk '/ start, hmi / { sub(/\r$/, ""); print; exit }' "$HMI_LOG.1" 2>/dev/null); }
     echo "start line: ${st_start:-none in $HMI_LOG (module not loaded since the MMI start, or log rotated)}" >> "$S"
     sec "$HMI_LOG (last 40 lines, positions hidden)"
     # the module logs the position it writes; the card gets no coordinates
-    awk '{ sub(/\r$/, ""); sub(/ lat=.*/, " lat=<hidden>"); a[NR % 40] = $0 }
-         END { s = NR > 40 ? NR - 39 : 1; for (i = s; i <= NR; i++) print a[i % 40] }' "$HMI_LOG" >> "$S" 2>&1
+    if [ -f "$HMI_LOG" ]; then
+        awk '{ sub(/\r$/, ""); sub(/ lat=.*/, " lat=<hidden>"); a[NR % 40] = $0 }
+             END { s = NR > 40 ? NR - 39 : 1; for (i = s; i <= NR; i++) print a[i % 40] }' "$HMI_LOG" >> "$S" 2>&1
+    else
+        echo "no $HMI_LOG" >> "$S"
+    fi
     sec "process"
     pidin ar 2>/dev/null | grep "[h]amib" >> "$S" 2>&1 || echo "hamib not running" >> "$S"
     sec "/tmp/hamib_status"
     cat "$R/tmp/hamib_status" >> "$S" 2>&1
     sec "/tmp/hamib.log (last 80 lines)"
-    awk '{ a[NR % 80] = $0 } END { s = NR > 80 ? NR - 79 : 1; for (i = s; i <= NR; i++) print a[i % 80] }' "$R/tmp/hamib.log" >> "$S" 2>&1
+    if [ -f "$R/tmp/hamib.log" ]; then
+        awk '{ a[NR % 80] = $0 } END { s = NR > 80 ? NR - 79 : 1; for (i = s; i <= NR; i++) print a[i % 80] }' "$R/tmp/hamib.log" >> "$S" 2>&1
+    else
+        echo "no /tmp/hamib.log" >> "$S"
+    fi
     sec "network"
     srun ifconfig -a
     srun netstat -rn

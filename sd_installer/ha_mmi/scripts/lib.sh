@@ -76,10 +76,14 @@ run_log() { echo "\$ $*" >> "$LOG"; "$@" >> "$LOG" 2>&1; }
 
 # ---------------------------------------------------------------- files
 
-count_lines() { awk 'END { print NR }' "$1"; }
+# The unit's awk aborts with a core dump ("Malloc Check Failed") when an input file does not
+# exist, so every awk that reads a file checks it first.
+
+count_lines() { [ -f "$1" ] || { echo 0; return 1; }; awk 'END { print NR }' "$1"; }
 
 # same_text A B: 0 if both text files have exactly the same lines.
 same_text() {
+    [ -f "$1" ] && [ -f "$2" ] || return 1
     awk 'FILENAME == ARGV[1] { a[FNR] = $0; n = FNR; next }
          { m = FNR; if (!(FNR in a) || a[FNR] != $0) d = 1 }
          END { exit !(d == 0 && m == n) }' "$1" "$2"
@@ -87,6 +91,7 @@ same_text() {
 
 # diff_lines A B: number of line positions that differ (plus the length difference).
 diff_lines() {
+    [ -f "$1" ] && [ -f "$2" ] || { echo 999999; return 1; }
     awk 'FILENAME == ARGV[1] { a[FNR] = $0; n = FNR; next }
          { m = FNR; if (!(FNR in a) || a[FNR] != $0) d++ }
          END { if (n > m) d += n - m; print d + 0 }' "$1" "$2"
@@ -126,10 +131,11 @@ same_file() {
 }
 
 # strip_cr SRC DST: copy a text file without CR (files edited on Windows).
-strip_cr() { awk '{ sub(/\r$/, ""); print }' "$1" > "$2"; }
+strip_cr() { [ -f "$1" ] || return 1; awk '{ sub(/\r$/, ""); print }' "$1" > "$2"; }
 
 # conf_get FILE KEY: value of the first "KEY=value" line (CR stripped).
 conf_get() {
+    [ -f "$1" ] || return 0
     awk -v k="$2" '{ sub(/\r$/, "") } index($0, k "=") == 1 { print substr($0, length(k) + 2); exit }' "$1"
 }
 
@@ -171,6 +177,17 @@ mounts_restore() {
 # ---------------------------------------------------------------- processes
 
 hamib_running() { pidin ar 2>/dev/null | grep "[h]amib -c" > /dev/null; }
+
+# hamib_start: start the installed daemon detached, through its start.sh (which honours the off
+# switches); 0 when it runs a few seconds later.
+hamib_start() {
+    [ -x "$DST/start.sh" ] || return 1
+    log "starting hamib again"
+    ( /bin/sh "$DST/start.sh" ) < /dev/null > /dev/null 2>&1 &
+    hs_i=0
+    while ! hamib_running && [ $hs_i -lt 5 ]; do sleep 1; hs_i=$((hs_i + 1)); done
+    hamib_running
+}
 
 hamib_stop() {
     hamib_running || return 0

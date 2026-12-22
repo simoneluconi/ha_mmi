@@ -44,15 +44,37 @@ mkdir -p "$SHIMS"
 for t in mount sloginfo usb ifconfig netstat; do
     printf '#!/bin/sh\necho "[shim] %s $*" >> "%s/shim.log"\nexit 0\n' "$t" "$SB" > "$SHIMS/$t"
 done
-printf '#!/bin/sh\nexit 0\n' > "$SHIMS/pidin"
-printf '#!/bin/sh\nexit 1\n' > "$SHIMS/slay"
+# a "running hamib" is simulated by the file fake_running: pidin lists it, slay ends it
+printf '#!/bin/sh\n[ -f "%s/fake_running" ] && echo " 4711 ./hamib -c /mnt/ota/app/hamib/hamib.conf"\nexit 0\n' "$SB" > "$SHIMS/pidin"
+printf '#!/bin/sh\n[ -f "%s/fake_running" ] || exit 1\nrm -f "%s/fake_running"\nexit 0\n' "$SB" "$SB" > "$SHIMS/slay"
 printf '#!/bin/sh\necho "[shim] on $*" >> "%s/shim.log"; exit 1\n' "$SB" > "$SHIMS/on"
 printf '#!/bin/sh\n[ "$1" = -n ] && shift\nexec "%s" -n "$@"\n' "$SYNTAX_SH" > "$SHIMS/ksh"
 # SANDBOX_TOOLS=busybox: use busybox awk/sed/grep, closer to a small embedded userland.
-for t in awk sed grep; do
+for t in sed grep; do
     if [ "${SANDBOX_TOOLS:-}" = busybox ]; then ln -s "$(command -v busybox)" "$SHIMS/$t"
     else ln -s "$(command -v $t)" "$SHIMS/$t"; fi
 done
+# awk behaves like the unit's: an input file that does not exist aborts it (exit 134, core dump
+# on the MMI). Every such call is logged and fails the run (check at the end).
+if [ "${SANDBOX_TOOLS:-}" = busybox ]; then REAL_AWK="$(command -v busybox) awk"; else REAL_AWK=$(command -v awk); fi
+cat > "$SHIMS/awk" <<EOF
+#!/bin/sh
+p=0; s=0
+for a in "\$@"; do
+    if [ \$s = 1 ]; then s=0; continue; fi
+    case "\$a" in
+        -v|-F) s=1; continue ;;
+        -f) s=1; p=1; continue ;;
+        -v*|-F*) continue ;;
+        -f*) p=1; continue ;;
+        -) continue ;;
+    esac
+    if [ \$p = 0 ]; then p=1; continue; fi
+    case "\$a" in *=*) continue ;; esac
+    if [ ! -e "\$a" ]; then echo "awk on a missing file: \$a" >> "$SB/awk_missing.log"; exit 134; fi
+done
+exec $REAL_AWK "\$@"
+EOF
 chmod 755 "$SHIMS"/*
 
 # ------------------------------------------------------------------ synthetic unit files
@@ -209,6 +231,7 @@ run install; show
 check "install: ALL OK" '[ $RESULT = ok ]'
 check "binary, start.sh, map, conf installed" '[ -x $D/hamib ] && [ -x $D/start.sh ] && [ -f $D/ha_sensors.map ] && [ -f $D/hamib.conf ]'
 check "hamib.conf mode 600, CR stripped" '[ "$(ls -l $D/hamib.conf | cut -c1-10)" = "-rw-------" ] && ! grep -q "$(printf "\r")" $D/hamib.conf'
+check "install with no hamib running: no restart attempt" '! grep -q "started again" $SB/out.txt'
 check "start.sh identical to the repo copy" 'same $D/start.sh "$REPO/daemon/deploy/start.sh"'
 check "tracer marker created" '[ -f $L/dsitracer_activated ] && [ ! -s $L/dsitracer_activated ]'
 check "traceConfig backup .orig == original" 'same $L/traceConfig.properties.orig $SB/trace.orig'
@@ -239,6 +262,10 @@ check "module: step 5/5 in the output" 'grep -q "^5/5 HMI module" $SB/out.txt'
 cp "$L/lsd.sh" "$SB/lsd.after"; cp "$L/traceConfig.properties" "$SB/trace.after"
 
 echo "== install again (idempotent)"
+: > "$SB/fake_running"
+run install
+check "install over a running hamib: stopped, then started again (or told it starts with the MMI)" '[ $RESULT = ok ] && grep -q "hamib started again\|hamib not started again" $SB/out.txt'
+rm -f "$SB/fake_running"
 run install
 check "re-install: ALL OK" '[ $RESULT = ok ]'
 check "re-install: lsd.sh unchanged" 'same $L/lsd.sh $SB/lsd.after'
@@ -527,6 +554,8 @@ check "ssh_unharden: original back, no .orig left" '[ $RESULT = ok ] && same $SS
 echo "BogusOption yes" >> "$SSHC"; cp "$SSHC" "$SB/sshd.bogus"
 run ssh_harden
 check "ssh_harden on a config sshd -t rejects: FAILED, unchanged" '[ $RESULT = failed ] && same $SSHC $SB/sshd.bogus'
+
+check "no awk call on a missing file (the unit's awk aborts)" '[ ! -s $SB/awk_missing.log ] || { sort -u $SB/awk_missing.log; false; }'
 
 echo ""
 echo "passed: $PASS, failed: $FAILN"
