@@ -6,10 +6,30 @@ versions of its three parts: the daemon `hamib`, the Home Assistant integration 
 
 ## Unreleased
 
-"Reboot MMI" button (hamib 0.3.4, ha_mmi 0.2.2), plus sensor map and documentation changes from
-an offline study of the K3346 HMI image and the saved captures; the new map reaches the car
-with the next SD installer run.
+"Reboot MMI" button (hamib 0.3.4, ha_mmi 0.2.2), GPS position from the HMI module (hamib
+0.3.5), plus sensor map and documentation changes from an offline study of the K3346 HMI image
+and the saved captures; the new map reaches the car with the next SD installer run.
 
+- **hamib 0.3.5** (daemon):
+  - Sends the GPS position as `location` {`lat`, `lon`, `speed_kmh`, `heading`} (no `acc_m`;
+    `heading` only when valid, 65535 = invalid). Source: `/tmp/hamib_location`, written by the
+    HMI module (a separate project, jar 0.6) from `DSINavigation`; new config key
+    `location_path`. A map that defines `_gps_*` ids stays the source instead.
+  - The file is checked with a `stat` every 2 s and read only when its mtime, size or inode
+    changed (and at least every 20 s). Ignored: empty or truncated lines, more than one line,
+    missing `lat`/`lon`/`ts`, `fix` other than 1, out-of-range values, 0/0. A new position is
+    a new `ts`; it is pushed once like a `@slow` value (rides along, or at `interval_s`; the
+    coalescing window and `min_gap_ms` are unchanged) and repeated in `startup` and
+    `ignition_off`; the file is checked once more right before the `ignition_off` push.
+  - `send_location=0`: the file is not read and the stored position is dropped.
+  - Stale: no new `ts` for `location_stale_s` (new key, default 600 s) of ignition-on time →
+    logged once, no longer repeated in full pushes until it changes.
+  - Status file: new key `location` (`off`, `map`, `none`, `ok`, `stale`).
+  - Coordinates are never logged.
+  - Tests: unit tests for the parser, the push body, the version counter, `send_location=0`,
+    stale and the `stat` change detection; an e2e scenario `location`.
+- **ha_mmi** (integration): no change; a test covers a `location` without `acc_m` and
+  without `heading` (GPS accuracy 0, the attribute absent).
 - **hamib 0.3.4** (daemon):
   - New command `reboot_mmi`: reboots the head unit with the method M.I.B. uses (`sync`, then
     `on -f rcc /usr/apps/mib2_ioc_flash reboot`; verified by hand on the car, back in about

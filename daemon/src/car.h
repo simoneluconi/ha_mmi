@@ -8,6 +8,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "location.h"
 #include "map.h"
 
 #define MAX_RES 32          /* pending acks/results (HA queues at most 20 commands) */
@@ -35,6 +36,16 @@ struct cmd_res {
     char msg[64];
 };
 
+/* Position from the HMI module's location file (used when the map has no _gps_* ids). */
+struct car_loc {
+    int have;                /* a usable fix is stored */
+    struct loc_fix fix;
+    unsigned ver;            /* bumps on every new fix (new ts) */
+    unsigned sent_ver;       /* ver last delivered to HA */
+    int stale;               /* set by the daemon: ts unchanged too long with the ignition on;
+                                a stale fix is not repeated in full pushes */
+};
+
 /* Numeric fields of a command for the hook: -1 when missing or not a non-negative number. */
 struct cmd_info {
     int age_s;               /* seconds since Home Assistant queued it */
@@ -45,6 +56,7 @@ struct car {
     const struct map *map;
     char car_id[64];
     struct sstate st[MAP_MAX];
+    struct car_loc loc;     /* location file (not persisted: the file outlives a daemon restart) */
     int ignition;           /* -1 unknown, 0 off, 1 on */
     int ignition_assume_on; /* report "ignition": true while unknown (ignition_unknown=infer) */
     int64_t now_ms;         /* clock for hold:<ms>, set by the caller (monotonic ms) */
@@ -72,6 +84,8 @@ struct push_snap {
     unsigned char inc[MAP_MAX];
     int nres;
     int startup;
+    int loc_inc;             /* the push carries the location file's fix ... */
+    unsigned loc_ver;        /* ... with this ver */
 };
 
 enum { CAR_CHANGED = 1, CAR_IGNITION = 2, CAR_FAST = 4 /* a change of a non-@slow sensor */ };
@@ -84,6 +98,12 @@ int car_feed(struct car *c, const struct dsi_line *l);
 int car_tick(struct car *c);
 /* Earliest pending hold deadline, or 0 if none. */
 int64_t car_next_hold(const struct car *c);
+/* Does the map define _gps_* ids? Then the map is the location source, not the file. */
+int car_map_has_gps(const struct car *c);
+/* Store a fix from the location file. Returns 1 if it is new (ts changed), else 0. */
+int car_set_location(struct car *c, const struct loc_fix *f);
+/* Drop the stored fix (send_location=0): nothing pending, nothing in full pushes. */
+void car_clear_location(struct car *c);
 /* Something worth pushing (changed public sensors, location, pending acks)? */
 int car_has_changes(const struct car *c, int send_location);
 /* Something that should go out promptly (non-@slow sensor changes; not command results)? */

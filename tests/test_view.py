@@ -98,6 +98,39 @@ async def test_update_and_new_ids(hass: HomeAssistant, client) -> None:
     assert hass.states.get("device_tracker.audi_a4").attributes["speed_kmh"] == 52
 
 
+async def test_location_without_accuracy(hass: HomeAssistant, client) -> None:
+    """hamib's location from the HMI module: no acc_m, heading only when valid."""
+    startup = load_payload("startup")
+    del startup["location"]
+    await _push(client, startup)
+    await hass.async_block_till_done()
+    assert hass.states.get("device_tracker.audi_a4") is None
+
+    update = {
+        "v": 1, "car_id": "a4b9", "seq": startup["seq"] + 1, "boot": startup["boot"],
+        "uptime_s": 60, "event": "update", "ignition": True, "sensors": {},
+        "location": {"lat": 45, "lon": 9, "speed_kmh": 12.5, "heading": 90},
+    }
+    status, _ = await _push(client, update)
+    await hass.async_block_till_done()
+    assert status == 200
+    tracker = hass.states.get("device_tracker.audi_a4")
+    assert tracker.attributes["latitude"] == 45
+    assert tracker.attributes["longitude"] == 9
+    assert tracker.attributes["gps_accuracy"] == 0
+    assert tracker.attributes["speed_kmh"] == 12.5
+    assert tracker.attributes["heading"] == 90
+
+    update["seq"] += 1
+    update["location"] = {"lat": 45.001, "lon": 9, "speed_kmh": 0}
+    await _push(client, update)
+    await hass.async_block_till_done()
+    tracker = hass.states.get("device_tracker.audi_a4")
+    assert tracker.attributes["latitude"] == 45.001
+    assert tracker.attributes["speed_kmh"] == 0
+    assert "heading" not in tracker.attributes
+
+
 async def test_stale_push_ignored(hass: HomeAssistant, client) -> None:
     """An older (boot, seq) does not overwrite state."""
     await _push(client, load_payload("update"))  # boot 17 seq 2

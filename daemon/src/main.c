@@ -107,6 +107,12 @@ struct app {
     int64_t next_settings_check;
     int64_t next_state_save;
 
+    /* location file of the HMI module (when the map has no _gps_* ids) */
+    struct loc_src loc_src;
+    int64_t next_location_check;
+    int64_t loc_clock;         /* last new ts, or ignition on / start if later (staleness) */
+    int loc_last_rc;           /* last loc_check result, to log each problem once */
+
     char body[BODY_MAX];
     char resp[RESP_MAX];
 };
@@ -129,6 +135,20 @@ static int effective_interval(const struct app *a)
     if (a->car.interval_s_server > 0)
         return a->car.interval_s_server;
     return a->conf.interval_s;
+}
+
+/* Location source and state for the status file. */
+static const char *location_state(const struct app *a)
+{
+    if (!a->set.send_location)
+        return "off";
+    if (car_map_has_gps(&a->car))
+        return "map";
+    if (!a->conf.location_path[0])
+        return "off";
+    if (!a->car.loc.have)
+        return "none";
+    return a->car.loc.stale ? "stale" : "ok";
 }
 
 static void set_state(struct app *a, int st, const char *err)
@@ -156,13 +176,13 @@ static void status_write(struct app *a, int force)
                  "state=%s\nlast_push_ok=%u\nlast_error=%s\npending_cmds=%d\nignition=%d\n"
                  "version=%s\nenabled=%d\nsend_location=%d\nshow_popups=%d\ninterval_s=%d\n"
                  "parked=%d\ndsi_connected=%d\nboot=%u\nseq=%u\nuptime=%u\ntunnel=%s\n"
-                 "tunnel_allowed=%d\nignition_known=%d\nconnection=%s\n",
+                 "tunnel_allowed=%d\nignition_known=%d\nconnection=%s\nlocation=%s\n",
                  k_state[a->state], a->last_ok_s, a->last_error, a->car.nres,
                  a->car.ignition == 1, HAMIB_VERSION, a->set.enabled, a->set.send_location,
                  a->set.show_popups, effective_interval(a), a->parked, a->dsi_fd >= 0,
                  a->car.boot, a->car.seq, uptime_s(),
                  a->tun_connecting ? "connecting" : tunnel_state_name(a->tun), a->set.tunnel_allowed,
-                 a->car.ignition >= 0, a->conn ? "kept" : "none");
+                 a->car.ignition >= 0, a->conn ? "kept" : "none", location_state(a));
     if (n > 0 && write_file_atomic(a->conf.status_path, buf, (size_t)n) == 0) {
         a->status_dirty = 0;
         a->status_written = now;
@@ -275,6 +295,7 @@ static void on_ignition(struct app *a, int prev)
             a->final_pending = 0;
         }
         a->ign_on_pending = 1;
+        a->loc_clock = now; /* staleness counts ignition-on time only */
         a->hold_until = now + (int64_t)a->conf.first_push_delay_s * 1000;
         if (a->state != ST_AUTH) { /* a new drive: forget network backoff, keep the 401 pause */
             a->backoff_until = 0;
@@ -348,6 +369,57 @@ static void dsi_read(struct app *a)
 static void pump(void *ctx)
 {
     dsi_read(ctx);
+}
+
+/* ---------------- location file ---------------- */
+
+/* Poll the HMI module's location file (a stat; a read only when it changed). A new ts is a new
+ * position: it is pending like a @slow value (interval push, or rides along). Coordinates are
+ * never logged. */
+static void location_check(struct app *a, int64_t now)
+{
+    struct loc_fix f;
+    int rc;
+    if (!a->conf.location_path[0] || car_map_has_gps(&a->car))
+        return;
+    if (!a->set.send_location) {
+        if (a->car.loc.have) {
+            LOGI("send_location=0: location dropped, %s ignored", a->conf.location_path);
+            a->status_dirty = 1;
+        }
+        car_clear_location(&a->car);
+        loc_src_reset(&a->loc_src); /* read afresh once it is switched on again */
+        a->loc_last_rc = LOC_MISSING;
+        return;
+    }
+    rc = loc_check(&a->loc_src, a->conf.location_path, &f);
+    if (rc == LOC_OK) {
+        int first = !a->car.loc.have, was_stale = a->car.loc.stale;
+        if (car_set_location(&a->car, &f)) {
+            a->loc_clock = now;
+            a->status_dirty = 1;
+            if (first)
+                LOGI("location: position from %s (ts %s)", a->conf.location_path, f.ts);
+            else if (was_stale)
+                LOGI("location: updated again (ts %s)", f.ts);
+            else
+                LOGD("location: new position (ts %s)", f.ts);
+        }
+    } else if (rc != LOC_UNCHANGED && rc != a->loc_last_rc) {
+        if (rc == LOC_MISSING || rc == LOC_TRUNCATED || rc == LOC_EMPTY)
+            LOGD("location file %s: %s", a->conf.location_path, loc_error(rc));
+        else
+            LOGW("location file %s ignored: %s", a->conf.location_path, loc_error(rc));
+    }
+    if (rc != LOC_UNCHANGED)
+        a->loc_last_rc = rc;
+    if (a->car.loc.have && !a->car.loc.stale && a->conf.location_stale_s > 0 && a->car.ignition != 0 &&
+        now - a->loc_clock >= (int64_t)a->conf.location_stale_s * 1000) {
+        a->car.loc.stale = 1;
+        a->status_dirty = 1;
+        LOGW("location: no new position for %d s with the ignition on (ts %s): stale, not repeated "
+             "in full pushes until it changes", a->conf.location_stale_s, a->car.loc.fix.ts);
+    }
 }
 
 /* ---------------- push ---------------- */
@@ -856,10 +928,17 @@ static int run(struct app *a)
     a->state = ST_OFFLINE;
     scopy(a->last_error, sizeof a->last_error, "no push yet", (size_t)-1);
     a->hold_until = a->next_push_at = now_ms() + (int64_t)a->conf.first_push_delay_s * 1000;
+    a->loc_clock = now_ms();
+    a->loc_last_rc = -1;
     a->status_dirty = 1;
     LOGI("hamib %s started: %d sensors, boot %u, push to %s:%s%s%s", HAMIB_VERSION, a->map.n,
          a->car.boot, a->conf.host, a->conf.port, a->conf.dry_run ? " (dry run)" : "",
          a->set.enabled ? "" : " (disabled by settings)");
+    if (car_map_has_gps(&a->car))
+        LOGI("location: from the map (_gps_* ids); %s is not read", a->conf.location_path[0] ?
+             a->conf.location_path : "the location file");
+    else if (a->conf.location_path[0])
+        LOGI("location: from %s (when send_location=1)", a->conf.location_path);
 
     while (!g_stop) {
         int64_t now = now_ms(), wake;
@@ -897,6 +976,11 @@ static int run(struct app *a)
         }
         if (a->state == ST_DISABLED)
             set_state(a, a->last_ok_s ? ST_OK : ST_OFFLINE, "");
+
+        if (now >= a->next_location_check) { /* a stat every 2 s, a read only on change */
+            location_check(a, now);
+            a->next_location_check = now + 2000;
+        }
 
         if (a->dsi_fd < 0 && now >= a->dsi_next_try)
             dsi_connect(a);
@@ -936,6 +1020,8 @@ static int run(struct app *a)
             else if (a->state == ST_AUTH && now < a->backoff_until)
                 LOGW("ignition off during the 401 pause: no final push");
             else if (now < dl) {
+                if (a->final_attempts == 0)
+                    location_check(a, now); /* the parking position, if the module just wrote it */
                 a->final_attempts++;
                 rc = do_push(a, "ignition_off", 1, &dl);
             } else

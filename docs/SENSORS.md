@@ -78,7 +78,11 @@ instead of at once.
 Plus the entities the integration adds itself: `binary_sensor.<car>_ignition` (from the push's
 `ignition` field, the same signal as the map's `ignition`), `sensor.<car>_last_seen`,
 `switch.<car>_ssh_tunnel`, `binary_sensor.<car>_tunnel`, and a `device_tracker` when a push
-carries a location (the map has no GPS source: see below). Details: [HOME_ASSISTANT.md](HOME_ASSISTANT.md).
+carries a location. Details: [HOME_ASSISTANT.md](HOME_ASSISTANT.md).
+
+The GPS position does not come from this map (no line feeds the `_gps_*` ids): an HMI module
+reads it from `DSINavigation` and writes it to a file that the daemon sends as `location`, see
+[daemon/README.md](../daemon/README.md#location).
 
 ## Not available on the test car
 
@@ -97,7 +101,6 @@ entity than a wrong "off":
   the stock HMI on this car does not subscribe it (its AdBlue component needs MMI coding
   channel 53); the same holds for engine speed and vehicle speed (`DynamicVehicleInfoHighFrequent`);
 - adaptive cruise control state; battery voltage (0.0 in every capture, availability unverified);
-- **GPS position**: the daemon and the integration support `location`, but no map line feeds it.
 
 ## Disabled lines in the map
 

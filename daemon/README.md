@@ -120,6 +120,8 @@ are git-ignored (`*.conf`).
 | `status_path` | `/tmp/hamib_status` | status file |
 | `messages_path`, `messages_keep` | `/mnt/ota/app/hamib/messages.log`, 50 | messages from HA |
 | `reboot_path` | `/mnt/ota/app/hamib/reboot.dat` | `reboot_mmi` rate-limit record; empty = kept in memory only (lost with the reboot) |
+| `location_path` | `/tmp/hamib_location` | GPS position written by the HMI module (see [Location](#location)); empty = not read |
+| `location_stale_s` | 600 | a position whose `ts` does not change for this long with the ignition on is stale (0 = never) |
 | `log_path`, `log_max_kb`, `log_level` | `/tmp/hamib.log`, 256, 2 | `-` = stderr; levels 0 error … 3 debug |
 | `tunnel_target_port` | 22 | local port the tunnel connects to |
 | `tunnel_idle_s` | 600 | close the tunnel after this long without channel traffic |
@@ -156,8 +158,8 @@ the reference implementation, and both are tested against the masked captures:
 - `state_class`: `total_increasing` for ids containing `odometer`/`total_distance`, else
   `measurement` for numeric sensors with a unit;
 - ids starting with `_` are internal: `_ignition` (power trigger), `_gps_lat`, `_gps_lon`,
-  `_gps_acc`, `_gps_speed`, `_gps_heading` (→ `location`, when the map feeds them; the default
-  map does not);
+  `_gps_acc`, `_gps_speed`, `_gps_heading` (→ `location`; a map that defines any of them is the
+  location source instead of the HMI module's file; the default map defines none);
 - VIN methods (`updateVINData` …) are refused by the map loader and ignored by the parser.
 
 The ignition trigger is the sensor named by `ignition_sensor`; by default `_ignition`, or
@@ -231,7 +233,7 @@ HMI subscribes avoids the gap altogether.
     window (1.5 s); everything that changes in the window goes in the same request, so the
     burst at ignition on/off is one push (tested: 50 changes → 1 push);
   - at least `min_gap_ms` (2 s) between two push starts;
-  - `@slow` sensors (odometer, trip, consumption, temperatures) and location wait for the
+  - `@slow` sensors (odometer, trip, consumption, temperatures) and the location wait for the
     regular `interval_s` (30 s), or ride along with the next event-driven push;
   - `heartbeat_s` (60 s) without any change, so HA can deliver commands;
   - `startup`: first push after the daemon starts (after `first_push_delay_s`), with `schema`
@@ -261,10 +263,52 @@ HMI subscribes avoids the gap altogether.
   interval (30 s) or heartbeat push, so HA re-issuing a refused `tunnel_open` causes no push
   loop. Only a real tunnel state change (tunnel opened, or closed by `tunnel_close`) and a
   `reboot_mmi` result push promptly (HA never re-issues a `reboot_mmi` after its ack).
+- **Location**: see [Location](#location).
 - **Offline**: values stay in RAM until a push is accepted (a value that changes during a push
   stays pending). Network errors back off 15 s → 300 s while the ignition is on. HTTP 401/403
   pauses all pushes for 10 minutes (HA's ip_ban). `state.dat` keeps the last values and which
   ones were not delivered, so they go out after the next start.
+
+## Location
+
+The GPS position comes from an HMI module (a separate project) that subscribes to the
+navigation position (`DSINavigation`) and writes `location_path` (`/tmp/hamib_location`): at
+most every 5 s, only when the position changed and has a fix, atomically (temp file + rename,
+or an in-place rewrite on `/dev/shmem`). It deletes the file when `send_location=0` and keeps
+it after ignition off (last position). One line, ending in a newline:
+
+```
+lat=<deg> lon=<deg> alt=<m> speed=<km/h> heading=<deg> state=<n> ts=<module ms> fix=1 raw_lat=<int> raw_lon=<int> raw_speed=<cm/s> rel=<n> hdop=<n>
+```
+
+- **Polling**: a `stat` about every 2 s; the file is read only when its mtime, size or inode
+  changed, and at least after 10 unchanged checks (20 s; a safety net in case a file system
+  does not update the mtime on an in-place rewrite). Not read while `enabled=0`, while
+  `send_location=0`, or when the map defines `_gps_*` ids (the map wins). Right before the
+  ignition-off push the file is checked once more (the parking position).
+- **Validation**: ignored are an empty file, a truncated line (no final newline: being
+  written; read again at the next check), more than one line or more than 512 bytes, a
+  missing `lat`, `lon` or `ts`, `fix` other than 1, |lat| > 90, |lon| > 180, and lat = lon = 0.
+  `ts` must be digits. `speed` (0..500) and `heading` (0..360; 65535 = invalid) are optional:
+  an invalid value is left out, the position still counts. Other keys are ignored. Each
+  problem is logged once (truncated reads only at debug level); coordinates are never logged.
+- **New position** = a different `ts` (the same `ts` with other content is not new). It is
+  stored with a version counter and sent once in `location` {`lat`, `lon`, `speed_kmh`,
+  `heading`} (6 decimals for lat/lon, 1 for speed and heading; no `acc_m`, the file has none;
+  `heading` only when valid). It counts like a `@slow` value: it never opens a coalescing
+  window, it rides along with the next push or goes out at `interval_s` (30 s), and
+  `min_gap_ms` applies as to any push. A module writing every 5 s therefore causes at most one
+  extra push per interval. `startup` and `ignition_off` (full set) repeat the last position.
+- **Stale**: when `ts` does not change for `location_stale_s` (600 s) of ignition-on time
+  (the clock restarts at every new position and at every ignition on; an unknown ignition
+  counts as on), the position is stale: logged once, `location=stale` in the status file,
+  and no longer repeated in full pushes. A stale position that Home Assistant does not have
+  yet is still delivered. A new `ts` ends it. A parked car (position unchanged, ignition on)
+  becomes stale too; nothing is lost, Home Assistant keeps the last position.
+- **send_location=0**: the stored position is dropped (nothing pending, nothing in full
+  pushes) and the file is not read; set back to 1, the file is read afresh.
+- The position is not stored in `state.dat`: the file in `/tmp` outlives a daemon restart, and
+  the first read after a start counts as new (sent in `startup`).
 
 ## Power rules
 
@@ -304,8 +348,8 @@ The hard requirement: **the daemon must never keep the head unit awake.**
 
 ## Settings, status, messages
 
-There is no HMI page; these files are the interface for `hamib enable|disable|status`, the SD
-installer and any other local tool.
+hamib has no HMI page; these files are the interface for `hamib enable|disable|status`, the SD
+installer and any other local tool (the HMI module reads `settings.conf` for `send_location`).
 
 **`settings.conf`** (`settings_path`), written by `hamib enable|disable` or by hand;
 re-read within ~1 s when its mtime/size/inode changes; missing file = defaults:
@@ -313,7 +357,7 @@ re-read within ~1 s when its mtime/size/inode changes; missing file = defaults:
 | key | default | effect |
 |---|---|---|
 | `enabled` | 1 | 0 = no network activity at all and the stream is closed |
-| `send_location` | 1 | 0 = omit `location` |
+| `send_location` | 1 | 0 = omit `location`, drop the stored position, do not read the location file |
 | `interval_s` | unset | 10..300, overrides the server-suggested interval |
 | `show_popups` | 1 | stored and exposed in the status file only (no effect in the daemon) |
 | `tunnel_allowed` | 1 | 0 = refuse `tunnel_open` and close an open tunnel |
@@ -330,15 +374,18 @@ last_push_ok=<uptime s of the last accepted push, 0 = never>
 last_error=<text>
 pending_cmds=<command results waiting for the next push>
 ignition=0|1
-version=0.3.4
+version=0.3.5
 enabled=1  send_location=1  show_popups=1  interval_s=30  tunnel_allowed=1
 parked=0|1  dsi_connected=0|1  boot=<n>  seq=<n>  uptime=<s>
 tunnel=off|connecting|up  ignition_known=0|1  connection=kept|none
+location=off|map|none|ok|stale
 ```
 
 (one `key=value` per line; the second block lists extra keys). `offline` = last push failed on
 the network; `error` = TLS/certificate or other HTTP errors; `auth_error` = 401/403.
-`ignition=0` with `ignition_known=0` means "not seen yet".
+`ignition=0` with `ignition_known=0` means "not seen yet". `location`: `off` (`send_location=0`
+or no `location_path`), `map` (the map's `_gps_*` ids), `none` (no usable position in the file
+yet), `ok`, `stale` (see [Location](#location)).
 
 On the unit `/tmp` is a link to `/dev/shmem`, which does not support `rename()`. All
 "atomic" writes (status, messages, settings, state, pid file) therefore fall back to writing the
@@ -495,7 +542,7 @@ in whole seconds (DNS 2 s per try, final-push retry 5 s, settings poll 1 s, stat
 `first_push_delay_s`, `keepalive_idle_s`) are not scaled: the daemon has no test-only code,
 except the `HAMIB_REBOOT_ROOT` path prefix for `reboot_mmi`, which exists in host builds only.
 
-- `tests/unit_tests.c` (513 checks): DSI parser, field paths, map grammar and every transform
+- `tests/unit_tests.c` (596 checks): DSI parser, field paths, map grammar and every transform
   (incl. `na_le`, `@slow`, `hold`, `round` without libm), the nine masked captures through `conf/ha_sensors.map`
   (odometer 170295, gearbox -58 → null in `capture3_lights`, lights/selector/brake in
   `capture5_lights`, ClampSignal ignition off → on in `capture6_lightswitch`, blinker as one
@@ -511,8 +558,15 @@ except the `HAMIB_REBOOT_ROOT` path prefix for `reboot_mmi`, which exists in hos
   passed to the command hook, the stale rule, each marker and missing tool under a fake root,
   the exec of a fake `on` (exact arguments; a failed exec reported), the `reboot.dat` round trip
   and every rate-limit case (same run, first run after, daemon restart, two starts, unrelated
-  counter).
-- `tests/e2e.py` (200 checks): a fake `ha_mmi` server (HTTPS keep-alive + WebSocket; like the
+  counter). Location file: a valid line with every field, CRLF and unknown keys, heading
+  65535, implausible speed/heading left out, empty and truncated lines, no fix, out of range
+  (also `inf`), 0/0, missing or malformed `lat`/`lon`/`ts`, two lines, NUL, the 512-byte
+  limit; the JSON number format; the version counter (same `ts` is not new), the exact push
+  body, `send_location=0` (no change, nothing in the body, not marked sent), a fix arriving
+  during a push stays pending, full pushes repeat it, stale ones do not (unless pending), the
+  map's `_gps_*` ids win; `stat` change detection, a truncated read read again, the periodic
+  re-read of a same-size in-place rewrite.
+- `tests/e2e.py` (228 checks): a fake `ha_mmi` server (HTTPS keep-alive + WebSocket; like the
   real integration it keeps reading while it sends), a fake DNS
   server, a fake DSITracer and an echo "sshd". TLS: expired and not-yet-valid certificates
   accepted, ECDSA and RSA, TLS 1.2 and 1.3, wrong hostname / unknown CA / built-in bundle vs
@@ -540,9 +594,18 @@ except the `HAMIB_REBOOT_ROOT` path prefix for `reboot_mmi`, which exists in hos
   fields → `rebooting` pushed before the fake `on` runs, exact arguments, detached (other
   parent and session, stdin `/dev/null`), tunnel closed with `shutdown`, `reboot.dat` written;
   second press rate limited, still rate limited after a daemon restart; refused with the
-  ignition off.
-- Not covered on the host: the `/dev/shmem` rename fallback (Linux `/tmp` supports rename) and
-  `confstr(_CS_RESOLVE)` (QNX only; the parser is unit-tested with the unit's string).
+  ignition off. Location (`location`): no `location` before the file exists, the file appears →
+  pushed (`lat`, `lon`, `speed_kmh`, `heading`, no `acc_m`) in a location-only update, a change
+  pushed once and at least `min_gap_ms` after the previous push, heading 65535 left out, a burst
+  of 5 changes in 2.5 s → at most one location push per interval with the newest position, a
+  truncated in-place write ignored until its newline arrives, the `ignition_off` push carries
+  the position, `send_location=0` → no location in any push (also the full `ignition_off`), a
+  file present at start → in the `startup` push, `location_stale_s` → `location=stale` and no
+  location in the `ignition_off` push, no coordinates in the log.
+- Not covered on the host: the `/dev/shmem` rename fallback (Linux `/tmp` supports rename),
+  whether `/dev/shmem` updates the mtime of the location file on an in-place rewrite (the
+  20 s re-read covers it if not), and `confstr(_CS_RESOLVE)` (QNX only; the parser is
+  unit-tested with the unit's string).
 
 ## Resource use
 
@@ -558,7 +621,8 @@ except the `HAMIB_REBOOT_ROOT` path prefix for `reboot_mmi`, which exists in hos
 
 - No TLS session resumption: a new connection (after 60 s idle, or a server-side close) pays a
   full handshake.
-- No GPS: the `location` code path exists (`_gps_*` ids) but no map line feeds it.
+- GPS only with the HMI module installed (its location file); the default map has no GPS
+  source. No `acc_m`: the file has no accuracy in metres.
 - While a push is in flight the tunnel pauses (single thread).
 - DNS: IPv4 (A records) only, no TCP fallback for truncated answers.
 - Lights are only the night-design approximation; ACC has no verified source (see Sensor map).

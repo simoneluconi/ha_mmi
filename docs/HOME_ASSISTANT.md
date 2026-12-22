@@ -75,7 +75,7 @@ Entity IDs below assume the name "Audi A4".
 | `sensor.audi_a4_<id>` | ids in `sensors` that have no schema item become plain sensors named after the id |
 | `sensor.audi_a4_last_seen` | timestamp of the last valid push (diagnostic). Attributes: `event`, `boot`, `seq`, `uptime_s` (the last three are not recorded) |
 | `binary_sensor.audi_a4_ignition` | `ignition` field (or the `ignition_on`/`ignition_off` event when the field is missing). The map's `ignition` sensor shows the same signal, so it gets no entity of its own; a duplicate "Ignition" entity found in the registry is removed at setup |
-| `device_tracker.audi_a4` | GPS tracker from `location` (`acc_m` → GPS accuracy, `speed_kmh` and `heading` as attributes). Created on the first push that carries a location |
+| `device_tracker.audi_a4` | GPS tracker from `location` (`acc_m` → GPS accuracy, 0 without it; `speed_kmh` and `heading` as attributes, absent when the push leaves them out). Created on the first push that carries a location; hamib sends one only with its HMI module's position file (or a map with `_gps_*` ids) and `send_location=1` |
 | `switch.audi_a4_ssh_tunnel` | requests the SSH tunnel; off after every restart |
 | `binary_sensor.audi_a4_tunnel` | on while the tunnel WebSocket is up and the LAN listener runs (diagnostic). Attributes: `listen`, `channels`, `connected_since` |
 | `button.audi_a4_reboot_mmi` | "Reboot MMI" (it: "Riavvia MMI"; device class `restart`, configuration category): reboots the head unit, see [Reboot MMI](#reboot-mmi). Attributes: `command_id`, `pressed`, `result`, `message` |

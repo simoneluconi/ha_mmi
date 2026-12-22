@@ -52,8 +52,17 @@ In the examples, `https://ha.example.com` stands for your Home Assistant's publi
   (it is only sent by the car on change).
 - `sensors`: only changed values (full set on `startup` and `ignition_off`). Values: number,
   string, bool or `null` (= not available → entity state `unknown`).
-- `location`: optional. The daemon sends it only when its map feeds the `_gps_*` ids; the
-  default map has no GPS source, so it is omitted.
+- `location`: optional. `lat` and `lon` are required (degrees, |lat| ≤ 90, |lon| ≤ 180); `acc_m`,
+  `speed_kmh` and `heading` are optional and left out when unknown (the integration then uses
+  a GPS accuracy of 0). The daemon sends it only when `send_location=1`, from one of two
+  sources:
+  - the location file `/tmp/hamib_location` of the HMI module (when the map has no `_gps_*`
+    ids): `lat`, `lon`, `speed_kmh`, and `heading` when valid; no `acc_m`;
+  - the map's `_gps_*` ids, if the map defines any (then the file is not read).
+
+  A new position is sent once, like a `@slow` value: with the next push, at the latest after
+  `interval_s`. `startup` and `ignition_off` (full set) repeat the last position, unless it is
+  stale (no new position for `location_stale_s`, 10 min, with the ignition on).
 - `ack`/`results`: command ids the daemon has received/executed since the last push.
 - `seq` increases per request within a boot; `boot` increases per daemon start (persisted if
   possible, else random). The integration ignores requests with an older (boot, seq), except a
@@ -80,7 +89,8 @@ In the examples, `https://ha.example.com` stands for your Home Assistant's publi
 
 ## Timing rules (daemon)
 - Ignition on: push on change (changes coalesced for ~1.5 s, at least 2 s between pushes),
-  slow-changing values at most every `interval_s` (default 30 s), a heartbeat every 60 s
+  slow-changing values and the location at most every `interval_s` (default 30 s) unless they
+  ride along with another push, a heartbeat every 60 s
   without changes; `startup` once.
 - Ignition off: one `ignition_off` push (full sensor set) within ≤ 10 s, then silence until
   the ignition is on again. Network failures while the ignition is on: keep the latest state in

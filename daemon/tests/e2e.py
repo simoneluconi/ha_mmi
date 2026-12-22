@@ -517,6 +517,7 @@ def base_conf(tmp, ha, dsi_port, echo_port, **extra):
         coalesce_ms=ms(1500), min_gap_ms=ms(2000), ignition_grace_ms=ms(3000),
         state_path=f"{tmp}/state.dat", settings_path=f"{tmp}/settings.conf",
         status_path=f"{tmp}/status", messages_path=f"{tmp}/messages.log",
+        location_path=f"{tmp}/hamib_location",
         log_path=f"{tmp}/hamib.log", log_level=3,
         tunnel_target_port=echo_port, tunnel_idle_s=600,
         rec_pidfile=f"{tmp}/rec.pid",
@@ -1425,6 +1426,159 @@ def test_reboot(hamib, tmp):
         ha.close()
 
 
+def loc_line(lat, lon, ts, speed=12.5, heading=90, fix=1):
+    """A line as the HMI module writes it (fake coordinates only)."""
+    return (f"lat={lat} lon={lon} alt=120 speed={speed} heading={heading} state=3 ts={ts} fix={fix} "
+            f"raw_lat=0 raw_lon=0 raw_speed=0 rel=1 hdop=1\n")
+
+
+def write_loc(path, line):
+    """Atomic, like the module where rename works: temp file + rename."""
+    with open(path + ".tmp", "w") as f:
+        f.write(line)
+    os.replace(path + ".tmp", path)
+
+
+def test_location(hamib, tmp):
+    print("location file of the HMI module: pushed, changes after the minimum gap, send_location=0, stale")
+    ha = FakeHA("leaf_ec_chain.pem", "leaf_ec.key")
+    dsi = FakeDSI()
+    t = f"{tmp}/loc"
+    os.makedirs(t, exist_ok=True)
+    lp, st, conf = f"{t}/hamib_location", f"{t}/status", f"{t}/c.conf"
+    interval = 4  # seconds: location changes wait for the regular interval (like @slow values)
+    gap = ms(2000) / 1000
+    grace = ms(3000) / 1000
+    write_conf(conf, **base_conf(t, ha, dsi.port, 1, interval_s=interval))
+
+    def loc_push(pred, start):
+        return ha.find_push(lambda j: "location" in j and pred(j["location"]), start)
+
+    def stop(p):
+        p.send_signal(signal.SIGTERM)
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+
+    proc = subprocess.Popen([hamib, "-c", conf])
+    try:
+        check(wait_for(lambda: dsi.client, 5), "connects")
+        t_conn = time.time()
+        dsi.send([CLAMP_ON, fuel(60)])
+        r = wait_for(lambda: ha.find_push(lambda j: j["event"] == "startup"), 6)
+        if check(r, "startup push"):
+            check("location" not in r[1], "no location before the file exists")
+        check(wait_for(lambda: status(st).get("location") == "none", 4), "status location=none")
+
+        # ---- the file appears: the position is pushed (stat every 2 s, then the interval)
+        n0 = len(ha.pushes)
+        write_loc(lp, loc_line(45.0, 9.0, 1000))
+        r = wait_for(lambda: loc_push(lambda l: True, n0), interval + 2 + 4)
+        if check(r, "location pushed after the file appears"):
+            check(r[1]["location"] == {"lat": 45, "lon": 9, "speed_kmh": 12.5, "heading": 90},
+                  f"lat, lon, speed_kmh, heading; no acc_m ({r[1]['location']})")
+            check(r[1]["event"] == "update" and r[1]["sensors"] == {}, "a location-only update push")
+        check(wait_for(lambda: status(st).get("location") == "ok", 4), "status location=ok")
+
+        # ---- a change: pushed once, at least min_gap after the previous push
+        n1 = len(ha.pushes)
+        write_loc(lp, loc_line(45.001, 9.0, 6000, speed=0, heading=65535))
+        r = wait_for(lambda: loc_push(lambda l: l["lat"] == 45.001, n1), interval + 2 + 4)
+        if check(r, "changed location pushed"):
+            check(r[1]["location"] == {"lat": 45.001, "lon": 9, "speed_kmh": 0},
+                  "heading 65535 (invalid) left out")
+            with ha.lock:
+                dt = ha.push_times[r[0]] - ha.push_times[r[0] - 1]
+            check(dt >= gap - 0.05, f"{dt:.2f} s after the previous push (min_gap {gap:.2f} s)")
+        n1b = len(ha.pushes)
+        dsi.send(fuel(59))
+        r = wait_for(lambda: ha.find_push(lambda j: j["sensors"].get("fuel_level") == 59, n1b), 6)
+        check(r and "location" not in r[1], "a delivered position is not repeated in the next update")
+
+        # ---- a burst of changes: no more pushes than the interval allows, the newest wins
+        time.sleep(gap)
+        n2 = len(ha.pushes)
+        t0 = time.time()
+        for k in range(5):
+            write_loc(lp, loc_line(round(45.002 + k / 1000, 3), 9.0, 7000 + k * 100))
+            time.sleep(0.5)
+        r = wait_for(lambda: loc_push(lambda l: l["lat"] == 45.006, n2), 2 * interval + 4)
+        elapsed = time.time() - t0
+        with ha.lock:
+            locs = [j for _, j, _ in ha.pushes[n2:] if "location" in j]
+            times = ha.push_times[n2 - 1:]
+        check(r, "the newest position of a burst is delivered")
+        check(1 <= len(locs) <= elapsed / interval + 1,
+              f"5 changes in 2.5 s -> {len(locs)} location push(es) in {elapsed:.1f} s (interval {interval} s)")
+        gaps = [b - a for a, b in zip(times, times[1:])]
+        check(all(g >= gap - 0.05 for g in gaps), f"min_gap kept between all pushes ({[round(g, 2) for g in gaps]})")
+
+        # ---- a truncated line (no final newline) is ignored until it is complete
+        n3 = len(ha.pushes)
+        with open(lp, "w") as f:  # in place, like the module on /dev/shmem
+            f.write("lat=45.01 lon=9.0 ts=9000 fix=1")
+        time.sleep(interval + 2.5)
+        check(not loc_push(lambda l: l["lat"] == 45.01, n3), "truncated line ignored")
+        with open(lp, "a") as f:
+            f.write("\n")
+        check(wait_for(lambda: loc_push(lambda l: l["lat"] == 45.01, n3), interval + 2 + 4),
+              "the completed line is pushed")
+
+        # ---- ignition off: the full final push repeats the current position
+        time.sleep(max(0.0, grace + 0.3 - (time.time() - t_conn)))
+        n4 = len(ha.pushes)
+        dsi.send(CLAMP_OFF)
+        r = wait_for(lambda: ha.find_push(lambda j: j["event"] == "ignition_off", n4), 6)
+        check(r and r[1].get("location", {}).get("lat") == 45.01, "ignition_off push carries the last position")
+        dsi.send(CLAMP_ON)
+        check(wait_for(lambda: ha.find_push(lambda j: j["event"] == "ignition_on", n4), 8), "ignition_on push")
+
+        # ---- send_location=0: no location at all, even with a new position in the file
+        with open(f"{t}/settings.conf", "w") as f:
+            f.write("send_location=0\n")
+        check(wait_for(lambda: status(st).get("location") == "off", 6), "status location=off")
+        n5 = len(ha.pushes)
+        write_loc(lp, loc_line(45.02, 9.0, 12000))
+        time.sleep(2.5)  # past a location check
+        dsi.send(fuel(55))
+        r = wait_for(lambda: ha.find_push(lambda j: j["sensors"].get("fuel_level") == 55, n5), 6)
+        check(r and "location" not in r[1], "send_location=0: the next push has no location")
+        time.sleep(interval + 1)
+        dsi.send(CLAMP_OFF)
+        r = wait_for(lambda: ha.find_push(lambda j: j["event"] == "ignition_off", n5), 6)
+        check(r and "location" not in r[1], "send_location=0: no location in the full ignition_off push")
+        check(not ha.find_push(lambda j: "location" in j, n5), "send_location=0: no push carried a location")
+    finally:
+        stop(proc)
+        ha.close()
+
+    # ---- stale: a file present at start, then no new ts for location_stale_s with the ignition on
+    ha = FakeHA("leaf_ec_chain.pem", "leaf_ec.key")
+    dsi = FakeDSI()
+    os.unlink(f"{t}/settings.conf")  # send_location=1 (default)
+    write_loc(lp, loc_line(45.0, 9.0, 20000))
+    write_conf(conf, **base_conf(t, ha, dsi.port, 1, interval_s=interval, location_stale_s=2))
+    proc = subprocess.Popen([hamib, "-c", conf])
+    try:
+        check(wait_for(lambda: dsi.client, 5), "stale: connects")
+        dsi.send([CLAMP_ON, fuel(60)])
+        r = wait_for(lambda: ha.find_push(lambda j: j["event"] == "startup"), 6)
+        check(r and r[1].get("location") == {"lat": 45, "lon": 9, "speed_kmh": 12.5, "heading": 90},
+              "a file present at start: the position is in the startup push")
+        check(wait_for(lambda: status(st).get("location") == "stale", 8),
+              "no new ts for location_stale_s with the ignition on: status location=stale")
+        n0 = len(ha.pushes)
+        dsi.send(CLAMP_OFF)
+        r = wait_for(lambda: ha.find_push(lambda j: j["event"] == "ignition_off", n0), grace + 6)
+        check(r and "location" not in r[1], "a stale position is not repeated in the full ignition_off push")
+        log = open(f"{t}/hamib.log", errors="replace").read()
+        check("lat=" not in log and '"lat"' not in log and "45.01" not in log, "coordinates never written to the log")
+    finally:
+        stop(proc)
+        ha.close()
+
+
 SCENARIOS = {
     "fixtures": lambda hamib, tmp: test_fixtures_have_no_vin(),
     "tls": test_tls,
@@ -1438,6 +1592,7 @@ SCENARIOS = {
     "tunnel_idle": test_tunnel_idle_messages,
     "recorder": test_recorder,
     "reboot": test_reboot,
+    "location": test_location,
 }
 QUICK = ["fixtures", "tls", "events", "flap"]  # smoke set for `make test-quick`
 

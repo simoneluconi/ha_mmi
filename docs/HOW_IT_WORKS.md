@@ -71,6 +71,12 @@ What it does:
   that changes inside it goes in the same request; at least 2 s between pushes; slowly ticking
   values (`@slow`: odometer, trips, temperatures) ride along or go out every 30 s; a heartbeat
   every 60 s so Home Assistant can deliver commands;
+- sends the car's GPS position (when `send_location=1`): an HMI module (a separate project;
+  without it there is no position) subscribes to the navigation position (`DSINavigation`)
+  and writes it to `/tmp/hamib_location` at most every 5 s while it changes; the daemon
+  checks the file every 2 s (a `stat`, a read only when it changed) and sends each new
+  position once, like a `@slow` value (with the next push, at the latest after the 30 s
+  interval);
 - keeps the HTTPS connection open while the ignition is on (one TLS handshake per drive instead
   of per push);
 - resolves DNS with its own small client, which reads the unit's resolver configuration from
@@ -87,7 +93,8 @@ Configuration (`hamib.conf`) and every option: [daemon/README.md](../daemon/READ
 
 `POST https://<your-ha>/api/ha_mmi/push` with `Authorization: Bearer <car_token>` and a JSON body:
 version, car id, sequence numbers, event (`startup`, `update`, `ignition_on`, `ignition_off`),
-ignition, the sensor schema (on startup), the changed sensor values, command acks/results.
+ignition, the sensor schema (on startup), the changed sensor values, the position (when it
+changed), command acks/results.
 The response carries the suggested interval and pending commands. The optional SSH tunnel is a
 WebSocket on `/api/ha_mmi/tunnel` that the car opens on request. Full specification:
 [PROTOCOL.md](PROTOCOL.md).
@@ -148,3 +155,4 @@ The optional SSH tunnel uses what your SSH session uses, plus a WebSocket ping e
 | `/mnt/ota/app/hamib/install.state` | written by the SD installer (what to undo) |
 | `/mnt/ota/app/hamib/off` | off switch (created by the `disable` action) |
 | `/tmp/hamib_status`, `/tmp/hamib.log` | status and log (RAM, gone after a restart) |
+| `/tmp/hamib_location` | last GPS position, written by the HMI module, read by the daemon (RAM) |

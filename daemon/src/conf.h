@@ -57,6 +57,8 @@ struct conf {
     char messages_path[256];
     int messages_keep;
     char reboot_path[256];     /* reboot_mmi rate limit (last reboot); "" = not persisted */
+    char location_path[256];   /* position written by the HMI module; "" = not read */
+    int location_stale_s;      /* ts unchanged this long with the ignition on = stale (0 = never) */
     char log_path[256];
     long log_max;
     int log_level;

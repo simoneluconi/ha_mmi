@@ -6,6 +6,7 @@
 #include "dsi.h"
 #include "http.h"
 #include "json.h"
+#include "location.h"
 #include "log.h"
 #include "map.h"
 #include "reboot.h"
@@ -454,6 +455,205 @@ static void test_push(void)
         unlink(sp);
         free(c2);
     }
+    free(snap);
+    free(c);
+    free(m);
+}
+
+/* ------------------------------------------------------------------ location file */
+
+static int parse_s(const char *s, struct loc_fix *f)
+{
+    return loc_parse(s, strlen(s), f);
+}
+
+static void write_str(const char *path, const char *s)
+{
+    FILE *f = fopen(path, "wb");
+    if (f) {
+        fputs(s, f);
+        fclose(f);
+    }
+}
+
+static void test_location(void)
+{
+    struct map *m = malloc(sizeof *m);
+    struct car *c = malloc(sizeof *c);
+    struct push_snap *snap = malloc(sizeof *snap);
+    struct loc_fix f, f2;
+    struct loc_src src;
+    char err[200], buf[4096], num[48], lp[] = "/tmp/hamib_ut_locXXXXXX";
+    int fd, i, rc;
+
+    /* parser: a valid line (fake coordinates), every field the module writes */
+    CHECK(parse_s("lat=45.0 lon=9.0 alt=120 speed=12.5 heading=90 state=3 ts=1000 fix=1 raw_lat=1 "
+                  "raw_lon=2 raw_speed=347 rel=1 hdop=1\n", &f) == LOC_OK);
+    CHECK(f.lat == 45.0 && f.lon == 9.0 && f.speed_kmh == 12.5 && f.heading == 90);
+    CHECK_STR(f.ts, "1000");
+    /* heading 65535 = invalid, CRLF, key order and unknown keys do not matter */
+    CHECK(parse_s("fix=1 ts=2 heading=65535 speed=0 lon=0.5 lat=-0.5 new_key=x junk\r\n", &f) == LOC_OK);
+    CHECK(f.lat == -0.5 && f.lon == 0.5 && f.speed_kmh == 0 && f.heading < 0);
+    /* implausible optional values are left out, the position still counts */
+    CHECK(parse_s("lat=45 lon=9 speed=-3 heading=400 ts=3 fix=1\n", &f) == LOC_OK);
+    CHECK(f.speed_kmh < 0 && f.heading < 0);
+    CHECK(parse_s("lat=45 lon=9 speed=fast ts=3 fix=1\n", &f) == LOC_OK && f.speed_kmh < 0);
+    /* empty and truncated lines (no final newline: being written) */
+    CHECK(parse_s("", &f) == LOC_EMPTY);
+    CHECK(parse_s("\n", &f) == LOC_EMPTY);
+    CHECK(parse_s("  \t \n", &f) == LOC_EMPTY);
+    CHECK(parse_s("lat=45.0 lon=9.0 ts=1000 fix=1", &f) == LOC_TRUNCATED);
+    CHECK(parse_s("lat=45.0 lon=9.0 ts=10", &f) == LOC_TRUNCATED);
+    /* no fix */
+    CHECK(parse_s("lat=45.0 lon=9.0 ts=1000 fix=0\n", &f) == LOC_NOFIX);
+    CHECK(parse_s("lat=45.0 lon=9.0 ts=1000\n", &f) == LOC_NOFIX);
+    CHECK(parse_s("lat=45.0 lon=9.0 ts=1000 fix=11\n", &f) == LOC_NOFIX);
+    /* out of range */
+    CHECK(parse_s("lat=90.5 lon=9.0 ts=1 fix=1\n", &f) == LOC_RANGE);
+    CHECK(parse_s("lat=-90.01 lon=9.0 ts=1 fix=1\n", &f) == LOC_RANGE);
+    CHECK(parse_s("lat=45.0 lon=180.5 ts=1 fix=1\n", &f) == LOC_RANGE);
+    CHECK(parse_s("lat=45.0 lon=-181 ts=1 fix=1\n", &f) == LOC_RANGE);
+    CHECK(parse_s("lat=inf lon=9 ts=1 fix=1\n", &f) == LOC_RANGE);
+    CHECK(parse_s("lat=90 lon=-180 ts=1 fix=1\n", &f) == LOC_OK); /* the limits are valid */
+    /* 0/0 is no position */
+    CHECK(parse_s("lat=0 lon=0 ts=1 fix=1\n", &f) == LOC_ZERO);
+    CHECK(parse_s("lat=0.000 lon=-0.0 ts=1 fix=1\n", &f) == LOC_ZERO);
+    CHECK(parse_s("lat=0 lon=0.5 ts=1 fix=1\n", &f) == LOC_OK); /* one zero is a place */
+    /* malformed: missing lat/lon/ts, not numbers, two lines */
+    CHECK(parse_s("lon=9.0 ts=1 fix=1\n", &f) == LOC_MALFORMED);
+    CHECK(parse_s("lat=45.0 ts=1 fix=1\n", &f) == LOC_MALFORMED);
+    CHECK(parse_s("lat=45.0 lon=9.0 fix=1\n", &f) == LOC_MALFORMED);
+    CHECK(parse_s("lat=45.0 lon=9.0 ts=12a fix=1\n", &f) == LOC_MALFORMED);
+    CHECK(parse_s("lat=45.0 lon=9.0 ts= fix=1\n", &f) == LOC_MALFORMED);
+    CHECK(parse_s("lat=4x5 lon=9.0 ts=1 fix=1\n", &f) == LOC_MALFORMED);
+    CHECK(parse_s("lat=nan lon=9.0 ts=1 fix=1\n", &f) == LOC_MALFORMED);
+    CHECK(parse_s("lat=45 lon=9 ts=1 fix=1\nlat=45 lon=9 ts=2 fix=1\n", &f) == LOC_MALFORMED);
+    CHECK(loc_parse("lat=45 lon=9 ts=1\0fix=1\n", 24, &f) == LOC_MALFORMED);
+    {
+        char longl[LOC_LINE_MAX + 2];
+        memset(longl, ' ', sizeof longl);
+        memcpy(longl, "lat=45 lon=9 ts=1 fix=1", 23);
+        longl[LOC_LINE_MAX] = '\n';
+        CHECK(loc_parse(longl, LOC_LINE_MAX + 1, &f) == LOC_MALFORMED); /* too long */
+        longl[LOC_LINE_MAX] = ' ';
+        longl[LOC_LINE_MAX - 1] = '\n';
+        CHECK(loc_parse(longl, LOC_LINE_MAX, &f) == LOC_OK); /* exactly the limit */
+    }
+    CHECK_STR(loc_error(LOC_TRUNCATED), "truncated line (no final newline)");
+
+    /* JSON numbers */
+    loc_fmt(45.0, 6, num, sizeof num);
+    CHECK_STR(num, "45");
+    loc_fmt(0.5, 6, num, sizeof num);
+    CHECK_STR(num, "0.5");
+    loc_fmt(-0.0000001, 6, num, sizeof num);
+    CHECK_STR(num, "0");
+    loc_fmt(9.1234567, 6, num, sizeof num);
+    CHECK_STR(num, "9.123457");
+    loc_fmt(-45.25, 6, num, sizeof num);
+    CHECK_STR(num, "-45.25");
+    loc_fmt(90.04, 1, num, sizeof num);
+    CHECK_STR(num, "90");
+
+    /* car: version counter, push body, send_location=0, stale, map wins */
+    map_init(m);
+    map_add_line(m, "K#updateA - fuel int % - mdi:fuel Fuel level", err, sizeof err);
+    map_add_line(m, "K#updateB - _ignition bool - - - Ign", err, sizeof err);
+    map_finish(m, "");
+    car_init(c, m);
+    scopy(c->car_id, sizeof c->car_id, "a4b9", (size_t)-1);
+    c->boot = 7;
+    CHECK(!car_map_has_gps(c));
+    feed(c, "1#x.K#updateA#1|int:60|int:1");
+    car_build_push(c, "startup", 1, 1, 1, buf, sizeof buf, snap);
+    car_push_ok(c, snap);
+    CHECK(strstr(buf, "location") == NULL && !car_has_changes(c, 1)); /* no fix yet */
+
+    CHECK(parse_s("lat=45.0 lon=9.0 alt=1 speed=12.5 heading=90 state=1 ts=1000 fix=1\n", &f) == LOC_OK);
+    CHECK(car_set_location(c, &f) == 1 && c->loc.ver == 1 && c->loc.sent_ver == 0);
+    CHECK(car_set_location(c, &f) == 0 && c->loc.ver == 1); /* unchanged ts: not new */
+    f2 = f;
+    f2.lat = 45.5; /* same ts, other content: still not new (ts decides) */
+    CHECK(car_set_location(c, &f2) == 0 && c->loc.fix.lat == 45.0);
+    CHECK(car_has_changes(c, 1));
+    CHECK(!car_has_changes(c, 0));       /* send_location=0: the fix is not a change */
+    CHECK(!car_has_fast_changes(c));     /* like @slow: waits for the interval or rides along */
+    car_build_push(c, "update", 0, 0, 2, buf, sizeof buf, snap);
+    CHECK(strstr(buf, "location") == NULL); /* send_location=0: never in the body */
+    car_push_ok(c, snap);
+    CHECK(c->loc.sent_ver == 0);         /* ... and not marked sent */
+    car_build_push(c, "update", 0, 1, 3, buf, sizeof buf, snap);
+    CHECK_STR(buf, "{\"v\":1,\"car_id\":\"a4b9\",\"seq\":3,\"boot\":7,\"uptime_s\":3,\"event\":\"update\","
+                   "\"ignition\":null,\"sensors\":{},"
+                   "\"location\":{\"lat\":45,\"lon\":9,\"speed_kmh\":12.5,\"heading\":90}}");
+    CHECK(snap->loc_inc && snap->loc_ver == 1);
+    /* a new fix while the push is in flight stays pending */
+    CHECK(parse_s("lat=45.001 lon=9.0 speed=0 heading=65535 ts=6000 fix=1\n", &f) == LOC_OK);
+    CHECK(car_set_location(c, &f) == 1);
+    car_push_ok(c, snap);
+    CHECK(c->loc.sent_ver == 1 && car_has_changes(c, 1));
+    car_build_push(c, "update", 0, 1, 4, buf, sizeof buf, snap);
+    CHECK(strstr(buf, "\"location\":{\"lat\":45.001,\"lon\":9,\"speed_kmh\":0}") != NULL); /* no heading */
+    car_push_ok(c, snap);
+    CHECK(!car_has_changes(c, 1));
+    car_build_push(c, "update", 0, 1, 5, buf, sizeof buf, snap);
+    CHECK(strstr(buf, "location") == NULL); /* delivered: not repeated in updates */
+    car_build_push(c, "ignition_off", 1, 1, 6, buf, sizeof buf, snap);
+    CHECK(strstr(buf, "\"location\":{\"lat\":45.001") != NULL); /* full push repeats it */
+    car_push_ok(c, snap);
+    /* stale: not repeated in full pushes; a stale fix that is still pending is delivered */
+    c->loc.stale = 1;
+    car_build_push(c, "ignition_off", 1, 1, 7, buf, sizeof buf, snap);
+    CHECK(strstr(buf, "location") == NULL && !snap->loc_inc);
+    c->loc.ver++; /* pending (e.g. pushes failed until it went stale) */
+    car_build_push(c, "ignition_off", 1, 1, 8, buf, sizeof buf, snap);
+    CHECK(strstr(buf, "\"location\"") != NULL);
+    car_push_ok(c, snap);
+    CHECK(parse_s("lat=45.002 lon=9.0 ts=7000 fix=1\n", &f) == LOC_OK);
+    CHECK(car_set_location(c, &f) == 1 && !c->loc.stale); /* a new ts clears stale */
+    /* send_location=0 drops the fix: nothing pending, nothing in full pushes */
+    car_clear_location(c);
+    CHECK(!c->loc.have && !car_has_changes(c, 1));
+    car_build_push(c, "ignition_off", 1, 1, 9, buf, sizeof buf, snap);
+    CHECK(strstr(buf, "location") == NULL);
+    CHECK(car_set_location(c, &f) == 1 && car_has_changes(c, 1)); /* on again: same ts is new */
+    car_build_push(c, "update", 0, 1, 10, buf, sizeof buf, snap);
+    car_push_ok(c, snap);
+
+    /* the map defines _gps_*: the map wins, the file's fix is never sent */
+    map_add_line(m, "K#updateG 0 _gps_lat raw - - - lat", err, sizeof err);
+    map_add_line(m, "K#updateG 1 _gps_lon raw - - - lon", err, sizeof err);
+    map_finish(m, "");
+    car_init(c, m);
+    CHECK(car_map_has_gps(c));
+    CHECK(car_set_location(c, &f) == 1);
+    CHECK(!car_has_changes(c, 1));
+    car_build_push(c, "startup", 1, 1, 1, buf, sizeof buf, snap);
+    CHECK(strstr(buf, "location") == NULL);
+    feed(c, "1#x.K#updateG#1|{x.G:0.5:0.5}|int:1");
+    car_build_push(c, "update", 0, 1, 2, buf, sizeof buf, snap);
+    CHECK(strstr(buf, "\"location\":{\"lat\":0.5,\"lon\":0.5}") != NULL && !snap->loc_inc);
+
+    /* loc_check: stat signature, re-read on change, truncated reads not remembered */
+    fd = mkstemp(lp);
+    close(fd);
+    loc_src_reset(&src);
+    write_str(lp, "lat=45.0 lon=9.0 ts=1000 fix=1\n");
+    CHECK(loc_check(&src, lp, &f) == LOC_OK && strcmp(f.ts, "1000") == 0);
+    CHECK(loc_check(&src, lp, &f) == LOC_UNCHANGED);
+    write_str(lp, "lat=45.0 lon=9.0 ts=10"); /* caught mid-rewrite */
+    CHECK(loc_check(&src, lp, &f) == LOC_TRUNCATED);
+    CHECK(loc_check(&src, lp, &f) == LOC_TRUNCATED); /* read again, not "unchanged" */
+    write_str(lp, "lat=45.0 lon=9.0 ts=10500 fix=1\n");
+    CHECK(loc_check(&src, lp, &f) == LOC_OK && strcmp(f.ts, "10500") == 0);
+    write_str(lp, "lat=45.0 lon=9.0 ts=10500 fix=0\n"); /* same size, maybe same mtime second */
+    for (i = 0, rc = LOC_UNCHANGED; i < LOC_REREAD_CHECKS && rc == LOC_UNCHANGED; i++)
+        rc = loc_check(&src, lp, &f);
+    CHECK(rc == LOC_NOFIX); /* the periodic re-read catches an in-place rewrite at the latest */
+    unlink(lp);
+    CHECK(loc_check(&src, lp, &f) == LOC_MISSING);
+    CHECK(loc_check(&src, lp, &f) == LOC_MISSING);
+
     free(snap);
     free(c);
     free(m);
@@ -1205,6 +1405,7 @@ int main(int argc, char **argv)
     test_value_truth();
     test_captures(fx);
     test_push();
+    test_location();
     test_messages_cap();
     test_utf8();
     test_messages_long();

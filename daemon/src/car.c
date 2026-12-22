@@ -177,6 +177,39 @@ static int gps_dirty(const struct car *c)
     return 0;
 }
 
+int car_map_has_gps(const struct car *c)
+{
+    int k;
+    for (k = 0; k < 5; k++)
+        if (c->map->gps[k] >= 0)
+            return 1;
+    return 0;
+}
+
+int car_set_location(struct car *c, const struct loc_fix *f)
+{
+    if (c->loc.have && strcmp(c->loc.fix.ts, f->ts) == 0)
+        return 0; /* same ts: the same position (re-read or rewritten unchanged) */
+    c->loc.fix = *f;
+    c->loc.have = 1;
+    c->loc.stale = 0;
+    c->loc.ver++;
+    return 1;
+}
+
+void car_clear_location(struct car *c)
+{
+    c->loc.have = 0;
+    c->loc.stale = 0;
+    c->loc.sent_ver = c->loc.ver;
+}
+
+/* a fix from the location file that HA does not have yet */
+static int loc_dirty(const struct car *c)
+{
+    return !car_map_has_gps(c) && c->loc.have && c->loc.ver != c->loc.sent_ver;
+}
+
 int car_has_changes(const struct car *c, int send_location)
 {
     int i;
@@ -185,7 +218,7 @@ int car_has_changes(const struct car *c, int send_location)
     for (i = 0; i < c->map->n; i++)
         if (!c->map->s[i].internal && c->st[i].v.t != JT_NONE && c->st[i].ver != c->st[i].sent_ver)
             return 1;
-    return send_location && gps_dirty(c);
+    return send_location && (gps_dirty(c) || loc_dirty(c));
 }
 
 int car_has_fast_changes(const struct car *c)
@@ -269,6 +302,31 @@ static void write_location(struct jw *w, struct car *c, struct push_snap *snap)
     jw_obj_close(w);
 }
 
+/* The location file's fix: lat, lon, speed_kmh and heading when valid; no acc_m (the file
+ * has none, and the protocol makes it optional). */
+static void write_file_location(struct jw *w, struct car *c, struct push_snap *snap)
+{
+    const struct loc_fix *f = &c->loc.fix;
+    char num[48];
+    jw_key(w, "location");
+    jw_obj_open(w);
+    loc_fmt(f->lat, 6, num, sizeof num);
+    jw_kv_raw(w, "lat", num);
+    loc_fmt(f->lon, 6, num, sizeof num);
+    jw_kv_raw(w, "lon", num);
+    if (f->speed_kmh >= 0) {
+        loc_fmt(f->speed_kmh, 1, num, sizeof num);
+        jw_kv_raw(w, "speed_kmh", num);
+    }
+    if (f->heading >= 0) {
+        loc_fmt(f->heading, 1, num, sizeof num);
+        jw_kv_raw(w, "heading", num);
+    }
+    jw_obj_close(w);
+    snap->loc_inc = 1;
+    snap->loc_ver = c->loc.ver;
+}
+
 int car_build_push(struct car *c, const char *event, int full, int send_location, unsigned uptime,
                    char *buf, size_t sz, struct push_snap *snap)
 {
@@ -308,8 +366,12 @@ int car_build_push(struct car *c, const char *event, int full, int send_location
     }
     jw_obj_close(&w);
 
-    if (send_location && gps_ready(c) && (full || gps_dirty(c)))
-        write_location(&w, c, snap);
+    if (send_location && car_map_has_gps(c)) { /* the map wins over the location file */
+        if (gps_ready(c) && (full || gps_dirty(c)))
+            write_location(&w, c, snap);
+    } else if (send_location && c->loc.have && (loc_dirty(c) || (full && !c->loc.stale))) {
+        write_file_location(&w, c, snap);
+    }
 
     if (c->nres) {
         jw_key(&w, "ack");
@@ -341,6 +403,8 @@ void car_push_ok(struct car *c, const struct push_snap *snap)
     for (i = 0; i < c->map->n; i++)
         if (snap->inc[i])
             c->st[i].sent_ver = snap->ver[i];
+    if (snap->loc_inc)
+        c->loc.sent_ver = snap->loc_ver;
     if (snap->nres > 0) {
         int n = snap->nres > c->nres ? c->nres : snap->nres;
         memmove(c->res, c->res + n, (size_t)(c->nres - n) * sizeof c->res[0]);
