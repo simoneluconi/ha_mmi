@@ -112,7 +112,13 @@ def test_sequence_through_handler() -> None:
     status, resp = car.handle(dump(load("update")), now + 30)
     assert status == 200
     assert resp["commands"] == [
-        {"id": cmd["id"], "type": "message", "text": "Cancello aperto", "ttl_s": 570}
+        {
+            "id": cmd["id"],
+            "type": "message",
+            "text": "Cancello aperto",
+            "ttl_s": 570,
+            "age_s": 30,
+        }
     ]
     # Unknown id without schema becomes a plain sensor.
     assert "trip_avg_speed" in car.schema
@@ -212,6 +218,27 @@ def test_queue_ttl_cap_and_persistence() -> None:
         pass
     else:  # pragma: no cover
         raise AssertionError("reserved field accepted")
+    try:
+        queue.add("noop", {"age_s": 0}, 10, 0)
+    except ValueError:
+        pass
+    else:  # pragma: no cover
+        raise AssertionError("age_s accepted as a data field")
+
+
+def test_age_and_has_pending() -> None:
+    queue = protocol.CommandQueue()
+    queue.add(protocol.COMMAND_REBOOT_MMI, None, protocol.REBOOT_TTL, 100.0)
+    assert queue.has_pending("reboot_mmi", 100.0)
+    assert not queue.has_pending("noop", 100.0)
+    (wire,) = queue.pending(159.9)
+    assert wire["type"] == "reboot_mmi"
+    assert wire["age_s"] == 59 and wire["ttl_s"] == 1
+    # Restored from the Store: the age still counts from the original queueing.
+    (wire,) = protocol.CommandQueue(queue.as_list()).pending(130.0)
+    assert wire["age_s"] == 30
+    assert queue.pending(160.0) == []
+    assert not queue.has_pending("reboot_mmi", 160.0)
     try:
         queue.add("Bad Type", None, 10, 0)
     except ValueError:

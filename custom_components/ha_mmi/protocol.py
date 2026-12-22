@@ -37,7 +37,13 @@ EVENT_STARTUP = "startup"
 # Sensor ids end up in unique ids: keep them simple.
 SENSOR_ID_RE = re.compile(r"^[A-Za-z0-9_\-]{1,64}$")
 COMMAND_TYPE_RE = re.compile(r"^[a-z0-9_]{1,32}$")
-RESERVED_COMMAND_FIELDS = frozenset({"id", "type", "ttl_s"})
+RESERVED_COMMAND_FIELDS = frozenset({"id", "type", "ttl_s", "age_s"})
+
+# Reboots the head unit. The daemon refuses it when it was queued more than
+# REBOOT_MAX_AGE_S ago (age_s), so a queued press never reboots the car later.
+COMMAND_REBOOT_MMI = "reboot_mmi"
+REBOOT_TTL = 60
+REBOOT_MAX_AGE_S = 60
 
 
 class PayloadError(Exception):
@@ -561,7 +567,11 @@ class CommandQueue:
         return None
 
     def pending(self, now: float) -> list[dict[str, Any]]:
-        """Commands in wire format, oldest first; ttl_s = remaining seconds."""
+        """Commands in wire format, oldest first.
+
+        ttl_s = remaining seconds; age_s = whole seconds since the command was
+        queued (Home Assistant's clock: the car's clock is not set).
+        """
         out = []
         for cmd in self._commands:
             remaining = cmd["expires"] - now
@@ -570,8 +580,15 @@ class CommandQueue:
             wire: dict[str, Any] = {"id": cmd["id"], "type": cmd["type"]}
             wire.update(cmd["fields"])
             wire["ttl_s"] = max(1, math.ceil(remaining))
+            wire["age_s"] = max(0, math.floor(now - cmd["created"]))
             out.append(wire)
         return out
+
+    def has_pending(self, cmd_type: str, now: float) -> bool:
+        """Return True when a command of this type waits for delivery or its ack."""
+        return any(
+            cmd["type"] == cmd_type and cmd["expires"] > now for cmd in self._commands
+        )
 
     def as_list(self) -> list[dict[str, Any]]:
         """Return the stored form (for the Store)."""

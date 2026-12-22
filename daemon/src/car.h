@@ -35,6 +35,12 @@ struct cmd_res {
     char msg[64];
 };
 
+/* Numeric fields of a command for the hook: -1 when missing or not a non-negative number. */
+struct cmd_info {
+    int age_s;               /* seconds since Home Assistant queued it */
+    int ttl_s;               /* seconds it stays queued */
+};
+
 struct car {
     const struct map *map;
     char car_id[64];
@@ -55,9 +61,9 @@ struct car {
     char messages_path[256];
     int messages_keep;
     long lines_seen, lines_bad;
-    /* Other command types (tunnel_open, tunnel_close): return 0 to accept (the caller later
-     * reports the outcome with car_add_result), -1 for "unsupported". */
-    int (*cmd_hook)(void *ctx, const char *id, const char *type);
+    /* Other command types (tunnel_open, tunnel_close, reboot_mmi): return 0 to accept (the
+     * caller reports the outcome with car_add_result), -1 for "unsupported". */
+    int (*cmd_hook)(void *ctx, const char *id, const char *type, const struct cmd_info *ci);
     void *cmd_ctx;
 };
 
@@ -91,6 +97,8 @@ void car_push_ok(struct car *c, const struct push_snap *snap);
 int car_handle_response(struct car *c, const char *body, size_t n, unsigned uptime);
 /* Queue a command result for the next push (deferred commands). */
 void car_add_result(struct car *c, const char *id, int ok, const char *msg);
+/* The result for id that is still waiting for delivery, or NULL (delivered or never added). */
+struct cmd_res *car_find_result(struct car *c, const char *id);
 
 int car_state_save(struct car *c, const char *path);
 int car_state_load(struct car *c, const char *path);

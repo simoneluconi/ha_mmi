@@ -24,6 +24,11 @@
       "ssh_tunnel": {
         "default": "mdi:console-network"
       }
+    },
+    "button": {
+      "reboot_mmi": {
+        "default": "mdi:restart"
+      }
     }
   },
   "services": {

@@ -6,10 +6,42 @@ versions of its three parts: the daemon `hamib`, the Home Assistant integration 
 
 ## Unreleased
 
-Sensor map and documentation only, from an offline study of the K3346 HMI image and the saved
-captures. `hamib` and the integration are unchanged (no version bump); the new map reaches the
-car with the next SD installer run.
+"Reboot MMI" button (hamib 0.3.4, ha_mmi 0.2.2), plus sensor map and documentation changes from
+an offline study of the K3346 HMI image and the saved captures; the new map reaches the car
+with the next SD installer run.
 
+- **hamib 0.3.4** (daemon):
+  - New command `reboot_mmi`: reboots the head unit with the method M.I.B. uses (`sync`, then
+    `on -f rcc /usr/apps/mib2_ioc_flash reboot`; verified by hand on the car, back in about
+    1 to 1.5 minutes). The argument list is a constant in the binary and is started with
+    `execv` from a detached grandchild (own session, no shell); nothing from the command
+    reaches it.
+  - Guards, each one the command's result (`ok=false`, pushed promptly): a reboot already in
+    progress; stale (`age_s` missing or above 60 s); ignition off; a flash/backup marker
+    (`flash.mib`, `backup.mib`, `rccd.mib`, `svm.mib`, `vim.mib`, `ambient.mib` in
+    `/net/rcc/dev/shmem`); `/bin/on` or `mib2_ioc_flash` missing; more than one reboot per
+    10 minutes (new `reboot.dat`, config key `reboot_path`; boot counter + uptime, as the
+    unit's clock reads 1970).
+  - An accepted reboot (`ok`, `rebooting`) happens only after Home Assistant has the result
+    (pushed at once, retried every 3 s for up to 20 s; otherwise `cancelled: <why>` and no
+    reboot). Before it the tunnel is closed with `shutdown` (the HA switch stays on) and the
+    state is saved; the reason is logged and the next start logs the previous reboot.
+  - The command hook gets the command's `age_s` and `ttl_s`.
+  - Tests: unit tests for the argument list, guards, rate-limit cases and the exec; an e2e
+    scenario `reboot` with a fake `/bin/on`, tool and markers (host builds only read the path
+    prefix `HAMIB_REBOOT_ROOT`; the QNX build always uses the real paths).
+- **ha_mmi 0.2.2** (integration):
+  - New `button.<car>_reboot_mmi` "Reboot MMI" / "Riavvia MMI" (device class `restart`,
+    configuration category). A press queues `reboot_mmi` with a TTL of 60 s; it raises an
+    error instead when the car is not online (ignition off, or no push in the last 3
+    minutes) or an earlier press is still waiting. The button's attributes `command_id`,
+    `pressed`, `result` (`pending`, `ok`, `failed`, `expired`) and `message` show the car's
+    answer; `ha_mmi_command_result` fires as for every command.
+  - Every command in the push response carries `age_s` (seconds since it was queued);
+    `age_s` is a reserved key in `send_command` data.
+- **Docs**: `reboot_mmi` in PROTOCOL.md, the button in HOME_ASSISTANT.md, and the reboot
+  method with the commands that must never be used (`mib2_ioc_flash updateApp*`/`updateBolo*`,
+  `fastReboot`, QNX `shutdown`, `/dev/ooc/reset`, `/dev/ooc/lp`) in research/power.md.
 - **Map** (`daemon/conf/ha_sensors.map`):
   - New `oil_refill_volume` (L): `OilLevelData.refillVolume` × 0.125 l, the HMI's refill table
     (0 to 3.875 l in 0.125 l steps), guarded on unit 2 = litre. The captures give 8 → 1.0 l.

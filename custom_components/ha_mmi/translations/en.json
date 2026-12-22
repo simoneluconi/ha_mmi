@@ -72,9 +72,40 @@
       "ssh_tunnel": {
         "name": "SSH tunnel"
       }
+    },
+    "button": {
+      "reboot_mmi": {
+        "name": "Reboot MMI",
+        "state_attributes": {
+          "command_id": {
+            "name": "Command ID"
+          },
+          "pressed": {
+            "name": "Pressed"
+          },
+          "result": {
+            "name": "Result",
+            "state": {
+              "pending": "Waiting for the car",
+              "ok": "Rebooting",
+              "failed": "Refused",
+              "expired": "Not picked up"
+            }
+          },
+          "message": {
+            "name": "Message"
+          }
+        }
+      }
     }
   },
   "exceptions": {
+    "car_offline": {
+      "message": "{name} is not online (ignition off, or no push in the last 3 minutes). The reboot was not queued."
+    },
+    "reboot_pending": {
+      "message": "A reboot request is already waiting for the car."
+    },
     "no_car_loaded": {
       "message": "No MMI Bridge car is set up."
     },
@@ -113,7 +144,7 @@
     },
     "send_command": {
       "name": "Send command",
-      "description": "Queues a command for the car (v1 types: message, noop). Unknown types are answered by the car with ok=false.",
+      "description": "Queues a command for the car (v1 types: message, noop, reboot_mmi). Unknown types are answered by the car with ok=false.",
       "fields": {
         "type": {
           "name": "Type",

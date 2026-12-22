@@ -13,11 +13,18 @@ Confidence tags: **verified on car**, **from firmware**, **inferred**.
 >   `/var/ooc_enable_persistent_delaybits`, which would make such bits survive a reboot.
 > - **Never run `sloginfo -c`**: it clears the system log, which is the main evidence for any power
 >   question. Plain `sloginfo` (optionally piped through `grep`) only reads.
+> - **To reboot the unit, use only `on -f rcc /usr/apps/mib2_ioc_flash reboot`** (see
+>   [Rebooting the head unit](#rebooting-the-head-unit)). Never call `mib2_ioc_flash` with
+>   `updateApp`, `updateAppNow`, `updateBolo` or `updateBoloNow`, or any argument starting with
+>   those words: they **flash the IO controller**. Never use `fastReboot`, QNX `shutdown`,
+>   `/dev/ooc/reset` or `/dev/ooc/lp` to restart the unit.
 
 ## The hard rule: the daemon never keeps the unit awake
 
 `hamib` makes no power requests of any kind: no wake locks, no DSI power-management calls, no
-clamp or "power down delay" holds, no writes to `/dev/ooc/*`. It is a plain process that QNX kills
+clamp or "power down delay" holds, no writes to `/dev/ooc/*`. The one exception is the reboot that
+Home Assistant's "Reboot MMI" button asks for, with the ignition on (see
+[Rebooting the head unit](#rebooting-the-head-unit)). It is a plain process that QNX kills
 when the unit shuts down. At ignition off it sends one final push within at most 10 s and then
 stops all network activity until the ignition is on again. A push cut short by the shutdown is
 resent at the next start. Whatever the head unit does after ignition off, it would do the same
@@ -56,6 +63,36 @@ when it was taken.
 - At start: `Startup mode: 1` (= normal) and `IOC shutdown request: SHUTDOWN_REQUEST_NONE`.
 - In `sloginfo` output the second numeric column (`10002`, `10119`) is the message's "major" code,
   not a process id. **inferred** from the standard `sloginfo` format.
+
+## Rebooting the head unit
+
+**verified on car** (run by hand on the MMX; the unit was back after about 1 to 1.5 minutes).
+It is the method M.I.B. uses:
+
+```
+sync; sync; sync
+on -f rcc /usr/apps/mib2_ioc_flash reboot
+```
+
+- `on` is `/bin/on` on the MMX; `-f rcc` runs the program on the RCC node. Seen from the MMX the
+  tool is `/net/rcc/usr/apps/mib2_ioc_flash` (43489 bytes on K3346). Its `reboot` argument asks
+  the IO controller to restart the whole unit.
+- Do not reboot while M.I.B. flashes or backs up the unit. It marks that with files in
+  `/net/rcc/dev/shmem`: `flash.mib`, `backup.mib`, `rccd.mib`, `svm.mib`, `vim.mib`,
+  `ambient.mib`. If any of them exists, do not reboot.
+- **Never use** for a restart:
+  - `mib2_ioc_flash updateApp`, `updateAppNow`, `updateBolo`, `updateBoloNow`, or any argument
+    that starts with those words: they flash the IO controller;
+  - `fastReboot`;
+  - QNX `shutdown`;
+  - `/dev/ooc/reset` (not even to read it) and `/dev/ooc/lp` (see the warnings at the top).
+
+`hamib` does this for the Home Assistant "Reboot MMI" button (command `reboot_mmi`; guards and
+results in [PROTOCOL.md](../PROTOCOL.md#reboot_mmi)). It runs exactly the argument list above,
+a constant in the binary, from a detached process without a shell, after the markers and the
+tool are checked and Home Assistant has the result. It reboots at most once per 10 minutes, and
+never with the ignition off. Holding the volume knob for about 10 seconds restarts the unit
+by hand.
 
 ## Battery: energy management popup and chargers
 

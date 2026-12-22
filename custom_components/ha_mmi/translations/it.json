@@ -72,9 +72,40 @@
       "ssh_tunnel": {
         "name": "Tunnel SSH"
       }
+    },
+    "button": {
+      "reboot_mmi": {
+        "name": "Riavvia MMI",
+        "state_attributes": {
+          "command_id": {
+            "name": "ID comando"
+          },
+          "pressed": {
+            "name": "Premuto"
+          },
+          "result": {
+            "name": "Esito",
+            "state": {
+              "pending": "In attesa dell'auto",
+              "ok": "Riavvio in corso",
+              "failed": "Rifiutato",
+              "expired": "Non ritirato"
+            }
+          },
+          "message": {
+            "name": "Messaggio"
+          }
+        }
+      }
     }
   },
   "exceptions": {
+    "car_offline": {
+      "message": "{name} non è online (quadro spento, o nessun invio negli ultimi 3 minuti). Il riavvio non è stato messo in coda."
+    },
+    "reboot_pending": {
+      "message": "Una richiesta di riavvio è già in attesa dell'auto."
+    },
     "no_car_loaded": {
       "message": "Nessuna auto MMI Bridge configurata."
     },
@@ -113,7 +144,7 @@
     },
     "send_command": {
       "name": "Invia comando",
-      "description": "Mette in coda un comando per l'auto (tipi v1: message, noop). L'auto risponde ok=false ai tipi sconosciuti.",
+      "description": "Mette in coda un comando per l'auto (tipi v1: message, noop, reboot_mmi). L'auto risponde ok=false ai tipi sconosciuti.",
       "fields": {
         "type": {
           "name": "Tipo",

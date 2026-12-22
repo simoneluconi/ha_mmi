@@ -9,10 +9,12 @@ from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_NAME
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
@@ -25,6 +27,7 @@ from .const import (
     EVENT_COMMAND_RESULT,
     MAX_INTERVAL,
     MIN_INTERVAL,
+    REBOOT_ONLINE_WINDOW,
     SIGNAL_NEW_ENTITIES,
     SIGNAL_REMOVED_ENTITIES,
     SIGNAL_UPDATE,
@@ -33,8 +36,10 @@ from .const import (
     STORAGE_VERSION,
 )
 from .protocol import (
+    COMMAND_REBOOT_MMI,
     KIND_BINARY_SENSOR,
     KIND_SENSOR,
+    REBOOT_TTL,
     CommandQueue,
     Location,
     Push,
@@ -49,6 +54,13 @@ _LOGGER = logging.getLogger(__name__)
 KEY_LAST_SEEN = "__last_seen__"
 KEY_IGNITION = "__ignition__"
 KEY_LOCATION = "__location__"
+KEY_REBOOT = "__reboot__"
+
+# Outcome of the last "Reboot MMI" press (button attribute "result").
+REBOOT_PENDING = "pending"
+REBOOT_OK = "ok"
+REBOOT_FAILED = "failed"
+REBOOT_EXPIRED = "expired"
 
 KIND_DEVICE_TRACKER = "device_tracker"
 
@@ -100,6 +112,10 @@ class AudiCar:
         self._recent_acked: OrderedDict[str, str] = OrderedDict()
         self._car_id_warned = False
         self._save_now = False
+        # Last "Reboot MMI" press: command_id, pressed (ISO time), result
+        # (REBOOT_*), message (the car's msg). In memory only.
+        self.reboot: dict[str, Any] = {}
+        self._reboot_timer: CALLBACK_TYPE | None = None
         self.tunnel = CarTunnel(hass, self)
         # Set by async_setup_entry from device_registry.async_get_or_create;
         # avoids identifier lookups (async_get_device is deprecated in 2026).
@@ -263,6 +279,74 @@ class AudiCar:
         # Commands are rare and must survive a restart: save soon.
         self.schedule_save(1)
         return cmd
+
+    @callback
+    def is_online(self, now: datetime | None = None) -> bool:
+        """Return True when the car pushed recently and its ignition is not off."""
+        if self.ignition is False or self.last_seen is None:
+            return False
+        now = now or dt_util.utcnow()
+        return (now - self.last_seen).total_seconds() <= REBOOT_ONLINE_WINDOW
+
+    @callback
+    def async_request_reboot(self) -> dict[str, Any]:
+        """Queue reboot_mmi with a short TTL; refuse when the car is not online.
+
+        The daemon refuses the command when it arrives more than 60 s after
+        it was queued, so a press never reboots the car later.
+        """
+        now = dt_util.utcnow()
+        if not self.is_online(now):
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="car_offline",
+                translation_placeholders={"name": self.name},
+            )
+        if self.queue.has_pending(COMMAND_REBOOT_MMI, now.timestamp()):
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="reboot_pending"
+            )
+        cmd = self.enqueue(COMMAND_REBOOT_MMI, {}, REBOOT_TTL)
+        _LOGGER.info("%s: reboot of the MMI requested (command %s)", self.name, cmd["id"])
+        self.reboot = {
+            "command_id": cmd["id"],
+            "pressed": now.isoformat(),
+            "result": REBOOT_PENDING,
+            "message": None,
+        }
+        self.async_cancel_reboot_timer()
+        self._reboot_timer = async_call_later(
+            self.hass, REBOOT_TTL + 1, self._async_reboot_expired
+        )
+        self._reboot_changed()
+        return cmd
+
+    @callback
+    def async_cancel_reboot_timer(self) -> None:
+        """Stop waiting for the reboot result (also on unload)."""
+        if self._reboot_timer is not None:
+            self._reboot_timer()
+            self._reboot_timer = None
+
+    @callback
+    def _async_reboot_expired(self, _now: datetime) -> None:
+        self._reboot_timer = None
+        if self.reboot.get("result") == REBOOT_PENDING:
+            _LOGGER.info(
+                "%s: reboot command %s expired: the car did not pick it up",
+                self.name,
+                self.reboot.get("command_id"),
+            )
+            self.reboot["result"] = REBOOT_EXPIRED
+            self._reboot_changed()
+
+    @callback
+    def _reboot_changed(self) -> None:
+        async_dispatcher_send(
+            self.hass,
+            SIGNAL_UPDATE.format(self.entry.entry_id),
+            frozenset({KEY_REBOOT}),
+        )
 
     @callback
     def remember_command(self, cmd_id: str, cmd_type: str) -> None:
@@ -450,6 +534,20 @@ class AudiCar:
                 # again in every response, that would make the daemon push
                 # its refusal every couple of seconds.
                 self.tunnel.note_refused(result.msg)
+            if cmd_id == self.reboot.get("command_id"):
+                # The result of the last "Reboot MMI" press: ok = the car
+                # reboots now; else the reason (stale, rate limited, ...).
+                self.async_cancel_reboot_timer()
+                self.reboot["result"] = REBOOT_OK if result.ok else REBOOT_FAILED
+                self.reboot["message"] = result.msg
+                log = _LOGGER.info if result.ok else _LOGGER.warning
+                log(
+                    "%s: reboot command %s: %s",
+                    self.name,
+                    cmd_id,
+                    result.msg or ("ok" if result.ok else "failed"),
+                )
+                self._reboot_changed()
             self.hass.bus.async_fire(
                 EVENT_COMMAND_RESULT,
                 {
@@ -497,5 +595,6 @@ class AudiCar:
                 for cmd in self.queue.as_list()
             ],
             "stats": dict(self.stats),
+            "reboot": dict(self.reboot),
             "tunnel": self.tunnel.diagnostics(),
         }

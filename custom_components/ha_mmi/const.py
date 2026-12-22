@@ -61,6 +61,10 @@ ATTR_DEVICE_ID: Final = "device_id"
 DEFAULT_TTL: Final = 600
 MAX_TTL: Final = 7 * 24 * 3600
 
+# "Reboot MMI" button: only offered to a car that pushed within this many
+# seconds (the daemon sends a heartbeat every 60 s while the ignition is on).
+REBOOT_ONLINE_WINDOW: Final = 180
+
 # Dispatcher signals (formatted with the config entry id).
 SIGNAL_NEW_ENTITIES: Final = "ha_mmi_new_entities_{}"
 SIGNAL_REMOVED_ENTITIES: Final = "ha_mmi_removed_entities_{}"

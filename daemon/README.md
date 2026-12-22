@@ -4,7 +4,7 @@
 Tegra 3 / Cortex-A9). It reads car data from the local DSITracer telnet stream
 (`127.0.0.1:1798`), maps it to sensors with `ha_sensors.map`, and pushes the latest
 values to the custom Home Assistant integration **`ha_mmi`** over HTTPS. Commands from
-HA (messages, the on-demand SSH tunnel) come back in each push response.
+HA (messages, the on-demand SSH tunnel, "Reboot MMI") come back in each push response.
 
 - one binary (`out/hamib-dyn`, ~270 KB, only the unit's `libc.so.3` and `libsocket.so.3`;
   or the static `out/hamib`, ~490 KB, for own use), mbedTLS 3.6.8 LTS vendored and linked in
@@ -63,6 +63,7 @@ Default layout (every path is configurable):
 | `/mnt/ota/app/hamib/settings.conf` | runtime settings | `hamib enable/disable`, or any local tool |
 | `/mnt/ota/app/hamib/state.dat` | last values + boot counter | daemon |
 | `/mnt/ota/app/hamib/messages.log` | messages from HA, last 50 | daemon |
+| `/mnt/ota/app/hamib/reboot.dat` | last `reboot_mmi` (boot counter, uptime, command id): the rate limit across the reboot | daemon |
 | `/tmp/hamib_status` | status for `hamib status` and the SD installer's `status` action | daemon |
 | `/tmp/hamib.log` | log, 256 KB cap, one rotation (`.1`) | daemon |
 
@@ -118,6 +119,7 @@ are git-ignored (`*.conf`).
 | `settings_path` | `/mnt/ota/app/hamib/settings.conf` | runtime settings |
 | `status_path` | `/tmp/hamib_status` | status file |
 | `messages_path`, `messages_keep` | `/mnt/ota/app/hamib/messages.log`, 50 | messages from HA |
+| `reboot_path` | `/mnt/ota/app/hamib/reboot.dat` | `reboot_mmi` rate-limit record; empty = kept in memory only (lost with the reboot) |
 | `log_path`, `log_max_kb`, `log_level` | `/tmp/hamib.log`, 256, 2 | `-` = stderr; levels 0 error … 3 debug |
 | `tunnel_target_port` | 22 | local port the tunnel connects to |
 | `tunnel_idle_s` | 600 | close the tunnel after this long without channel traffic |
@@ -253,11 +255,12 @@ HMI subscribes avoids the gap altogether.
   (Home Assistant's 500 characters, also all 4-byte emoji), longer text is cut at a UTF-8
   character boundary (every truncation in hamib is); responses up to 128 KB (a full queue of 20
   long commands) are accepted; `noop`; `tunnel_open`,
-  `tunnel_close`; anything else → `results.ok=false, msg="unsupported"`. Every command id is
-  acked once; re-delivered ids are ignored. Acks/results **never trigger a push by themselves**:
-  they ride on the next event, interval (30 s) or heartbeat push, so HA re-issuing a refused
-  `tunnel_open` causes no push loop. Only a real tunnel state change (tunnel opened, or closed
-  by `tunnel_close`) pushes promptly.
+  `tunnel_close`; `reboot_mmi` (see [Reboot MMI](#reboot-mmi-reboot_mmi)); anything else →
+  `results.ok=false, msg="unsupported"`. Every command id is acked once; re-delivered ids are
+  ignored. Acks/results **never trigger a push by themselves**: they ride on the next event,
+  interval (30 s) or heartbeat push, so HA re-issuing a refused `tunnel_open` causes no push
+  loop. Only a real tunnel state change (tunnel opened, or closed by `tunnel_close`) and a
+  `reboot_mmi` result push promptly (HA never re-issues a `reboot_mmi` after its ack).
 - **Offline**: values stay in RAM until a push is accepted (a value that changes during a push
   stays pending). Network errors back off 15 s → 300 s while the ignition is on. HTTP 401/403
   pauses all pushes for 10 minutes (HA's ip_ban). `state.dat` keeps the last values and which
@@ -268,7 +271,9 @@ HMI subscribes avoids the gap altogether.
 The hard requirement: **the daemon must never keep the head unit awake.**
 
 - No wake locks, no power-manager or DSI power requests, no `ClampState`/KL15 holds: hamib
-  never talks to any power API. It is a plain process; when QNX shuts down it is killed.
+  never talks to any power API. It is a plain process; when QNX shuts down it is killed. The
+  only exception is `reboot_mmi` (see [Reboot MMI](#reboot-mmi-reboot_mmi)): a reboot that Home
+  Assistant asks for while the ignition is on.
 - Ignition off (trigger sensor goes off): the tunnel is closed at once, then **one**
   `ignition_off` push with the full sensor set is sent within `final_timeout_s` (≤ 10 s, hard
   cap). A push already running when the ignition goes off has its deadline pulled in to the
@@ -325,7 +330,7 @@ last_push_ok=<uptime s of the last accepted push, 0 = never>
 last_error=<text>
 pending_cmds=<command results waiting for the next push>
 ignition=0|1
-version=0.3.3
+version=0.3.4
 enabled=1  send_location=1  show_popups=1  interval_s=30  tunnel_allowed=1
 parked=0|1  dsi_connected=0|1  boot=<n>  seq=<n>  uptime=<s>
 tunnel=off|connecting|up  ignition_known=0|1  connection=kept|none
@@ -389,6 +394,47 @@ A close started by HA is answered without a reason. Never reopened while parked.
 shares the daemon's single thread: while a push is in flight (normally < 1 s) tunnel traffic
 pauses.
 
+## Reboot MMI (`reboot_mmi`)
+
+Home Assistant's "Reboot MMI" button sends `reboot_mmi` (TTL 60 s). hamib reboots the unit
+with the method M.I.B. uses, `sync` then `on -f rcc /usr/apps/mib2_ioc_flash reboot`
+(background and the commands that must never be used:
+[docs/research/power.md](../docs/research/power.md#rebooting-the-head-unit)).
+
+Guards, checked when the command arrives; a failing guard is the result (`ok=false`, pushed
+promptly): a reboot already accepted; `age_s` missing or above 60 (`stale: ...`); ignition
+definitely off, parked or final push running; a flash/backup marker (`flash.mib`,
+`backup.mib`, `rccd.mib`, `svm.mib`, `vim.mib`, `ambient.mib` in `/net/rcc/dev/shmem`); `/bin/on`
+or `/net/rcc/usr/apps/mib2_ioc_flash` missing; a reboot less than 10 minutes ago (`reboot.dat`,
+see below). Messages and the full order: [docs/PROTOCOL.md](../docs/PROTOCOL.md#reboot_mmi).
+
+Accepted (`ok`, `rebooting`):
+1. the result is pushed at once and again every 3 s until Home Assistant has accepted it; no
+   other push or `tunnel_open` meanwhile. Not delivered within 20 s, ignition off or a 401 →
+   no reboot, the result becomes `cancelled: <why>`;
+2. markers and tool checked again; `reboot.dat` written (boot counter, uptime, command id) and
+   the reason logged;
+3. tunnel closed with `shutdown` (HA keeps the switch on), HTTPS connection closed,
+   `state.dat` and the status file written;
+4. `sync` ×3, then a double fork: the child calls `setsid` and forks again, the grandchild
+   resets the signals, closes every inherited descriptor, puts stdio on `/dev/null` and
+   `execv`s `/bin/on` with the constant argument list `{"on", "-f", "rcc",
+   "/usr/apps/mib2_ioc_flash", "reboot"}`. No shell, nothing from the command in it; a
+   close-on-exec pipe reports a failed exec to the daemon (logged).
+
+The log (`/tmp`) is lost with the reboot; `reboot.dat` keeps the command id, and the next start
+logs "the previous run ended with a reboot of the MMI for Home Assistant (reboot_mmi <id>)".
+
+Rate limit: the unit's clock reads 1970, so `reboot.dat` stores the daemon boot counter and the
+uptime. Same daemon run: the uptime difference must be 600 s. First run after the reboot (boot
+counter + 1) or an unrelated counter: the elapsed time is taken as the current uptime if that is
+below the stored one (the unit restarted), else as the difference. Two or more daemon starts
+since: allowed.
+
+Tests: the paths above are prefixed with `reboot_root()`, which is always `""` in the QNX build.
+Host builds read the prefix from the environment variable `HAMIB_REBOOT_ROOT`, so the e2e test
+fakes `/bin/on`, the tool and the markers in a temp directory; the argument list is the same.
+
 ## Recorder (`hamib record`)
 
 For test drives without SSH: `hamib record [DIR]` (default `rec_dir`, the M.I.B. SD card
@@ -446,9 +492,10 @@ debugging), `HAMIB_E2E_SERIAL=1` (one at a time), `HAMIB_E2E_TIME_SCALE=0.25` (s
 timers that the config exposes in milliseconds, `coalesce_ms`, `min_gap_ms`,
 `ignition_grace_ms`, and the test waits tied to them). Timers fixed in the daemon or configured
 in whole seconds (DNS 2 s per try, final-push retry 5 s, settings poll 1 s, status write 2 s,
-`first_push_delay_s`, `keepalive_idle_s`) are not scaled: the daemon has no test-only code.
+`first_push_delay_s`, `keepalive_idle_s`) are not scaled: the daemon has no test-only code,
+except the `HAMIB_REBOOT_ROOT` path prefix for `reboot_mmi`, which exists in host builds only.
 
-- `tests/unit_tests.c` (450 checks): DSI parser, field paths, map grammar and every transform
+- `tests/unit_tests.c` (513 checks): DSI parser, field paths, map grammar and every transform
   (incl. `na_le`, `@slow`, `hold`, `round` without libm), the nine masked captures through `conf/ha_sensors.map`
   (odometer 170295, gearbox -58 → null in `capture3_lights`, lights/selector/brake in
   `capture5_lights`, ClampSignal ignition off → on in `capture6_lightswitch`, blinker as one
@@ -460,8 +507,12 @@ in whole seconds (DNS 2 s per try, final-push retry 5 s, settings poll 1 s, stat
   `jr_str`), JSON reader/writer, HTTP parser (chunked, keep-alive/close), settings, WebSocket
   framing (RFC 6455 accept example, the 16387-byte tunnel message limit), DNS query/answer
   (CNAME, compression, NXDOMAIN, wrong id, truncation), nameserver parsing (QNX confstr format,
-  resolv.conf, overrides), hosts file.
-- `tests/e2e.py` (~170 checks): a fake `ha_mmi` server (HTTPS keep-alive + WebSocket; like the
+  resolv.conf, overrides), hosts file. `reboot_mmi`: the constant argument list, `age_s`/`ttl_s`
+  passed to the command hook, the stale rule, each marker and missing tool under a fake root,
+  the exec of a fake `on` (exact arguments; a failed exec reported), the `reboot.dat` round trip
+  and every rate-limit case (same run, first run after, daemon restart, two starts, unrelated
+  counter).
+- `tests/e2e.py` (200 checks): a fake `ha_mmi` server (HTTPS keep-alive + WebSocket; like the
   real integration it keeps reading while it sends), a fake DNS
   server, a fake DSITracer and an echo "sshd". TLS: expired and not-yet-valid certificates
   accepted, ECDSA and RSA, TLS 1.2 and 1.3, wrong hostname / unknown CA / built-in bundle vs
@@ -482,7 +533,14 @@ in whole seconds (DNS 2 s per try, final-push retry 5 s, settings poll 1 s, stat
   that resets its connection while HA does not read (no busy loop: CPU ticks measured, the
   channel is closed once HA reads again), close reasons `ignition_off`, `tunnel_close`,
   `disabled`, `idle` (after `tunnel_idle_s`) and `shutdown`; 20 long UTF-8 messages in one
-  ~108 KB response written whole. Recorder: files, prefixes, status, `--stop`.
+  ~108 KB response written whole. Recorder: files, prefixes, status, `--stop`. Reboot (fake
+  `/bin/on`, tool and markers via `HAMIB_REBOOT_ROOT`): refusals for no `age_s`, 61 s old,
+  `backup.mib`, missing tool; a result Home Assistant does not get (HTTP 500 for 20 s) →
+  retried, then `cancelled`, no reboot; accepted with the tunnel up and flash words in extra
+  fields → `rebooting` pushed before the fake `on` runs, exact arguments, detached (other
+  parent and session, stdin `/dev/null`), tunnel closed with `shutdown`, `reboot.dat` written;
+  second press rate limited, still rate limited after a daemon restart; refused with the
+  ignition off.
 - Not covered on the host: the `/dev/shmem` rename fallback (Linux `/tmp` supports rename) and
   `confstr(_CS_RESOLVE)` (QNX only; the parser is unit-tested with the unit's string).
 

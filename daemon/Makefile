@@ -45,7 +45,7 @@ else
 endif
 
 SRC := src/util.c src/log.c src/conf.c src/dsi.c src/map.c src/json.c src/car.c src/http.c \
-       src/net.c src/ca_bundle.c src/record.c src/ws.c src/tunnel.c src/dns.c
+       src/net.c src/ca_bundle.c src/record.c src/ws.c src/tunnel.c src/dns.c src/reboot.c
 OBJ := $(SRC:src/%.c=$(OUT)/%.o)
 HDR := $(wildcard src/*.h)
 

@@ -76,7 +76,8 @@ What it does:
 - resolves DNS with its own small client, which reads the unit's resolver configuration from
   QNX's `confstr(_CS_RESOLVE)` (see [research/network.md](research/network.md#dns));
 - executes commands from the response: `message` (stored in `messages.log` and the log; it is
-  not shown on the MMI screen), `noop`, `tunnel_open` / `tunnel_close` (on-demand SSH tunnel);
+  not shown on the MMI screen), `noop`, `tunnel_open` / `tunnel_close` (on-demand SSH tunnel),
+  `reboot_mmi` (the "Reboot MMI" button: reboots the head unit, with guards);
 - writes a status file `/tmp/hamib_status` and a log `/tmp/hamib.log` (256 KB cap), and keeps
   the last values in `state.dat` so nothing is lost across a power cut.
 

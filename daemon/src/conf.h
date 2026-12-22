@@ -56,6 +56,7 @@ struct conf {
     char status_path[256];
     char messages_path[256];
     int messages_keep;
+    char reboot_path[256];     /* reboot_mmi rate limit (last reboot); "" = not persisted */
     char log_path[256];
     long log_max;
     int log_level;

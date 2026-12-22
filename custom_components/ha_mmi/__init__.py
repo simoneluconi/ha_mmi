@@ -1,8 +1,9 @@
 """MMI Bridge (ha_mmi): car data pushed by the hamib daemon on the head unit.
 
 The car POSTs to /api/ha_mmi/push (see view.py); pending commands queued by
-the ha_mmi.send_* services ride back in the response. The on-demand SSH
-tunnel (protocol v1.1) uses the WebSocket /api/ha_mmi/tunnel (tunnel.py).
+the ha_mmi.send_* services and the Reboot MMI button ride back in the
+response. The on-demand SSH tunnel (protocol v1.1) uses the WebSocket
+/api/ha_mmi/tunnel (tunnel.py).
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ PLATFORMS: list[Platform] = [
     Platform.BINARY_SENSOR,
     Platform.DEVICE_TRACKER,
     Platform.SWITCH,
+    Platform.BUTTON,
 ]
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)

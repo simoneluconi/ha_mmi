@@ -8,6 +8,7 @@
 #include "json.h"
 #include "log.h"
 #include "map.h"
+#include "reboot.h"
 #include "tunnel.h"
 #include "util.h"
 #include "ws.h"
@@ -16,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static int g_fail, g_count;
@@ -319,12 +321,14 @@ static void test_captures(const char *dir)
 
 /* ------------------------------------------------------------------ push body + commands */
 static int hook_calls;
-static int test_hook(void *ctx, const char *id, const char *type)
+static struct cmd_info hook_ci;
+static int test_hook(void *ctx, const char *id, const char *type, const struct cmd_info *ci)
 {
     (void)ctx;
     (void)id;
     hook_calls++;
-    return strcmp(type, "tunnel_open") == 0 ? 0 : -1;
+    hook_ci = *ci;
+    return strcmp(type, "tunnel_open") == 0 || strcmp(type, "reboot_mmi") == 0 ? 0 : -1;
 }
 
 static void test_push(void)
@@ -397,6 +401,7 @@ static void test_push(void)
         CHECK(car_handle_response(c, resp, strlen(resp), 99) == 4);
         CHECK(c->interval_s_server == 10); /* clamped */
         CHECK(c->nres == 3 && hook_calls == 2);
+        CHECK(hook_ci.age_s == -1 && hook_ci.ttl_s == 120); /* t1: no age_s */
         CHECK(car_handle_response(c, resp, strlen(resp), 100) == 0); /* re-delivered: ignored */
         car_add_result(c, "t1", 0, "ignition off");
         n = car_build_push(c, "update", 0, 0, 60, buf, sizeof buf, snap);
@@ -410,6 +415,22 @@ static void test_push(void)
         free(txt);
         CHECK(car_handle_response(c, "not json", 8, 1) == -1);
         CHECK(car_handle_response(c, "{}", 2, 1) == 0);
+        /* age_s / ttl_s reach the hook; anything but a non-negative number is -1 */
+        {
+            const char *r1 = "{\"commands\":[{\"id\":\"r1\",\"type\":\"reboot_mmi\",\"age_s\":5,\"ttl_s\":55}]}";
+            const char *r2 = "{\"commands\":[{\"id\":\"r2\",\"type\":\"reboot_mmi\",\"age_s\":\"5\",\"ttl_s\":-1}]}";
+            const char *r3 = "{\"commands\":[{\"id\":\"r3\",\"type\":\"reboot_mmi\",\"age_s\":3.7,\"ttl_s\":1e12}]}";
+            CHECK(car_handle_response(c, r1, strlen(r1), 1) == 1 && hook_ci.age_s == 5 && hook_ci.ttl_s == 55);
+            CHECK(car_handle_response(c, r2, strlen(r2), 1) == 1 && hook_ci.age_s == -1 && hook_ci.ttl_s == -1);
+            CHECK(car_handle_response(c, r3, strlen(r3), 1) == 1 && hook_ci.age_s == 3 &&
+                  hook_ci.ttl_s == 1000000000);
+            CHECK(c->nres == 0); /* the hook reports results itself */
+            car_add_result(c, "r1", 1, "rebooting");
+            CHECK(car_find_result(c, "r1") != NULL && car_find_result(c, "r2") == NULL);
+            n = car_build_push(c, "update", 0, 0, 61, buf, sizeof buf, snap);
+            car_push_ok(c, snap);
+            CHECK(car_find_result(c, "r1") == NULL); /* delivered */
+        }
     }
     unlink(msgpath);
 
@@ -1051,6 +1072,119 @@ static void test_drive(const char *dir)
     }
 }
 
+/* ------------------------------------------------------------------ reboot_mmi */
+static void put_file(const char *path, const char *text, int mode)
+{
+    FILE *f;
+    mkdirs_for(path);
+    f = fopen(path, "w");
+    if (f) {
+        fputs(text, f);
+        fclose(f);
+    }
+    chmod(path, (mode_t)mode);
+}
+
+static void test_reboot(void)
+{
+    char root[] = "/tmp/hamib_ut_rebootXXXXXX", p[512], why[96], err[160];
+    struct reboot_mark m;
+    char *txt;
+    int i;
+    static const char *const want[] = {"on", "-f", "rcc", "/usr/apps/mib2_ioc_flash", "reboot"};
+
+    /* the one argv, NULL-terminated, nothing else */
+    for (i = 0; i < 5; i++)
+        CHECK(reboot_argv[i] && strcmp(reboot_argv[i], want[i]) == 0);
+    CHECK(reboot_argv[5] == NULL);
+
+    /* host builds: test prefix from the environment, "" without it */
+    unsetenv("HAMIB_REBOOT_ROOT");
+    CHECK_STR(reboot_root(), "");
+    setenv("HAMIB_REBOOT_ROOT", "/x", 1);
+    CHECK_STR(reboot_root(), "/x");
+    unsetenv("HAMIB_REBOOT_ROOT");
+
+    /* stale */
+    CHECK(reboot_stale(-1, 60, why, sizeof why) && strstr(why, "no age_s"));
+    CHECK(reboot_stale(61, 60, why, sizeof why) && strcmp(why, "stale: queued 61 s ago (max 60 s)") == 0);
+    CHECK(reboot_stale(3600 * 5, 1, why, sizeof why) != NULL);
+    CHECK(reboot_stale(5, 0, why, sizeof why) != NULL);
+    CHECK(reboot_stale(60, 1, why, sizeof why) == NULL);
+    CHECK(reboot_stale(0, -1, why, sizeof why) == NULL);
+
+    /* preflight: tools and markers under a fake root */
+    CHECK(mkdtemp(root) != NULL);
+    CHECK(reboot_preflight(root, why, sizeof why) == -1);
+    CHECK_STR(why, "reboot tool missing: /bin/on");
+    snprintf(p, sizeof p, "%s/bin/on", root);
+    put_file(p, "#!/bin/sh\necho \"$# $*\" > \"$(dirname \"$0\")/../argv.txt\"\n", 0644);
+    CHECK(reboot_preflight(root, why, sizeof why) == -1); /* not executable */
+    chmod(p, 0755);
+    CHECK(reboot_preflight(root, why, sizeof why) == -1);
+    CHECK_STR(why, "reboot tool missing: /net/rcc/usr/apps/mib2_ioc_flash");
+    snprintf(p, sizeof p, "%s/net/rcc/usr/apps/mib2_ioc_flash", root);
+    put_file(p, "", 0755);
+    CHECK(reboot_preflight(root, why, sizeof why) == -1); /* empty file */
+    put_file(p, "fake tool", 0755);
+    CHECK(reboot_preflight(root, why, sizeof why) == 0);
+    {
+        static const char *const markers[] = {"flash.mib", "backup.mib", "rccd.mib", "svm.mib", "vim.mib",
+                                               "ambient.mib"};
+        for (i = 0; i < 6; i++) {
+            char expect[96];
+            snprintf(p, sizeof p, "%s/net/rcc/dev/shmem/%s", root, markers[i]);
+            put_file(p, "", 0644);
+            snprintf(expect, sizeof expect, "flash or backup in progress (%s)", markers[i]);
+            CHECK(reboot_preflight(root, why, sizeof why) == -1);
+            CHECK_STR(why, expect);
+            unlink(p);
+        }
+        snprintf(p, sizeof p, "%s/net/rcc/dev/shmem/other.txt", root);
+        put_file(p, "", 0644);
+        CHECK(reboot_preflight(root, why, sizeof why) == 0);
+    }
+
+    /* exec: the fake `on` sees exactly the fixed arguments */
+    CHECK(reboot_exec(root, err, sizeof err) == 0);
+    snprintf(p, sizeof p, "%s/argv.txt", root);
+    for (i = 0; i < 100 && access(p, R_OK) != 0; i++)
+        usleep(20000);
+    usleep(50000);
+    txt = read_file(p, 4096, NULL);
+    CHECK(txt && strcmp(txt, "4 -f rcc /usr/apps/mib2_ioc_flash reboot\n") == 0);
+    free(txt);
+    {
+        char bad[600];
+        snprintf(bad, sizeof bad, "%s/nothing", root);
+        CHECK(reboot_exec(bad, err, sizeof err) == -1 && strstr(err, "cannot start /bin/on") != NULL);
+    }
+
+    /* rate-limit record */
+    snprintf(p, sizeof p, "%s/reboot.dat", root);
+    CHECK(reboot_mark_load(p, &m) == -1 && !m.valid);
+    CHECK(reboot_wait_s(&m, 5, 10) == 0); /* never rebooted */
+    CHECK(reboot_mark_save(p, 41, 1000, "cmd-1") == 0);
+    CHECK(reboot_mark_load(p, &m) == 0 && m.valid && m.boot == 41 && m.uptime_s == 1000);
+    CHECK_STR(m.id, "cmd-1");
+    CHECK(reboot_wait_s(&m, 41, 1000) == 600);         /* same run, just now */
+    CHECK(reboot_wait_s(&m, 41, 1599) == 1);
+    CHECK(reboot_wait_s(&m, 41, 1600) == 0);           /* 10 min later */
+    CHECK(reboot_wait_s(&m, 42, 90) == 510);           /* first run after it: uptime 90 s */
+    CHECK(reboot_wait_s(&m, 42, 700) == 0);
+    CHECK(reboot_wait_s(&m, 42, 1300) == 300);         /* daemon restart without a reboot */
+    CHECK(reboot_wait_s(&m, 43, 60) == 0);             /* two starts since */
+    CHECK(reboot_wait_s(&m, 12345678, 60) == 540);     /* unrelated (random) boot: uptime bound */
+    CHECK(reboot_wait_s(&m, 40, 60) == 540);           /* counter went back */
+    put_file(p, "hamib-reboot 1\nboot 3\n", 0644);     /* incomplete */
+    CHECK(reboot_mark_load(p, &m) == -1 && !m.valid);
+    put_file(p, "garbage\nboot 3\nuptime 4\n", 0644);
+    CHECK(reboot_mark_load(p, &m) == -1);
+
+    snprintf(p, sizeof p, "rm -rf '%s'", root);
+    CHECK(system(p) == 0);
+}
+
 static void test_b64(void)
 {
     unsigned char out[32];
@@ -1083,6 +1217,7 @@ int main(int argc, char **argv)
     test_hold();
     test_drive(fx);
     test_b64();
+    test_reboot();
     printf("unit tests: %d checks, %d failed\n", g_count, g_fail);
     return g_fail ? 1 : 0;
 }

@@ -19,6 +19,7 @@
 #include "log.h"
 #include "map.h"
 #include "net.h"
+#include "reboot.h"
 #include "record.h"
 #include "tunnel.h"
 #include "util.h"
@@ -60,6 +61,13 @@ struct app {
     int64_t tun_refused_until;  /* ignore tunnel_open until then (after a refusal/failure) */
     char tun_refused_why[64];
     char tun_open_id[CMD_ID_MAX], tun_close_id[CMD_ID_MAX];
+
+    /* reboot_mmi: accepted, waiting until HA has the result, then the reboot */
+    int reboot_pending;
+    int reboot_kick;           /* a reboot_mmi result was added: deliver it promptly */
+    char reboot_id[CMD_ID_MAX];
+    int64_t reboot_next_try, reboot_deadline;
+    struct reboot_mark reboot_last; /* in memory, for a reboot_path that cannot be written */
 
     int dsi_fd;
     char lbuf[LBUF];
@@ -437,11 +445,142 @@ static void after_push(struct app *a, int rc)
     }
 }
 
+/* ---------------- reboot_mmi ---------------- */
+
+static void save_state(struct app *a);
+
+/* Decide at reception: every guard that fails is the command's result (ok=false). */
+static void reboot_command(struct app *a, const char *id, const struct cmd_info *ci)
+{
+    char why[96];
+    const char *no = NULL;
+    struct reboot_mark m;
+    unsigned wait = 0;
+    if (!a->conf.reboot_path[0] || reboot_mark_load(a->conf.reboot_path, &m) != 0)
+        m = a->reboot_last;
+    if (a->reboot_pending)
+        no = "reboot already in progress";
+    else if ((no = reboot_stale(ci->age_s, ci->ttl_s, why, sizeof why)) != NULL)
+        ;
+    else if (a->car.ignition == 0 || a->parked || a->final_pending)
+        no = "ignition off";
+    else if (reboot_preflight(reboot_root(), why, sizeof why))
+        no = why;
+    else if ((wait = reboot_wait_s(&m, a->car.boot, uptime_s())) > 0) {
+        snprintf(why, sizeof why, "rate limited: one reboot per %d min, retry in %u s",
+                 REBOOT_MIN_GAP_S / 60, wait);
+        no = why;
+    }
+    a->reboot_kick = 1;
+    if (no) {
+        LOGW("reboot_mmi %s refused: %s", id, no);
+        car_add_result(&a->car, id, 0, no);
+        return;
+    }
+    LOGI("reboot_mmi %s accepted (queued %d s ago in Home Assistant): the MMI reboots once "
+         "Home Assistant has the result", id, ci->age_s);
+    car_add_result(&a->car, id, 1, "rebooting");
+    scopy(a->reboot_id, sizeof a->reboot_id, id, (size_t)-1);
+    a->reboot_pending = 1;
+    a->reboot_next_try = now_ms();
+    a->reboot_deadline = a->reboot_next_try + REBOOT_ACK_WINDOW_S * 1000LL;
+    a->status_dirty = 1;
+}
+
+/* No reboot after all: the result (if still pending) says why. */
+static void reboot_cancel(struct app *a, const char *why)
+{
+    struct cmd_res *r = car_find_result(&a->car, a->reboot_id);
+    a->reboot_pending = 0;
+    LOGW("reboot_mmi %s cancelled: %s", a->reboot_id, why);
+    if (r) {
+        char msg[64];
+        snprintf(msg, sizeof msg, "cancelled: %s", why);
+        r->ok = 0;
+        scopy(r->msg, sizeof r->msg, msg, (size_t)-1);
+    }
+    if (!a->fast_due)
+        a->fast_due = now_ms() + a->conf.coalesce_ms;
+    a->status_dirty = 1;
+}
+
+/* Home Assistant has the result: record it for the rate limit, close the tunnel and the
+ * connection, save the state, sync and run the fixed reboot command. */
+static void reboot_go(struct app *a)
+{
+    char why[128], err[160];
+    const char *root = reboot_root();
+    a->reboot_pending = 0;
+    /* a flash or backup may have started since the command arrived */
+    if (reboot_preflight(root, why, sizeof why)) {
+        LOGW("reboot_mmi %s: not rebooting after all: %s", a->reboot_id, why);
+        return;
+    }
+    a->reboot_last.valid = 1;
+    a->reboot_last.boot = a->car.boot;
+    a->reboot_last.uptime_s = uptime_s();
+    scopy(a->reboot_last.id, sizeof a->reboot_last.id, a->reboot_id, (size_t)-1);
+    if (a->conf.reboot_path[0] &&
+        reboot_mark_save(a->conf.reboot_path, a->car.boot, a->reboot_last.uptime_s, a->reboot_id))
+        LOGW("cannot write %s: the reboot rate limit does not survive the reboot", a->conf.reboot_path);
+    LOGI("rebooting the MMI for Home Assistant (reboot_mmi %s): %s %s %s %s %s", a->reboot_id,
+         reboot_argv[0], reboot_argv[1], reboot_argv[2], reboot_argv[3], reboot_argv[4]);
+    if (tunnel_state(a->tun) != TUN_OFF)
+        tunnel_close(a->tun, "rebooting the MMI", TUN_CLOSE_SHUTDOWN);
+    net_close(a->conn);
+    a->conn = NULL;
+    save_state(a);
+    a->status_dirty = 1;
+    status_write(a, 1);
+    if (reboot_exec(root, err, sizeof err))
+        LOGE("reboot_mmi %s: %s", a->reboot_id, err);
+    else
+        LOGI("reboot command started: the unit restarts in about a minute");
+}
+
+/* An accepted reboot waits until Home Assistant has the result: a push now, retried every 3 s
+ * for at most REBOOT_ACK_WINDOW_S; no result delivered = no reboot. */
+static void reboot_step(struct app *a)
+{
+    int64_t now = now_ms(), dl;
+    int rc;
+    if (a->car.ignition == 0 || a->parked || a->final_pending) {
+        reboot_cancel(a, "ignition off");
+        return;
+    }
+    if (car_find_result(&a->car, a->reboot_id)) {
+        if (now >= a->reboot_deadline) {
+            reboot_cancel(a, "result not delivered in time");
+            return;
+        }
+        dl = now + (int64_t)a->conf.net_timeout_s * 1000;
+        if (dl > a->reboot_deadline)
+            dl = a->reboot_deadline;
+        rc = do_push(a, "update", 0, &dl);
+        a->last_push_try = now;
+        if (rc == PUSH_OK || rc == PUSH_AUTH)
+            after_push(a, rc); /* network failures: no backoff, this retry has its own pace */
+        if (rc == PUSH_AUTH) {
+            reboot_cancel(a, "car_token rejected");
+            return;
+        }
+        if (car_find_result(&a->car, a->reboot_id)) {
+            a->reboot_next_try = now_ms() + 3000;
+            return;
+        }
+    }
+    reboot_go(a);
+}
+
 /* ---------------- tunnel commands ---------------- */
 
-static int cmd_hook(void *ctx, const char *id, const char *type)
+static int cmd_hook(void *ctx, const char *id, const char *type, const struct cmd_info *ci)
 {
     struct app *a = ctx;
+    if (strcmp(type, "reboot_mmi") == 0) {
+        reboot_command(a, id, ci);
+        return 0;
+    }
     if (strcmp(type, "tunnel_open") == 0) {
         if (a->tun_refused_until && now_ms() < a->tun_refused_until) {
             /* refused/failed less than 60 s ago: no new attempt; the ack rides on the next
@@ -495,7 +634,7 @@ static void tunnel_requests(struct app *a)
         if (was_on)
             tunnel_changed(a);
     }
-    if (a->tun_open_req) {
+    if (a->tun_open_req && !a->reboot_pending) { /* not right before a reboot */
         const char *why = NULL;
         a->tun_open_req = 0;
         LOGI("tunnel_open %s", a->tun_open_id);
@@ -650,6 +789,12 @@ static int setup_run(struct app *a, const char *cfg)
         a->car.boot = random_boot();
     if (a->conf.state_path[0])
         save_state(a); /* persist the boot counter now */
+    {
+        struct reboot_mark m;
+        if (a->conf.reboot_path[0] && reboot_mark_load(a->conf.reboot_path, &m) == 0 &&
+            m.boot + 1 == a->car.boot)
+            LOGI("the previous run ended with a reboot of the MMI for Home Assistant (reboot_mmi %s)", m.id);
+    }
     settings_defaults(&a->set);
     settings_check(&a->set, a->conf.settings_path);
     if (!a->conf.dry_run && setup_net(a))
@@ -672,6 +817,8 @@ static int64_t push_time(struct app *a)
 {
     int64_t t = NEVER, gate;
     if (a->parked || a->final_pending) /* the final push has its own schedule */
+        return NEVER;
+    if (a->reboot_pending) /* so has the push that delivers the reboot_mmi result */
         return NEVER;
     if (!a->car.startup_done || a->ign_on_pending)
         t = a->hold_until;
@@ -770,6 +917,11 @@ static int run(struct app *a)
             }
         }
 
+        if (a->reboot_pending && now >= a->reboot_next_try) {
+            reboot_step(a);
+            continue;
+        }
+
         if (a->final_pending && now >= a->final_next_try) {
             /* first attempt: the final_timeout_s window; network retries: net_timeout_s each,
              * never beyond final_retry_until */
@@ -813,6 +965,7 @@ static int run(struct app *a)
             }
             a->parked = 1;
             a->fast_due = 0;
+            a->reboot_kick = 0; /* a refusal rides on the ignition_on push */
             net_close(a->conn); /* normally already closed by the ignition_off push */
             a->conn = NULL;
             tunnel_close(a->tun, "ignition off", TUN_CLOSE_IGNITION_OFF);
@@ -838,6 +991,13 @@ static int run(struct app *a)
             a->next_push_at = now + (int64_t)effective_interval(a) * 1000;
             /* changes that arrived during the push (or a failed push) open a new window */
             a->fast_due = car_has_fast_changes(&a->car) ? now_ms() + a->conf.coalesce_ms : 0;
+            if (a->reboot_kick) {
+                /* a reboot_mmi refusal goes out promptly: HA drops the command on the ack, so
+                 * this cannot loop (an accepted one is delivered by reboot_step) */
+                a->reboot_kick = 0;
+                if (!a->reboot_pending && !a->fast_due)
+                    a->fast_due = now_ms() + a->conf.coalesce_ms;
+            }
             tunnel_requests(a); /* after fast_due: a real tunnel change may schedule a push */
             continue; /* re-evaluate: ignition may have gone off meanwhile */
         }
@@ -867,6 +1027,8 @@ static int run(struct app *a)
                 wake = a->off_confirm_at;
             if (a->final_pending && a->final_next_try < wake)
                 wake = a->final_next_try;
+            if (a->reboot_pending && a->reboot_next_try < wake)
+                wake = a->reboot_next_try;
             {
                 int64_t h = car_next_hold(&a->car);
                 if (h && h < wake)

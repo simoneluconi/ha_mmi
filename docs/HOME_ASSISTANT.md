@@ -78,6 +78,7 @@ Entity IDs below assume the name "Audi A4".
 | `device_tracker.audi_a4` | GPS tracker from `location` (`acc_m` → GPS accuracy, `speed_kmh` and `heading` as attributes). Created on the first push that carries a location |
 | `switch.audi_a4_ssh_tunnel` | requests the SSH tunnel; off after every restart |
 | `binary_sensor.audi_a4_tunnel` | on while the tunnel WebSocket is up and the LAN listener runs (diagnostic). Attributes: `listen`, `channels`, `connected_since` |
+| `button.audi_a4_reboot_mmi` | "Reboot MMI" (it: "Riavvia MMI"; device class `restart`, configuration category): reboots the head unit, see [Reboot MMI](#reboot-mmi). Attributes: `command_id`, `pressed`, `result`, `message` |
 
 Behaviour:
 
@@ -128,8 +129,10 @@ Behaviour:
   `boot` is always accepted. The daemon may pick a random boot when it cannot
   persist one, and that boot can be lower than the previous one.
 - **Response**: `{"ok": true, "interval_s": N, "commands": [...]}`. Each command
-  is `{"id", "type", <fields>, "ttl_s"}`. Here `ttl_s` is the remaining lifetime
-  in seconds. Errors are `{"ok": false, "error": "..."}`:
+  is `{"id", "type", <fields>, "ttl_s", "age_s"}`. Here `ttl_s` is the remaining
+  lifetime in seconds and `age_s` the whole seconds since the command was queued
+  (Home Assistant's clock; the car's clock is not set). Errors are
+  `{"ok": false, "error": "..."}`:
   - 400: bad request (see above);
   - 401: missing or wrong token;
   - 403: the entry is disabled, or the IP is banned by Home Assistant;
@@ -150,8 +153,8 @@ Behaviour:
 
 | field | | |
 |---|---|---|
-| `type` | required | `[a-z0-9_]{1,32}`; v1 types: `message`, `noop` |
-| `data` | optional | object, max 4 KB. Its keys are merged into the command; `id`, `type` and `ttl_s` are reserved |
+| `type` | required | `[a-z0-9_]{1,32}`; v1 types: `message`, `noop`, `reboot_mmi` (prefer the button: it checks that the car is online) |
+| `data` | optional | object, max 4 KB. Its keys are merged into the command; `id`, `type`, `ttl_s` and `age_s` are reserved |
 | `ttl_s`, `car_id`, `device_id` | | as above |
 
 Commands are queued per car and stored on disk. They are sent in every push
@@ -174,6 +177,38 @@ type: message        # null if the command was not acked recently
 ok: true
 msg: ""
 ```
+
+## Reboot MMI
+
+`button.audi_a4_reboot_mmi` reboots the head unit, for example when the MMI hangs while
+the daemon still pushes. The unit is back after about 1 to 1.5 minutes; the daemon then
+sends a `startup` push, and an SSH tunnel whose switch is still on is opened again.
+
+- **Press**: refused with an error, and nothing queued, when the car is not online:
+  ignition off (`binary_sensor.audi_a4_ignition` off) or no push in the last 3 minutes.
+  Also refused while an earlier press still waits for the car. Otherwise the command
+  `reboot_mmi` is queued with a TTL of 60 s and goes out with the next push response
+  (the daemon pushes at least every 60 s while the ignition is on).
+- **Result** in the button's attributes (and in the `ha_mmi_command_result` event, `type:
+  reboot_mmi`):
+
+  | `result` | meaning |
+  |---|---|
+  | `pending` | queued, the car has not answered yet |
+  | `ok` | `message: rebooting`: the car accepted it and the unit reboots now |
+  | `failed` | the car refused it; `message` is the reason (see below) |
+  | `expired` | the car did not pick it up within 60 s; it is never delivered later |
+
+  The car's reasons: `stale: ...` (queued more than 60 s before it arrived), `ignition
+  off`, `flash or backup in progress (<marker>)`, `reboot tool missing: <path>`, `rate
+  limited: one reboot per 10 min, retry in N s`, `reboot already in progress`, and
+  `cancelled: ...` when the car accepted it but could not deliver its answer to Home
+  Assistant within 20 s (it reboots only after Home Assistant has the answer).
+- During the reboot the tunnel closes with the reason `shutdown`, so the tunnel switch
+  stays on.
+
+Guards on the car and the reboot method: [PROTOCOL.md](PROTOCOL.md#reboot_mmi) and
+[research/power.md](research/power.md#rebooting-the-head-unit).
 
 ## On-demand SSH tunnel (v1.1)
 

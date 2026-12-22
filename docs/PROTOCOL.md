@@ -63,13 +63,17 @@ In the examples, `https://ha.example.com` stands for your Home Assistant's publi
 ## Response body
 ```json
 { "ok": true, "interval_s": 30, "commands": [ {"id": "cmd-uuid-2", "type": "message",
-  "text": "Gate open", "ttl_s": 600} ] }
+  "text": "Gate open", "ttl_s": 600, "age_s": 0} ] }
 ```
 - `interval_s`: suggested push interval while the ignition is on (the daemon clamps 10–300).
-- `commands`: pending, not yet acknowledged, not expired. v1 command types:
-  - `message` {text, ttl_s}: a message for the car. The daemon writes it to `messages.log`
+- `commands`: pending, not yet acknowledged, not expired. Every command has `id`, `type`,
+  `ttl_s` (remaining lifetime in seconds) and `age_s` (whole seconds since Home Assistant
+  queued it, by Home Assistant's clock: the unit's clock reads 1970, so the daemon cannot
+  compare timestamps). v1 command types:
+  - `message` {text}: a message for the car. The daemon writes it to `messages.log`
     and its log; it is not shown on the MMI screen.
   - `noop`: for testing the round trip.
+  - `reboot_mmi`: reboot the head unit, see [below](#reboot_mmi).
   - `tunnel_open`, `tunnel_close`: see the tunnel section (v1.1).
   Unknown types → the daemon acks with `results.ok=false, msg="unsupported"`.
 - Errors: `{"ok": false, "error": "..."}` with 4xx/5xx.
@@ -82,6 +86,48 @@ In the examples, `https://ha.example.com` stands for your Home Assistant's publi
   the ignition is on again. Network failures while the ignition is on: keep the latest state in
   RAM, send at the next opportunity.
 - 401/403: stop pushing for 10 min (avoid the ip_ban), log it.
+
+## `reboot_mmi`
+`{"id": "...", "type": "reboot_mmi", "ttl_s": 60, "age_s": 0}`, no data. Home Assistant's
+"Reboot MMI" button queues it with a TTL of 60 s, and only while the car is online (ignition
+not off, a push in the last 3 minutes). The unit is back after about 1 to 1.5 minutes.
+
+The daemon decides when the command arrives. Each guard that fails is the command's result,
+`ok: false` with this `msg`:
+
+| guard | `msg` |
+|---|---|
+| a reboot was accepted and is not done yet | `reboot already in progress` |
+| `age_s` missing, or above 60 (a queued press must never reboot the car later); `ttl_s` 0 | `stale: no age_s in the command`, `stale: queued N s ago (max 60 s)`, `stale: expired` |
+| ignition definitely off (or the daemon is parked / sending its final push) | `ignition off` |
+| a flash or backup is running: one of `flash.mib`, `backup.mib`, `rccd.mib`, `svm.mib`, `vim.mib`, `ambient.mib` exists in `/net/rcc/dev/shmem` | `flash or backup in progress (<name>)` |
+| `/bin/on` (executable) or `/net/rcc/usr/apps/mib2_ioc_flash` (non-empty) is missing | `reboot tool missing: <path>` |
+| a reboot less than 10 minutes ago | `rate limited: one reboot per 10 min, retry in N s` |
+
+Refusals are pushed promptly (Home Assistant drops the command on the ack, so this cannot
+loop). Other fields in the command are ignored.
+
+When every guard passes, the result is `ok: true, msg: "rebooting"`, and the daemon:
+1. pushes at once (`event: update`) and repeats every 3 s until Home Assistant has accepted
+   the push with this result. The reboot happens only after that. If the result is not
+   delivered within 20 s, if the ignition goes off, or on a 401/403, there is no reboot, and
+   the result still waiting becomes `ok: false, msg: "cancelled: <why>"`. While it waits, no
+   other push and no `tunnel_open` is started;
+2. checks the markers and the tool again;
+3. writes the rate-limit record `reboot.dat` (daemon boot counter, uptime, command id);
+4. closes the tunnel with the reason `shutdown` (the switch stays on, and the tunnel is
+   offered again after the reboot), closes the HTTPS connection and saves `state.dat`;
+5. runs `sync` three times, then starts exactly `on -f rcc /usr/apps/mib2_ioc_flash reboot`
+   from a detached grandchild (own session, stdio on `/dev/null`, no shell). The argument
+   list is a constant in the binary: nothing from the command reaches it. The method and the
+   commands that must never be used are in
+   [research/power.md](research/power.md#rebooting-the-head-unit).
+
+Rate limit across the reboot: the unit's clock reads 1970, so the daemon uses its boot
+counter (persisted in `state.dat`) and the uptime stored in `reboot.dat`. In the same daemon
+run the uptime difference counts; in the first run after the reboot (boot + 1), or with an
+unrelated boot counter, the time since is at least the current uptime if it is below the
+stored one, else at least the difference; after two or more daemon starts it is allowed.
 
 ## On-demand SSH tunnel over Home Assistant (v1.1)
 Goal: reach the MMI's sshd (127.0.0.1:22 on the unit) from the home LAN while the car is on LTE,
@@ -103,7 +149,7 @@ without opening router ports. Everything rides on the existing HTTPS endpoint.
   | `ignition_off` | ignition switched off | switch **off** |
   | `tunnel_close` | executed a `tunnel_close` command | switch **off** (already off) |
   | `disabled` | `enabled=0` or `tunnel_allowed=0` in settings.conf | switch **off** |
-  | anything else, empty, or no close frame (e.g. `shutdown`, `no_response`, `error`, network loss) | | switch stays **on**: the next push response offers `tunnel_open` again |
+  | anything else, empty, or no close frame (e.g. `shutdown` for SIGTERM or a `reboot_mmi`, `no_response`, `error`, network loss) | | switch stays **on**: the next push response offers `tunnel_open` again |
 
   "Switch off" = the request ends (`ha_mmi_tunnel` events `cancelled` and `disconnected` carry
   the reason); a new session needs the switch again. Reasons are at most 64 bytes.
@@ -152,7 +198,7 @@ without opening router ports. Everything rides on the existing HTTPS endpoint.
 - Registers the HTTP views `/api/ha_mmi/push` and `/api/ha_mmi/tunnel` (`requires_auth = False`,
   own token check).
 - One device per car with entities from `schema`; `device_tracker` from `location`;
-  `binary_sensor.<car>_ignition`; `sensor.<car>_last_seen`.
+  `binary_sensor.<car>_ignition`; `sensor.<car>_last_seen`; `button.<car>_reboot_mmi`.
 - Services: `ha_mmi.send_message` {text, ttl_s}, `ha_mmi.send_command` {type, data};
   queued in memory and on disk (Store), delivered in the next push response, removed on ack
   or expiry. Event `ha_mmi_command_result` fired on results.

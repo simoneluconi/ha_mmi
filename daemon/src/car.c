@@ -467,6 +467,25 @@ void car_add_result(struct car *c, const char *id, int ok, const char *msg)
     sanitize(r->msg);
 }
 
+struct cmd_res *car_find_result(struct car *c, const char *id)
+{
+    int i;
+    for (i = 0; i < c->nres; i++)
+        if (strcmp(c->res[i].id, id) == 0)
+            return &c->res[i];
+    return NULL;
+}
+
+/* A non-negative integer field of a command (age_s, ttl_s), else -1. */
+static int cmd_int(const struct jv *cmd, const char *key)
+{
+    struct jv v;
+    double d;
+    if (jr_get(cmd, key, &v) || jr_type(&v) != 'n' || jr_num(&v, &d) || !(d >= 0))
+        return -1;
+    return d > 1e9 ? 1000000000 : (int)d;
+}
+
 static void add_result(struct car *c, const char *id, int ok, const char *msg)
 {
     car_add_result(c, id, ok, msg);
@@ -488,6 +507,7 @@ int car_handle_response(struct car *c, const char *body, size_t n, unsigned upti
         return 0;
     while ((r = jr_next(&arr, &it, &cmd)) == 1) {
         char id[CMD_ID_MAX], type[32], text[MSG_TEXT_MAX];
+        struct cmd_info ci;
         if (jr_type(&cmd) != '{' || jr_get(&cmd, "id", &v) || jr_str(&v, id, sizeof id) || !id[0])
             continue;
         if (seen_cmd(c, id))
@@ -500,6 +520,8 @@ int car_handle_response(struct car *c, const char *body, size_t n, unsigned upti
         if (jr_get(&cmd, "type", &v) == 0)
             jr_str(&v, type, sizeof type);
         sanitize(id);
+        ci.age_s = cmd_int(&cmd, "age_s");
+        ci.ttl_s = cmd_int(&cmd, "ttl_s");
         if (strcmp(type, "message") == 0) {
             char line[MSG_LINE_MAX];
             text[0] = 0;
@@ -514,7 +536,7 @@ int car_handle_response(struct car *c, const char *body, size_t n, unsigned upti
         } else if (strcmp(type, "noop") == 0) {
             LOGI("noop %s", id);
             add_result(c, id, 1, "");
-        } else if (c->cmd_hook && c->cmd_hook(c->cmd_ctx, id, type) == 0) {
+        } else if (c->cmd_hook && c->cmd_hook(c->cmd_ctx, id, type, &ci) == 0) {
             mark_done(c, id); /* result follows via car_add_result */
         } else {
             sanitize(type);

@@ -32,6 +32,16 @@ and the evidence behind each point: [research/security.md](research/security.md)
   "Security notes", for how to compute it; pin several of Let's Encrypt's intermediates or the
   pin will break at the next rotation); you can use your own CA with `ca_file`.
 
+## Reboot MMI
+
+Whoever can press the "Reboot MMI" button in Home Assistant (or call `ha_mmi.send_command` with
+`reboot_mmi`), or answer the car's pushes as your Home Assistant, can reboot the head unit. The
+daemon limits what that can do: only with the ignition on, only a command queued at most 60 s
+before it arrived, at most one reboot per 10 minutes, never during an M.I.B. flash or backup.
+It only ever runs the fixed `on -f rcc /usr/apps/mib2_ioc_flash reboot`: no part of a command
+reaches the program or its arguments, so a command cannot make it flash the IO controller.
+Details: [PROTOCOL.md](PROTOCOL.md#reboot_mmi).
+
 ## The SSH tunnel listener must stay LAN-only
 
 The optional on-demand tunnel lets you SSH into the head unit from home while the car is on LTE.

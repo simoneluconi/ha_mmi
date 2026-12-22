@@ -88,9 +88,11 @@ class FakeHA:
         self.sock.listen(16)
         self.port = self.sock.getsockname()[1]
         self.pushes = []           # list of (headers, json, connection id)
+        self.push_times = []       # time.time() of each entry in pushes
         self.attempts = 0          # push requests seen (any status)
         self.commands = []         # delivered with the next 2xx response
-        self.mode = "ok"           # "ok" | "401"
+        self.mode = "ok"           # "ok" | "401" | "500"
+        self.mode_after_cmds = None  # switch to this mode once commands were delivered
         self.conns = 0             # TLS connections accepted
         self.closed = {}           # connection id -> time the client side ended
         self.force_close = False   # answer with Connection: close
@@ -187,7 +189,7 @@ class FakeHA:
 
     def _reply(self, s, status, obj, keep=False):
         body = json.dumps(obj).encode()
-        reason = {200: "OK", 401: "Unauthorized", 404: "Not Found"}.get(status, "X")
+        reason = {200: "OK", 401: "Unauthorized", 404: "Not Found", 500: "Internal Server Error"}.get(status, "X")
         s.sendall(f"HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n"
                   f"Content-Length: {len(body)}\r\nConnection: {'keep-alive' if keep else 'close'}\r\n\r\n".encode()
                   + body)
@@ -199,10 +201,15 @@ class FakeHA:
             return self._reply(s, 404, {"ok": False, "error": "not found"}, keep)
         if self.mode == "401" or hdr.get("authorization") != "Bearer " + TOKEN:
             return self._reply(s, 401, {"ok": False, "error": "bad token"}, keep)
+        if self.mode == "500":
+            return self._reply(s, 500, {"ok": False, "error": "server error"}, keep)
         j = json.loads(body)
         with self.lock:
             self.pushes.append((hdr, j, cid))
+            self.push_times.append(time.time())
             cmds, self.commands = self.commands, []
+            if cmds and self.mode_after_cmds:
+                self.mode, self.mode_after_cmds = self.mode_after_cmds, None
             if self.tunnel_switch:
                 self.tun_n += 1
                 cmds = cmds + [{"id": f"tun{self.tun_n}", "type": "tunnel_open", "ttl_s": 120}]
@@ -1258,6 +1265,166 @@ def test_recorder(hamib, tmp):
             proc.kill()
 
 
+FAKE_ON = """#!{python}
+# stands in for QNX /bin/on: records how it was started, never reboots anything
+import json, os, sys, time
+with open({calls!r}, "a") as f:
+    f.write(json.dumps({{"t": time.time(), "argv": sys.argv[1:], "ppid": os.getppid(),
+                        "sid": os.getsid(0), "stdin": os.readlink("/proc/self/fd/0")}}) + "\\n")
+"""
+
+
+def test_reboot(hamib, tmp):
+    print("reboot_mmi: guards, fixed argv, result delivered before the reboot, rate limit")
+    ha = FakeHA("leaf_ec_chain.pem", "leaf_ec.key")
+    dsi = FakeDSI()
+    echo = Echo()
+    t = f"{tmp}/reboot"
+    root = f"{t}/root"  # HAMIB_REBOOT_ROOT: host builds only; the QNX build always uses ""
+    on, tool, shm = f"{root}/bin/on", f"{root}/net/rcc/usr/apps/mib2_ioc_flash", f"{root}/net/rcc/dev/shmem"
+    for d in (os.path.dirname(on), os.path.dirname(tool), shm):
+        os.makedirs(d, exist_ok=True)
+    calls = f"{t}/on_calls.jsonl"
+    with open(on, "w") as f:
+        f.write(FAKE_ON.format(python=sys.executable, calls=calls))
+    os.chmod(on, 0o755)
+    with open(tool, "wb") as f:
+        f.write(b"\0" * 43489)
+    conf = f"{t}/c.conf"
+    write_conf(conf, **base_conf(t, ha, dsi.port, echo.port, reboot_path=f"{t}/reboot.dat"))
+    env = dict(os.environ, HAMIB_REBOOT_ROOT=root)
+
+    def on_calls():
+        try:
+            with open(calls) as f:
+                return [json.loads(l) for l in f if l.strip()]
+        except OSError:
+            return []
+
+    def log():
+        try:
+            return open(f"{t}/hamib.log", errors="replace").read()
+        except OSError:
+            return ""
+
+    fuel_v = [60]
+
+    def result_of(cmd, timeout=10):
+        """Deliver cmd with the next push (a fuel change), return its result from a later push."""
+        n0 = len(ha.pushes)
+        ha.commands = [cmd]
+        fuel_v[0] -= 1
+        dsi.send(fuel(fuel_v[0]))
+        r = wait_for(lambda: ha.find_push(lambda j: cmd["id"] in j.get("results", {}), n0), timeout)
+        return (r[0], r[1]["results"][cmd["id"]]) if r else (None, None)
+
+    def start():
+        p = subprocess.Popen([hamib, "-c", conf], env=env)
+        check(wait_for(lambda: dsi.client, 5), "connects")
+        n0 = len(ha.pushes)
+        dsi.send([CLAMP_ON, fuel(fuel_v[0])])
+        check(wait_for(lambda: ha.find_push(lambda j: j["event"] == "startup", n0), 6), "startup push")
+        return p
+
+    def stop(p):
+        p.send_signal(signal.SIGTERM)
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+
+    proc = start()
+    try:
+        # guards: each one is the command's result (ok=false), delivered promptly
+        _, res = result_of({"id": "r_noage", "type": "reboot_mmi", "ttl_s": 60})
+        check(res == {"ok": False, "msg": "stale: no age_s in the command"}, f"no age_s refused ({res})")
+        _, res = result_of({"id": "r_old", "type": "reboot_mmi", "ttl_s": 600, "age_s": 61})
+        check(res == {"ok": False, "msg": "stale: queued 61 s ago (max 60 s)"}, f"61 s old refused ({res})")
+        with open(f"{shm}/backup.mib", "w"):
+            pass
+        _, res = result_of({"id": "r_mark", "type": "reboot_mmi", "ttl_s": 60, "age_s": 0})
+        check(res == {"ok": False, "msg": "flash or backup in progress (backup.mib)"},
+              f"backup.mib marker refused ({res})")
+        os.unlink(f"{shm}/backup.mib")
+        os.rename(tool, tool + ".away")
+        _, res = result_of({"id": "r_tool", "type": "reboot_mmi", "ttl_s": 60, "age_s": 0})
+        check(res == {"ok": False, "msg": "reboot tool missing: /net/rcc/usr/apps/mib2_ioc_flash"},
+              f"missing mib2_ioc_flash refused ({res})")
+        os.rename(tool + ".away", tool)
+        check(not on_calls(), "nothing run for a refused command")
+
+        # accepted, but HA fails after delivering it: no result delivered -> no reboot
+        ha.mode_after_cmds = "500"
+        n0 = len(ha.pushes)
+        a0 = ha.attempts
+        ha.commands = [{"id": "r_cancel", "type": "reboot_mmi", "ttl_s": 60, "age_s": 0}]
+        fuel_v[0] -= 1
+        dsi.send(fuel(fuel_v[0]))
+        ok = wait_for(lambda: "reboot_mmi r_cancel cancelled" in log(), 35, step=0.02)
+        ha.mode = "ok"
+        check(ok, "accepted, then cancelled after the 20 s window without a delivered result")
+        check(ha.attempts - a0 >= 4, f"delivery retried ({ha.attempts - a0} attempts)")
+        r = wait_for(lambda: ha.find_push(lambda j: "r_cancel" in j.get("results", {}), n0), 10)
+        check(r and r[1]["results"]["r_cancel"] == {"ok": False, "msg": "cancelled: result not delivered in time"},
+              f"the cancellation is the result ({r and r[1]['results']['r_cancel']})")
+        check(not on_calls() and not os.path.exists(f"{t}/reboot.dat"), "no reboot, no rate-limit record")
+
+        # accepted with the tunnel up; extra fields (words that would flash the IOC) are ignored
+        check(tunnel_up(ha, dsi, "tun1", 40), "tunnel up")
+        ha.mux(0x01, 1)
+        check(ha.ws_get() == (0x04, 1, b""), "OPEN -> OPEN_OK")
+        cmd = {"id": "r_ok", "type": "reboot_mmi", "ttl_s": 58, "age_s": 2,
+               "args": "updateAppNow", "argv": ["updateBolo"], "cmd": "fastReboot"}
+        idx, res = result_of(cmd)
+        check(res == {"ok": True, "msg": "rebooting"}, f"accepted: ok, 'rebooting' ({res})")
+        check(wait_for(lambda: on_calls(), 10), "the reboot command ran")
+        c = on_calls()
+        if check(len(c) == 1, f"exactly one run ({len(c)})"):
+            c = c[0]
+            check(c["argv"] == ["-f", "rcc", "/usr/apps/mib2_ioc_flash", "reboot"],
+                  f"argv is exactly on -f rcc /usr/apps/mib2_ioc_flash reboot ({c['argv']})")
+            check(idx is not None and ha.push_times[idx] < c["t"],
+                  "the result reached HA before the reboot command started")
+            check(c["ppid"] != proc.pid and c["sid"] != os.getsid(proc.pid),
+                  "detached: not a child of the daemon, own session")
+            check(c["stdin"] == "/dev/null", "stdio on /dev/null")
+        check(wait_for(lambda: ha.ws_closed.is_set(), 5) and ha.ws_close == (1000, "shutdown"),
+              f"tunnel closed with 'shutdown' (HA keeps the switch on) ({ha.ws_close})")
+        check("rebooting the MMI for Home Assistant (reboot_mmi r_ok): on -f rcc /usr/apps/mib2_ioc_flash reboot"
+              in log(), "reason and command logged")
+        mark = open(f"{t}/reboot.dat").read() if os.path.exists(f"{t}/reboot.dat") else ""
+        check(mark.startswith("hamib-reboot 1\n") and "id r_ok" in mark, "rate-limit record written")
+
+        # rate limit (the fake tool does not reboot, so the daemon is still here)
+        _, res = result_of({"id": "r_again", "type": "reboot_mmi", "ttl_s": 60, "age_s": 0})
+        m = re.match(r"^rate limited: one reboot per 10 min, retry in (\d+) s$", res["msg"]) if res else None
+        check(res and res["ok"] is False and m and 570 <= int(m.group(1)) <= 600, f"second reboot refused ({res})")
+        stop(proc)
+
+        # the record survives a restart (the next daemon boot), as it would survive the reboot
+        proc = start()
+        check("the previous run ended with a reboot of the MMI for Home Assistant (reboot_mmi r_ok)" in log(),
+              "restart logs the previous reboot")
+        _, res = result_of({"id": "r_after", "type": "reboot_mmi", "ttl_s": 60, "age_s": 0})
+        check(res and res["ok"] is False and res["msg"].startswith("rate limited"),
+              f"still rate limited after a restart ({res})")
+
+        # ignition off: refused (the command rides on the ignition_off push response)
+        time.sleep(ms(3000) / 1000 + 0.2)  # beyond the post-connect grace
+        n0 = len(ha.pushes)
+        ha.commands = [{"id": "r_ign", "type": "reboot_mmi", "ttl_s": 60, "age_s": 0}]
+        dsi.send(CLAMP_OFF)
+        check(wait_for(lambda: ha.find_push(lambda j: j["event"] == "ignition_off", n0), 6), "ignition_off push")
+        dsi.send(CLAMP_ON)
+        r = wait_for(lambda: ha.find_push(lambda j: "r_ign" in j.get("results", {}), n0), 8)
+        check(r and r[1]["results"]["r_ign"] == {"ok": False, "msg": "ignition off"},
+              f"refused with the ignition off ({r and r[1]['results']['r_ign']})")
+        check(len(on_calls()) == 1, "still exactly one run of the reboot command")
+    finally:
+        stop(proc)
+        ha.close()
+
+
 SCENARIOS = {
     "fixtures": lambda hamib, tmp: test_fixtures_have_no_vin(),
     "tls": test_tls,
@@ -1270,6 +1437,7 @@ SCENARIOS = {
     "tunnel_bulk": test_tunnel_bulk,
     "tunnel_idle": test_tunnel_idle_messages,
     "recorder": test_recorder,
+    "reboot": test_reboot,
 }
 QUICK = ["fixtures", "tls", "events", "flap"]  # smoke set for `make test-quick`
 
