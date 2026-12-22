@@ -27,7 +27,7 @@ CONFIDENCE = {
     "ignition": ("verified", "Terminal 15 from ClampSignal (off 0:0:0:0, on 1:1:0:0). The daemon's power trigger. Shown as the built-in `binary_sensor.<car>_ignition`, no entity of its own."),
     "clamp_s": ("likely", "Terminal S (key present / comfort access), first ClampSignal field."),
     "mmi_power_state": ("verified", "POWERSTATE_*: `on` with the ignition, `standby` after ignition off."),
-    "battery_energy_state": ("likely", "Battery energy management level (BEMSTATE). Rises before the \"battery low, system off\" popup. Raw number."),
+    "battery_energy_state": ("likely", "Battery energy management level, `BEMSTATE_*` enum (`bem_0`..`bem_4`, `bem_7`, `bem_21`). Rises before the \"battery low, system off\" popup; `bem_21` seen with the engine off."),
     "ignition_reason": ("verified", "Why the trip-computer view is unavailable: `kl15_off` = ignition off."),
     "active_key": ("likely", "Number of the recognised key (personalisation), 0 = none."),
     "odometer": ("verified", ""),
@@ -47,6 +47,7 @@ CONFIDENCE = {
     "inspection_due_days": ("likely", "As oil change."),
     "oil_level_status": ("verified", "Warning enum from the firmware."),
     "oil_level": ("unknown", "Raw bargraph value; scale unknown."),
+    "oil_refill_volume": ("likely", "Oil to top up: `refillVolume` × 0.125 L (the HMI's refill table, 0 to 3.875 L), guarded on unit 2 = litre. 1 L in the captures."),
     "gearbox_oil_temperature": ("likely", "Reads -58 for a moment after start; values <= -50 are dropped."),
     "gear_selector": ("verified", "P/R/N/D/S/... from the selector lever."),
     "brake_pressed": ("verified", "Sent with the regular pushes only (@slow)."),
@@ -59,7 +60,6 @@ CONFIDENCE = {
     "fuel_level_state": ("unknown", "Raw; subscribed, never seen on the test car."),
     "fuel_warning_secondary": ("unknown", "Subscribed, never seen on the test car."),
     "climate_on": ("verified", "Climatronic front row on/off."),
-    "climate_ac": ("unknown", "Never valid on the test car (A/C flag not delivered)."),
     "drive_select": ("likely", "Audi drive select profile."),
     "tyre_state": ("likely", "Tyre pressure monitoring summary state."),
     "turn_signal": ("verified", "Blinks 0 <-> left/right every 400 ms; the daemon holds the last direction until 1.5 s after the last blink (`hold:1500`)."),
@@ -67,7 +67,7 @@ CONFIDENCE = {
     "speed_above_threshold": ("verified", "True above the HMI's own speed threshold (the one that locks some menus while driving)."),
 }
 for _w, _n in (("fl", "front left"), ("fr", "front right"), ("rl", "rear left"), ("rr", "rear right")):
-    _tm = "Only sent while the MMI tyre-pressure menu is open: keeps the last reading."
+    _tm = "Subscribed at HMI start; values seen with the tyre menu open (other times unknown). Keeps the last reading."
     CONFIDENCE[f"tyre_pressure_{_w}"] = ("verified", f"{_tm} 0.1 bar units, guarded on unit = bar.")
     CONFIDENCE[f"tyre_temp_{_w}"] = ("verified", _tm)
     CONFIDENCE[f"tyre_state_{_w}"] = ("likely", f"{_tm} RDKWHEELSTATE enum.")
@@ -92,13 +92,21 @@ def main() -> int:
         seen.add(sl.sensor_id)
         rows.append(sl)
 
-    disabled = []
+    # Commented-out map lines. Those in the map section "not available on this car" (view
+    # option NOT_EXISTING) are listed apart from the candidates that a capture may still confirm.
+    disabled, not_here = [], []
+    section = ""
     with open(MAP, encoding="utf-8") as fh:
         for ln in fh:
+            h = re.match(r"#\s*={10,}\s*(.*)$", ln.strip())
+            if h:
+                section = h.group(1).lower()
+                continue
             m = re.match(r"#(DSI\S+#\S+)\s+(\S+)\s+(\S+)\s+\S+\s+\S+\s+\S+\s+\S+\s+(.*)$", ln.strip())
-            if m and m.group(3) not in seen and m.group(3) not in [d[0] for d in disabled]:
+            if m and m.group(3) not in seen and m.group(3) not in [d[0] for d in disabled + not_here]:
                 name = m.group(4).replace(" @slow", "")
-                disabled.append((m.group(3), name, m.group(1).split("#", 1)[1]))
+                dest = not_here if section.startswith("not available") else disabled
+                dest.append((m.group(3), name, m.group(1).split("#", 1)[1]))
 
     out = []
     w = out.append
@@ -118,8 +126,10 @@ def main() -> int:
     w("- **unknown**: subscribed by the HMI, but never seen with a value on the test car.")
     w("")
     w("Values are only as fresh as the DSITracer stream: the HMI only receives (and the tracer only")
-    w("shows) what some HMI screen subscribes to. `@slow` sensors change often while driving; their")
-    w("changes go out with the regular push (every 30 s) instead of at once.")
+    w("shows) what some HMI component subscribes to. The car components subscribe when they start")
+    w("with the HMI, if the MMI coding enables them; opening a screen adds no subscription. `@slow`")
+    w("sensors change often while driving; their changes go out with the regular push (every 30 s)")
+    w("instead of at once.")
     w("")
     w("| id | name | unit | kind | confidence | source (interface.method [field]) | notes |")
     w("|---|---|---|---|---|---|---|")
@@ -142,18 +152,26 @@ def main() -> int:
     w("- **headlight beam states** (low / high / fog / daytime running lights): the fields exist in")
     w("  `DynamicVehicleInfoMidFrequent` but stay 0 with the lights on; `lights_on` (night")
     w("  design) is the only light signal;")
-    w("- **A/C compressor flag** (`climate_ac` stays unknown) and the climate set temperatures (only")
-    w("  while the MMI climate screen is open);")
-    w("- **doors, locks, windows**: the view options say NOT_EXISTING (only the lock *settings* exist);")
-    w("- adaptive cruise control state, outside / engine oil / coolant temperature, current")
-    w("  consumption, refuel volume, AdBlue range, engine speed and vehicle speed (never subscribed")
-    w("  by the HMI), battery voltage (0.0 at standstill);")
-    w("- tyre values only while the tyre menu is open (they keep the last reading otherwise);")
+    w("- **not provided to the MMI** (view option NOT_EXISTING, also with the engine running; the")
+    w("  cluster keeps them): outside, engine oil and coolant temperature, current consumption,")
+    w("  refuel volume, the **A/C compressor flag**, the climate set temperatures, seat heating,")
+    w("  interior temperature (no DSI field at all), **doors, locks, windows** (only the lock")
+    w("  *settings* exist);")
+    w("- **AdBlue** (`DSICarVehicleStates` attribute 18, `updateDynamicVehicleInfoSCR`): exists, but")
+    w("  the stock HMI on this car does not subscribe it (its AdBlue component needs MMI coding")
+    w("  channel 53); the same holds for engine speed and vehicle speed (`DynamicVehicleInfoHighFrequent`);")
+    w("- adaptive cruise control state; battery voltage (0.0 in every capture, availability unverified);")
     w("- **GPS position**: the daemon and the integration support `location`, but no map line feeds it.")
     w("")
-    w("## Disabled candidates in the map")
+    w("## Disabled lines in the map")
     w("")
-    w("Commented out in `daemon/conf/ha_sensors.map`; enable one only after a capture shows real values")
+    w("Commented out in `daemon/conf/ha_sensors.map`. Not available on the test car (view option")
+    w("NOT_EXISTING), kept as reference for other cars:")
+    w("")
+    for sid, name, method in not_here:
+        w(f"- `{sid}`: {name} (`{method}`)")
+    w("")
+    w("Candidates: enable one only after a capture shows real values")
     w("(see [DEVELOPMENT.md](DEVELOPMENT.md#adding-a-sensor)):")
     w("")
     for sid, name, method in disabled:

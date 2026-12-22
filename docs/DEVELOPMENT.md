@@ -145,9 +145,10 @@ repository, mask it: `sh daemon/scripts/mask_capture.sh <capture> <out>`. The e2
 every fixture. Raw captures (`capture*.txt`, `*.raw.txt`) are git-ignored except the masked
 fixtures.
 
-Open the relevant MMI screens during a capture (Car → vehicle status, service, tyre pressure,
-climate, trip computer pages): the HMI only subscribes (and the tracer only shows) what is on
-screen.
+Connect as early as possible after the MMI starts: the HMI subscribes its car data in the
+start-up burst, and the tracer does not replay values to a late client. Opening MMI screens (Car → vehicle status, service, tyre pressure, climate, trip computer pages)
+adds no subscription, but it lets you compare the values on screen with the stream, and the tyre
+values arrived on the test car with the tyre menu open.
 
 ## Adding a sensor
 

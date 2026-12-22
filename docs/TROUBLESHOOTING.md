@@ -52,10 +52,11 @@ tunnel=off|connecting|up   connection=kept|none   version=...
 
 ## Some sensors stay "unknown"
 
-Normal for some of them. The tracer only shows what the HMI subscribes to: some values only flow
-while the matching MMI screen is open (tyre pressures: the tyre menu; climate temperatures: the
-climate screen), and some are never delivered on the test car. See [SENSORS.md](SENSORS.md) for
-each sensor's confidence and the list of what is not available.
+Normal for some of them. The tracer only shows what the HMI subscribes to, and the car sends
+many values only when they change: tyre pressures, for example, arrived on the test car with the
+tyre menu open, and are `unknown` until the first reading after a daemon start. Some sensors are
+never delivered on the test car. See [SENSORS.md](SENSORS.md) for each sensor's confidence and
+the list of what is not available.
 
 After the daemon restarts mid-drive, values that the car sends only on change (e.g. the
 ignition) stay unknown until they change; the ignition is reported as `null` (unknown), never as

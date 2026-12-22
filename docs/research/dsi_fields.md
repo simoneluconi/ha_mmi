@@ -68,7 +68,8 @@ unknown; the third behaves like a validity flag. **verified on car**
 | 5 | `BEMSTATE_7` |
 | 6 | `BEMSTATE_21` |
 
-One capture with the engine off showed `int:6` (= `BEMSTATE_21`), valid. **verified on car**. What
+One capture with the engine off showed `int:6` (= `BEMSTATE_21`), valid. **verified on car**.
+`hamib` publishes the level as an enum: `bem_0` .. `bem_4`, `bem_7`, `bem_21`. What
 each level means (which consumers are shed, when the "battery low" popup appears) is not documented
 in the strings. The popup itself is described in [power.md](power.md). **inferred**: the
 higher constants are stages of the energy management's shutdown sequence.
@@ -121,7 +122,7 @@ numbers (negative = overdue).
 | Method | Fields | Meaning | Tag |
 |---|---|---|---|
 | `updateKeyData` | `{0 targetValue, 1 actualValue, 2 activeKey}` | see the indirect ignition signals above; target/actual unknown | inferred |
-| `updateOilLevelData` | `{0 level, 1 refillVolume {value, unit}, 2 warnings, 3 oilsystem, 4 bargraph}` | `warnings`: 0 min, 1 underfill, 2 overfill, 3 sensor error, **4 OK**, 5 check oil, 6 tilt, 7 not under hot running conditions, 8 running engine, 9 not defined, 10 not available, 11 system error. `level` and `refillVolume`: scale not known (bar graph segments?) | enum from firmware, value verified on car |
+| `updateOilLevelData` | `{0 level, 1 refillVolume {value, unit}, 2 warnings, 3 oilsystem, 4 bargraph}` | `warnings`: 0 min, 1 underfill, 2 overfill, 3 sensor error, **4 OK**, 5 check oil, 6 tilt, 7 not under hot running conditions, 8 running engine, 9 not defined, 10 not available, 11 system error. `refillVolume`: the HMI shows it through its refill table (`AbstractOilLevelComponent.oilRefill`), 0 l to 3.875 l in **0.125 l** steps indexed by `value`; `unit` 2 = `VOLUMEUNIT_LITER`. The test car sends `8:2` = 1.0 l (`hamib`: `oil_refill_volume`). `level`: the HMI turns it into bar graph segments; scale not known | enum and units from firmware, values verified on car, refill scale inferred |
 | `updateDynamicVehicleInfoMidFrequent` | 22 fields, below | gear selector, current gear, turn signals, brake, gearbox oil temperature | see below |
 | `updateVINData` | base64 string | the VIN: **never publish** | verified on car |
 
@@ -161,7 +162,10 @@ What the test car fills:
   high beam and fog lights switched on (owner confirmed) left them at 0, and they are 0 in the
   drive captures too. These fields are not the light or ACC states on this car (or they need a
   subscription the HMI never makes). `hamib` does not publish them: no sensor is better than a wrong
-  "off". **verified on car**
+  "off". **verified on car**. Battery voltage (field 16) is 0.0 in every update of every capture,
+  while driving too; its view option (`DynamicVehicleInfoMidFrequentViewOptions`, attribute 13,
+  index 15: the view options are not in the data order) is never subscribed, so whether the car
+  offers the value is not verified.
 
 The struct arrives on an HMI listener that is subscribed before the tracer client connects (handle
 1 or 3 in the captures). Its rate while driving should be rate-limited by the reader. **verified on
@@ -196,11 +200,17 @@ ambient light profile. **verified on car**
 
 - `DSICarAirConditionListener#updateAirconSystemOnOffRow1(boolean)`: Climatronic front row on/off;
   both values seen. **verified on car**
-- `updateAirconAC` (A/C compressor flag): only ever seen as invalid (`int:2`) in the saved captures,
-  so whether it works on this car is not confirmed. **verified on car** (invalid only)
-- Set temperatures (`updateAirconTempZone1..4`, `AirconTemp {tempValue, tempUnit}`): reported only
-  while the MMI climate screen is open. **verified on car**. The scale (°C x 2? x 10?) is not known.
-- `AirconMasterConfiguration`: 3 zones. **verified on car**
+- `updateAirconAC` (A/C compressor flag): `AirconMasterViewOptions.airconAC` is NOT_EXISTING in
+  every capture, with the engine running too, and the update is always invalid (`int:2`). Not
+  available on this car. **verified on car**
+- Set temperatures (`updateAirconTempZone1..4`, `AirconTemp {tempValue, tempUnit}`) and seat
+  heating / ventilation (`updateAirconSeatHeaterZone1..6`, `...SeatVentilationZone1..6`): every
+  zone view option (`AirconZoneViewOptions`: temperature, blower, distribution, seats) is
+  NOT_EXISTING, and no capture has a valid `updateAirconTempZone`. Not available on this car.
+  **verified on car**
+- `AirconMasterConfiguration`: 3 zones. Of the master view options only factory reset,
+  automatic air recirculation, heater and the blower compensation for voice and phone exist;
+  of row 1 only `systemOnOffRow`. **verified on car**
 - `DSICarDrivingCharacteristicsListener#updateCharismaActiveProfile(int)`: Audi drive select profile,
   `CHARISMAPROFILES_*` 1 comfort, 2 auto, 3 dynamic, 4 offroad/allroad, 5 efficiency, 6 sport/race,
   7 individual, ..., 255 none. Value 2 seen. Enum **from firmware**, value **verified on car**.
@@ -208,8 +218,14 @@ ambient light profile. **verified on car**
   RR, spare, collectedState}, 1 wheelPressures {unit, FL..spare}, 2 requiredWheelPressures,
   3 wheelTemperatures {unit, FL..spare}}`. `RDKConfiguration.systemType = 1` (direct, sensor-based)
   per the enum. **from firmware**
-  - The car sends it only while the MMI tyre-pressure menu is open (the HMI subscribes it for that
-    screen), so a reader keeps the last reading. **verified on car**
+  - The HMI subscribes it at start-up, like the rest of the car data: the tyre component
+    (`AbstractRDKComponent`) does not follow the screens. **from firmware**. In the drive captures
+    the values arrived when the owner opened the tyre-pressure menu, with no new subscription;
+    whether the car sends them only then or only when they change is not known, so a reader keeps
+    the last reading. **verified on car**
+  - `RDKViewOptions`: `tireDisplay`, `pressureChanged`, `actualState`, `actualPressure`,
+    `actualTemperature` exist; `residualBatteryLifetime` (sensor batteries) and `requiredPressure`
+    are NOT_EXISTING. **verified on car**
   - With the menu open while driving: states `0:0:0:0:5:0` (FL, FR, RL, RR ok, spare unknown),
     pressures `0:28:28:26:26:32768` = unit 0 (bar per `PRESSUREUNIT_*`) and values in **0.1 bar**
     (2.8 / 2.8 / 2.6 / 2.6 bar), temperatures `0:16:15:14:14:-60` in °C. Wheel order FL, FR, RL, RR
@@ -223,24 +239,64 @@ ambient light profile. **verified on car**
   are **settings** (unlocking mode, auto lock, rain sensor, warning time, ...), not states. PDC
   distances are `$` while PDC is off; scale unknown. **verified on car**
 
+## Who subscribes what
+
+The tracer shows only what the stock HMI subscribes to ([dsitracer.md](dsitracer.md#the-tracer-is-passive)).
+In the HMI's Car application every function is a component (`AbstractCarComponent`). When the
+component starts and its DSI service appears, it subscribes its attributes; the subscriptions
+then stay for as long as the HMI runs, across ignition cycles. **from firmware**. In the captures
+every `setNotification` comes in the HMI start-up burst; none appears later, also with menus
+opened while driving. **verified on car**
+
+Opening a screen adds nothing for the data in this document: only five components follow the
+screen state (auxiliary heater, drive select, manual speed warning, interior lights, seats), and
+the tyre and climate components are not among them. **from firmware**
+
+A component exists only if its bit in the MMI coding (Car Function Adaptations,
+`de.audi.atip.sysapp.carcoding.CarFuncAdap`, 56 channels) is set. **from firmware**. The ones
+that matter here:
+
+| Channel | Constant | HMI component | DSI data it would subscribe |
+|---|---|---|---|
+| 9 | `CAR_FUNCTION_AUXILIARY_HEATING` | `AuxheaterComponentEvo` | `DSICarAuxHeaterCooler` (parking heater) |
+| 18 | `CAR_FUNCTION_OIL_LEVEL` | `OilLevelComponentEvo` | `OilLevelData` |
+| 36 | `CAR_FUNCTION_BCME` | `BCmEVehicleDataComponentEvo`, `ConsumerDisplayComponentEvo` | efficiency program: MidFrequent view options, `DSICarEco` BCmE |
+| 52 | `CAR_FUNCTION_SPORT_HMI` | `SportComponentEvo`, `SportKombiComponentEvo` | `DynamicVehicleInfoHighFrequent`, `SemiStaticVehicleData`, oil temperature |
+| 53 | `CAR_FUNCTION_AD_BLUE` | `AdBlueComponentEvo` | `VehicleInfoViewOptions`, `DynamicVehicleInfoSCR` |
+
+On the test car only the oil level component of this table is active: none of the others'
+attributes is subscribed in any capture. **verified on car** (absence), coding state
+**inferred**.
+
 ## Not available on the test car
+
+"NOT_EXISTING" = the view option that the car sends to the MMI says the feature does not exist.
+The values below stay in the cluster: the car does not provide them to the MMI, with the engine
+running too.
 
 | Item | Evidence | Tag |
 |---|---|---|
-| Doors, locks, windows, theft warning | `DoorLockingViewOptions`: lockStatus, windowStatus, theftWarning = NOT_EXISTING. Only lock *settings* exist. | verified on car |
-| Outside temperature | BC view option NOT_EXISTING; `updateBCOutsideTemperature` = `$`, invalid | verified on car |
-| Engine oil temperature, coolant temperature | NOT_EXISTING; `updateBCOilTemperatureValue` invalid; no coolant source found | verified on car |
-| Current consumption, "since refuelling" (cycle) values, refuel volume | NOT_EXISTING; updates `$`, invalid | verified on car |
+| Doors, locks, windows, theft warning | `DoorLockingViewOptions`: message, lockStatus, windowStatus, theftWarning = NOT_EXISTING. Only lock *settings* exist. | verified on car |
+| Outside temperature | BC view option NOT_EXISTING; `updateBCOutsideTemperature` (subscribed) = `$`, invalid | verified on car |
+| Engine oil temperature | view option NOT_EXISTING, `BCFISAdditionalConfiguration.oilTemp = 0`; `updateBCOilTemperatureValue` invalid | verified on car |
+| Coolant temperature | view option NOT_EXISTING, `coolantTemp = 0`; `updateBCCoolantTemperature` is not even subscribed; no other DSI struct carries it | verified on car |
+| Current consumption, "since refuelling" (cycle) values, refuel volume | NOT_EXISTING, also while driving; updates `$`, invalid | verified on car |
+| Interior temperature | no DSI field for it | from firmware |
+| Seat heating and ventilation, climate set temperatures, A/C compressor flag | zone view options and `airconAC` NOT_EXISTING; updates invalid | verified on car |
 | Headlight low/high/fog, daytime running lights, ACC | MidFrequent fields always 0 (see above); only night design usable | verified on car |
-| A/C compressor flag | only ever seen invalid; behaviour when valid not confirmed | verified on car (invalid only) |
-| Tyre values with the tyre menu closed | the HMI only subscribes `updateRDKTireDisplay` for the tyre screen | verified on car |
-| AdBlue (`DynamicVehicleInfoSCR`), engine speed / vehicle speed / torque / boost (`DynamicVehicleInfoHighFrequent`), `SemiStaticVehicleData` | the interfaces exist, but the HMI never subscribed them in any capture, so the passive tracer never shows them | verified on car (absence), layout from firmware |
-| Battery voltage | MidFrequent field 16 always 0.0 | verified on car |
+| AdBlue | see below | verified on car (absence), layout from firmware |
+| Engine speed / vehicle speed / torque / boost (`DynamicVehicleInfoHighFrequent`), `SemiStaticVehicleData` | the interfaces exist, but their HMI components (Sport, driving school) are not active on this car, so the passive tracer never shows them | verified on car (absence), layout from firmware, coding inferred |
+| Battery voltage | MidFrequent field 16 always 0.0; view option unverified | verified on car |
+| 12 V state of charge | no DSI field; only the energy management level (`BEMState`) | from firmware |
 
-AdBlue layout, for reference (**from firmware**): `DynamicVehicleInfoSCR {0 range, 1 rangeUnit,
-2 level (byte), 3 refillLevelMin (float), 4 refillLevelMax (float), 5 tankVolume (float),
-6 volumeUnit, 7 status}`, with `SCRSTATE_*` 0 init, 1 normal, 2/3/7 warnings, 4 system error,
-5 tilt, 6 frozen.
+**AdBlue** exists in DSI as `DSICarVehicleStates` attribute 18 (`ATTR_DYNAMICVEHICLEINFOSCR`),
+`updateDynamicVehicleInfoSCR(DynamicVehicleInfoSCR, int)`, with its availability in attribute 11
+(`VehicleInfoViewOptions {0 drvSchoolSystem, 1 scrInfo}`). The stock HMI on this car does not
+subscribe it: the component that would (`AdBlueComponentEvo`) needs MMI coding channel 53, and
+neither attribute appears in any capture. Whether the car would deliver the values is not known.
+Layout (**from firmware**): `DynamicVehicleInfoSCR {0 range, 1 rangeUnit, 2 level (byte),
+3 refillLevelMin (float), 4 refillLevelMax (float), 5 tankVolume (float), 6 volumeUnit,
+7 status}`, with `SCRSTATE_*` 0 init, 1 normal, 2/3/7 warnings, 4 system error, 5 tilt, 6 frozen.
 
 Other trains and other cars may well differ: a car with door status on the infotainment bus, or an
 HMI build that subscribes the high-frequent data, would show more. Check the view options first.

@@ -316,8 +316,8 @@ entities get other IDs: in Italian they are `sensor.audi_a4_ultimo_contatto`,
 page and adjust the IDs.
 
 `hours_to_show: 2` frames one drive, as in the screenshots. Use `24` or more for
-everyday use. TPMS values exist only while the car displays them and are `unknown` when
-parked, so the tyres have their own view.
+everyday use. TPMS values arrive only while driving (on the test car, with the MMI tyre
+menu open) and are `unknown` when parked, so the tyres have their own view.
 
 ```yaml
 title: Audi A4 (MMI Bridge)

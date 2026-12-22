@@ -44,9 +44,10 @@ listener handle, interface, method, HMI uptime in ms, then the arguments (struct
 [tools/decoder/README.md](../tools/decoder/README.md) and [research/dsitracer.md](research/dsitracer.md).
 
 Important properties:
-- **The tracer is passive.** It shows what the HMI receives, nothing more. The HMI only
-  subscribes to what its screens need; some values (climate set temperatures, tyre pressures)
-  only flow while the matching MMI screen is open. The daemon never sends requests to the car.
+- **The tracer is passive.** It shows what the HMI receives, nothing more. The HMI's car
+  components subscribe their data when they start, with the HMI, if the MMI coding enables them;
+  opening a screen adds nothing. Values the car does not offer to the MMI (view option
+  NOT_EXISTING) never arrive. The daemon never sends requests to the car.
 - Values arrive **on change**. A daemon started after the HMI has subscribed misses the first
   values until they change; that is why the installer starts `hamib` early in `lsd.sh`, before
   the HMI.

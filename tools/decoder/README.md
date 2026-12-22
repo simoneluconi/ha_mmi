@@ -37,8 +37,9 @@ its parser ignores them.
    the `static final` constants (enums). `j9_romdump.py` reads them. Example:
    `CarBCDistance = {int distanceValueState, double distanceValue, int distanceUnit}`, and
    `CarConstants.DISTANCEUNIT_KM = 0`.
-   The `lsd.jxe` used here comes from firmware P3241; the test car runs K3346. For every
-   struct in the captures the field count matches the P3241 layout (`test_field_counts_match_firmware`).
+   The `lsd.jxe` used here comes from firmware P3241; the test car runs K3346, whose `lsd.jxe`
+   has the same `org/dsi/**` and Car application classes (fields, constants, listener methods).
+   For every struct in the captures the field count matches the P3241 layout (`test_field_counts_match_firmware`).
    If a firmware update changes a layout, that test fails.
 2. **Values and their changes** in the captures from the test car, at standstill and while
    driving (odometer, trip arithmetic, ignition off and on, selector, gears, tyres).
@@ -96,17 +97,22 @@ Every feature has a `CarViewOption {state, reason}` (verified, `CarConstants`):
   `5` bus not active, `6` system off, ... (39 values).
 
 State 0 means the car does not have the feature or does not offer it to the MMI.
-Relevant findings, from capture1 with ignition on:
+Relevant findings, the same in capture1 (ignition on, engine off) and capture2 (engine running):
 - `BCViewOptions` (77 fields): exist = currentRange1, totalDistance, short-term and long-term
   general + average consumption 1, lifeTips, tankLevel1, menu resets, speedWarning,
   factory reset. **Not existing**: currentConsumption, cycle ("since refuelling"), outside
-  temperature, oil temperature, coolant temperature, refuel volume, indications.
-- `DoorLockingViewOptions`: **lockStatus, windowStatus, theftWarning = NOT_EXISTING**. Doors,
-  locks and windows are not reported to the MMI on this car. Only lock *settings* exist.
-- `RDKViewOptions` (tyres): tireDisplay, actualState, actualPressure, actualTemperature
-  exist; `RDKConfiguration.systemType = 1` = DIRECT (sensor-based) per the enum.
-- Aircon row/zone view options: all temperature, fan and seat items NOT_EXISTING, system
-  on/off NOT_ACCESSIBLE (reason 6, system off). Engine off, so this may differ while driving.
+  temperature, oil temperature, coolant temperature, refuel volume, indications, vehicle
+  state list, total range, max values. `BCConfiguration.fisAdditionalConfiguration` has
+  `oilTemp`, `coolantTemp` and `refuelVolume` = 0.
+- `DoorLockingViewOptions`: **message, lockStatus, windowStatus, theftWarning = NOT_EXISTING**.
+  Doors, locks and windows are not reported to the MMI on this car. Only lock *settings* exist.
+- `RDKViewOptions` (tyres): tireDisplay, pressureChanged, actualState, actualPressure,
+  actualTemperature exist; residualBatteryLifetime and requiredPressure do not.
+  `RDKConfiguration.systemType = 1` = DIRECT (sensor-based) per the enum.
+- `AirconMasterViewOptions`: only factory reset, automatic air recirculation, heater and the
+  blower compensation for voice/phone exist; **airconAC = NOT_EXISTING**. Row 1: only system
+  on/off (NOT_ACCESSIBLE, reason 6, with the system off). Every zone view option (temperature,
+  blower, distribution, seat heating) is NOT_EXISTING.
 
 ## Field meanings
 
@@ -125,7 +131,7 @@ Index = 0-based position in the struct (= map field path).
 | `updateBCLongTermGeneral` | `BCLongTermGeneralData`, same layout | "Long-term" memory: 1497.3 km, 38 km/h, 2348 min. 1497.3 / 39.1 h = 38.3. **verified** |
 | `updateBCShortTermAverageConsumption1` / `LongTerm...1` | `CarBCConsumption {0 state, 1 value(float), 2 unit}` | 15.2 / 13.4 with **unit 1 = KMPL (km/l)** (`CONSUMPTIONUNIT_LP100KM=0, KMPL=1, ...`). Equals 6.6 / 7.5 l/100 km. **verified** (unit follows the MMI display setting) |
 | `...AverageConsumption2` | same | Secondary engine: state 0, value 6554 = junk |
-| `updateBCCurrentConsumption1/2`, `updateBCCycleAverageConsumption1/2`, `updateBCOutsideTemperature`, `updateBCOilTemperatureValue`, `updateBCRefuelVolume1/2`, `updateBCComfortPowerConsumption` | `$` + `int:2` | Subscribed but not available; view options say NOT_EXISTING. Temperatures use `CarBCTemperature {state, float value, unit}`; refuel volume `BCRefuelVolume {state, int value, unit}`. **unknown** whether they ever fill |
+| `updateBCCurrentConsumption1/2`, `updateBCCycleAverageConsumption1/2`, `updateBCOutsideTemperature`, `updateBCOilTemperatureValue`, `updateBCRefuelVolume1/2`, `updateBCComfortPowerConsumption` | `$` + `int:2` | Subscribed but not available on this car: view options NOT_EXISTING, with the engine running too. Temperatures use `CarBCTemperature {state, float value, unit}`; refuel volume `BCRefuelVolume {state, int value, unit}`. `updateBCCoolantTemperature` is not subscribed at all. **verified** |
 | `updateSIAOilInspection` | `{0 distanceStatus, 1 distance, 2 distanceUnit, 3 timeStatus, 4 time}` | **Oil change** service: `3:800:0:3:26` = overdue by 800 km and by 26 days. Status enum **verified** (`SIADISTANCESTATUS_/SIATIMESTATUS_`: 0 undefined, 1 not calculated, 2 SERVICE_IN = due in, 3 SERVICE_AGO = overdue). km **verified**; days **likely** (no unit field; VAG SIA counts days). Oil change vs inspection naming is **likely**. |
 | `updateSIAServiceData` | same | **Inspection**: `2:11200:0:3:26` = due in 11200 km, but overdue by 26 days. **likely**; to be confirmed against MMI > Car > Service intervals (open question 7). |
 | `updateBCViewOptions` | 76 × CarViewOption + `BCConfiguration` | Feature availability. `BCConfiguration.primaryEngineType = 6` = PETROL_DIESEL (diesel), verified. Index 4 (totalDistance) follows the ignition (see [Power state](#power-state-car-switched-off)). |
@@ -138,7 +144,7 @@ Index = 0-based position in the struct (= map field path).
 | Method | Fields | Meaning, confidence |
 |---|---|---|
 | `updateKeyData` | `KeyData {0 targetValue, 1 actualValue, 2 activeKey}` | `3:3:1` with ignition on, `3:3:0` at the same ms as ignition off. activeKey = recognised key, **likely** the key number (personalisation), 0 = none. target/actual = 3: **unknown** (perhaps `SERVICEKEYID_SK2 = 3`). |
-| `updateOilLevelData` | `OilLevelData {0 level, 1 refillVolume{value, unit}, 2 warnings, 3 oilsystem(bool), 4 bargraph(bool)}` | warnings 4 = `OILLEVELWARNINGS_OILOK` **verified** (enum: 0 min, 1 underfill, 2 overfill, 3 sensor error, 4 ok, 5 check oil, 6 tilt, 7 not under hot running conditions, 8 running engine, 9 not defined, 10 not available, 11 system error). level 8 and refill 8 (unit 2): **unknown** scale (bargraph segments? refill in 0.1 l?). |
+| `updateOilLevelData` | `OilLevelData {0 level, 1 refillVolume{value, unit}, 2 warnings, 3 oilsystem(bool), 4 bargraph(bool)}` | warnings 4 = `OILLEVELWARNINGS_OILOK` **verified** (enum: 0 min, 1 underfill, 2 overfill, 3 sensor error, 4 ok, 5 check oil, 6 tilt, 7 not under hot running conditions, 8 running engine, 9 not defined, 10 not available, 11 system error). refill `8:2` = **1.0 l**: the HMI's refill table (`AbstractOilLevelComponent.oilRefill`) runs from 0 l to 3.875 l in 0.125 l steps indexed by `value`, and unit 2 = `VOLUMEUNIT_LITER` (constant **verified**, scale **likely**). level 8: the HMI turns it into bar graph segments, scale **unknown**. |
 | `updateDynamicVehicleInfoMidFrequent` | 22 fields, see below | Arrives on an HMI listener (handle 1 or 3 in the captures) that is already subscribed before the captures start. |
 | `updateVINData` | String (base64) | VIN. **Never publish.** |
 | `updateKeyViewOption`, `updateOilLevelViewOption`, `updateVINViewOption` | CarViewOption | After ignition off: (1,1) error once the bus sleeps, briefly (2,0) again at 221 s (car woke, e.g. a door), then (1,1). Not a clean ignition signal. |
@@ -160,22 +166,28 @@ Observed:
 - field 2 blinkingState: toggles 0 ↔ 2 every 400 ms with the indicator on (drive1). **verified**;
 - field 3 currentGear: 1 → 2 → 4 → 3 ... while driving, 0 at a stop or in neutral (drive1/3).
   **verified**;
-- field 16 batteryVoltage: 0.0 in every capture (**unknown**);
+- field 16 batteryVoltage: 0.0 in every update of every capture, while driving too; its view
+  option (`DynamicVehicleInfoMidFrequentViewOptions` index 15) is never subscribed, so whether
+  the car offers it is **unknown**;
 - fields 17..21 (lights) and 8 (ACC): always 0, also with low beam, high beam and fog lights on
   (capture3_lights, owner confirmed). Not the light or ACC states on this car; the map leaves
   them disabled.
 
 Also in the interface but never subscribed in the captures (the daemon only sees what some HMI
-client subscribes to): `DynamicVehicleInfoHighFrequent` (engineSpeed, vehicleSpeed, accelerations,
-torque, boost, accelerator position), `DynamicVehicleInfoSCR` (**AdBlue**: `0 range, 1 rangeUnit,
-2 level(byte), 3 refillLevelMin(float), 4 refillLevelMax(float), 5 tankVolume(float), 6 volumeUnit, 7 status`
-with `SCRSTATE_*` 0 init, 1 normal, 2-3 and 7 warnings, 4 system error, 5 tilt, 6 frozen), `SemiStaticVehicleData`.
+component subscribes to, and the components that would are not coded on this car; see
+[`docs/research/dsi_fields.md`](../../docs/research/dsi_fields.md#who-subscribes-what)):
+`DynamicVehicleInfoHighFrequent` (engineSpeed, vehicleSpeed, accelerations, torque, boost,
+accelerator position; Sport component, coding channel 52), `SemiStaticVehicleData`, and
+`DynamicVehicleInfoSCR` = attribute 18, `updateDynamicVehicleInfoSCR` (**AdBlue**: `0 range,
+1 rangeUnit, 2 level(byte), 3 refillLevelMin(float), 4 refillLevelMax(float), 5 tankVolume(float),
+6 volumeUnit, 7 status` with `SCRSTATE_*` 0 init, 1 normal, 2-3 and 7 warnings, 4 system error,
+5 tilt, 6 frozen; AdBlue component, coding channel 53).
 
 ### DSICarComfortListener
 
 | Method | Meaning, confidence |
 |---|---|
-| `updateRDKTireDisplay` | `RDKTireDisplayData {0 wheelStates{FL, FR, RL, RR, spare, collectedState}, 1 wheelPressures{unit, FL, FR, RL, RR, spare}, 2 requiredWheelPressures, 3 wheelTemperatures{unit, FL..spare}}`. Only sent while the MMI tyre-pressure menu is open. Parked (capture1): states 1 = NOT_DISPLAYED, spare 5 = UNKNOWN (enum verified, 25 values), pressures 32768 (0x8000) and temperatures -60 = "no value" sentinels. Menu open while driving (drive1): states `0:0:0:0:5:0` (0 = ok), pressures `0:28:28:26:26:32768` = unit 0 (BAR per `PRESSUREUNIT_*`) in **0.1 bar** (2.8 / 2.8 / 2.6 / 2.6 bar), temperatures `0:16:15:14:14:-60` °C; wheel order FL, FR, RL, RR per the owner. **verified** |
+| `updateRDKTireDisplay` | `RDKTireDisplayData {0 wheelStates{FL, FR, RL, RR, spare, collectedState}, 1 wheelPressures{unit, FL, FR, RL, RR, spare}, 2 requiredWheelPressures, 3 wheelTemperatures{unit, FL..spare}}`. Subscribed by the HMI at start-up (the tyre component does not follow the screens); in drive1 the values arrived when the owner opened the tyre-pressure menu, with no new subscription. Parked (capture1): states 1 = NOT_DISPLAYED, spare 5 = UNKNOWN (enum verified, 25 values), pressures 32768 (0x8000) and temperatures -60 = "no value" sentinels. Menu open while driving (drive1): states `0:0:0:0:5:0` (0 = ok), pressures `0:28:28:26:26:32768` = unit 0 (BAR per `PRESSUREUNIT_*`) in **0.1 bar** (2.8 / 2.8 / 2.6 / 2.6 bar), temperatures `0:16:15:14:14:-60` °C; wheel order FL, FR, RL, RR per the owner. **verified** |
 | `updateRDKSpeedLimit`, `updateRDKPressureLevel`, `updateRDKDifferentialPressure`, `updateRDKTireSetup*` | Invalid / settings |
 | `updateDoorLocking*` (MirrorProtection, ClBootLock, ComfortOpenSettings, UnlockingMode 3 = ALLDOORS, Confirmation, AutoLock, RearBlind) | Comfort **settings**, not states. verified names |
 | `updateWiperServicePosition`, `updateWiperRainSensorOnOff`, `updateRGSPreSense*` (warning 3 = LATE), `updateRGSBeltPretensionDataFront`, `updateEasyEntrySteeringColumn` | Settings |
@@ -189,8 +201,10 @@ values seen across the captures (**verified**).
 (blower lowered for voice and phone, settings). Everything else (AC, MaxAC, EcoAC, TempZone1-4
 `AirconTemp {tempValue, tempUnit}`, AirVolumeZone `{airVolume, airVolumeRegulated, airVolumeAuto}`,
 AirDistribution, FootwellTemp, seat heater/ventilation distribution, ClimateStyle, Ionisator,
-Solar, Synchronisation, SteeringWheelHeater) is `int:2` with the engine off; the set temperatures
-are only reported while the MMI climate screen is open. `AirconMasterConfiguration`: 3 zones.
+Solar, Synchronisation, SteeringWheelHeater) is `int:2`, with the engine running too: the view
+options of the A/C flag and of every zone item (set temperature, blower, distribution, seat
+heating) are NOT_EXISTING, and no capture has a valid `updateAirconTempZone`.
+`AirconMasterConfiguration`: 3 zones.
 
 ### DSICarDrivingCharacteristicsListener (Audi drive select = "Charisma")
 
@@ -208,8 +222,8 @@ are only reported while the MMI climate screen is open. `AirconMasterConfigurati
 - Driver assistance: `updateHCAInterventionStyle` 1 = TORQUEVIBRATION, `updateMKESystemOnOff`: settings.
 - Parking: `updatePDCDistanceValuesFront/Rear {left, leftMiddle, rightMiddle, right}` and
   `Left/Right {front, frontMiddle, rearMiddle, rear}`: `$` with PDC off. Scale **unknown**.
-- `DSICarSeat`, `DSICarAuxHeaterCooler`: nothing in capture1 or the long capture (no subscription;
-  probably no aux heater).
+- `DSICarSeat`, `DSICarAuxHeaterCooler`: never subscribed in any capture. The parking heater
+  component needs MMI coding channel 9; probably no parking heater on this car.
 
 ### DSIPowerManagementListener, DSIGeneralVehicleStatesListener
 
@@ -220,7 +234,9 @@ Traced with `DSIPowerManagement=full` and `DSIGeneralVehicleStates=full`. Detail
   on `1:1:0:0` (capture6). Terminal 15 is the ignition (below). **verified**
 - `updatePowerManagementState(int, int, int)`: `POWERSTATE_*`; `2|7|1` at ignition off, `1|7|1` on.
   **verified**
-- `updateBEMState(int)`: battery energy management level (`BEMSTATE_*`). **likely**
+- `updateBEMState(int)`: battery energy management level, `BEMSTATE_*` (0..4 = `BEMSTATE_0..4`,
+  5 = `BEMSTATE_7`, 6 = `BEMSTATE_21`, **verified** constants). One engine-off capture showed
+  `int:6`. Meaning of each level **likely** (stages of the energy management's shutdown).
 - `updateDisplayDayNightDesign(boolean)`: MMI night design; toggles with the light switch
   (capture5/6). The only light-state signal on this car, an approximation of "lights on".
   **verified**
@@ -324,7 +340,7 @@ The complete list (every id, unit, kind, confidence and note) is
 | `ignition` (binary, power) | ClampSignal[1] (clamp15) | OFF, ON (capture6) | verified |
 | `clamp_s` (binary) | ClampSignal[0] (clampS) | OFF, ON (capture6) | likely |
 | `mmi_power_state` | PowerManagementState | standby, on | verified |
-| `battery_energy_state` | BEMState | raw level | likely |
+| `battery_energy_state` | BEMState | bem_21 | likely |
 | `ignition_reason` | BCViewOptions[4].reason | normal / kl15_off | verified |
 | `active_key` | KeyData.activeKey | 1, 0 | likely |
 | `odometer` | BCTotalDistance | 170295 km | verified |
@@ -337,6 +353,7 @@ The complete list (every id, unit, kind, confidence and note) is
 | `inspection_due_km` / `_days` | SIAServiceData | 11200 km / -26 d | as above |
 | `oil_level_status` | OilLevelData.warnings | ok | verified |
 | `oil_level` | OilLevelData.level | 8 (raw) | unknown scale |
+| `oil_refill_volume` | OilLevelData.refillVolume (× 0.125 l, unit 2 = litre) | 1 L | likely |
 | `gearbox_oil_temperature` | MidFrequent[1] | 43 °C | likely |
 | `gear_selector` | MidFrequent[9] | P / N | verified |
 | `brake_pressed` (binary) | MidFrequent[7] | ON while shifting | verified |
@@ -346,17 +363,20 @@ The complete list (every id, unit, kind, confidence and note) is
 | `speed_above_threshold` (binary) | CarVelocityThreshold | ON (drive1) | verified |
 | `dimmed_headlight`, `reverse_gear`, `standstill`, `parking_brake`, `fuel_warning`, `fuel_level_state`, `fuel_warning_secondary` | DSIGeneralVehicleStates | never seen | unknown |
 | `climate_on` | AirconSystemOnOffRow1 | OFF / ON | verified |
-| `climate_ac` | AirconAC | unavailable (engine off) | unknown |
 | `drive_select` | CharismaActiveProfile | auto | likely |
 | `tyre_state` | RDKTireDisplay.wheelStates.collectedState | not_displayed | likely |
 | `tyre_pressure_fl/fr/rl/rr` | RDKTireDisplay.wheelPressures (0.1 bar, 32768 = n/a) | 2.8 / 2.8 / 2.6 / 2.6 bar (drive1) | verified |
 | `tyre_temp_fl/fr/rl/rr` | RDKTireDisplay.wheelTemperatures (-60 = n/a) | 16 / 15 / 14 / 14 °C (drive1) | verified |
 | `tyre_state_fl/fr/rl/rr` | RDKTireDisplay.wheelStates | ok (drive1) | likely |
 
+Not available on this car (commented out in the map, view option NOT_EXISTING with the engine
+running too): outside temperature, engine oil temperature, current consumption, refuel volume,
+A/C flag (`climate_ac`), climate set temperature.
+
 Disabled candidates (commented out in the map): low beam, high beam, front and rear fog lights,
-daytime running lights and ACC (the MidFrequent fields stay 0), battery voltage, outside
-temperature, engine oil temperature, current consumption, refuel volume, AdBlue range, climate set
-temperature, PDC distance. Enable one only after a capture shows real values.
+daytime running lights and ACC (the MidFrequent fields stay 0), battery voltage (always 0.0),
+AdBlue range (not subscribed by the stock HMI), PDC distance. Enable one only after a capture
+shows real values.
 
 Left out on purpose: lock, wiper, light and assistance *settings* (they change only in the
 menu), PDC distances (very chatty, and PDC is only active while parking), the VIN.
@@ -367,29 +387,30 @@ Check against the captures: `python -I dsi_sensors.py ../../daemon/conf/ha_senso
 ## Open questions
 
 The best evidence is a capture from HMI start, through a drive of 10+ minutes with a stop, to
-ignition off. During the drive: open MMI > Car > Vehicle status / Service & checks / Tyre pressure,
-and the trip computer pages, so the HMI subscribes more attributes.
+ignition off. Opening MMI screens adds no subscription (the HMI subscribes its car data at
+start-up), but it lets you compare the values on screen with the stream.
 
 1. **View options**: do they report reason 4 (engine) with the ignition on and the engine off?
-2. **Temperatures**: does `updateBCOutsideTemperature` / `updateBCOilTemperatureValue` ever turn
-   valid (view options say NOT_EXISTING)? Is gearbox oil temp °C? Is coolant available anywhere?
-3. **Consumption**: `updateBCCurrentConsumption1` while driving? Does the trip `timeValue` stop
-   counting with ignition off? When does "short term" reset (Audi: after 2 h off)?
+2. **Temperatures**: is gearbox oil temp °C? (Outside, engine oil and coolant temperature are
+   NOT_EXISTING on this car, with the engine running too.)
+3. **Trip computer**: does the trip `timeValue` stop counting with ignition off? When does
+   "short term" reset (Audi: after 2 h off)?
 4. **Update rate** of `DynamicVehicleInfoMidFrequent` while driving (the daemon pushes `@slow`
-   fields with the regular interval), and whether batteryVoltage ever leaves 0.0.
-5. **AdBlue (SCR)**, **engine speed / vehicle speed (HighFrequent)**: are they ever subscribed by
-   the HMI (e.g. in the Car menu or the sport/Charisma pages)? If never, the daemon cannot see them
-   through the tracer.
-6. **Doors, locks, windows**: NOT_EXISTING in the view options. Confirm in a capture where a door
-   is opened with ignition on; if nothing appears, they are not available over DSI on this car.
+   fields with the regular interval). batteryVoltage stays 0.0 while driving; its view option
+   (attribute 13) is never subscribed.
+5. **AdBlue (SCR)**, **engine speed / vehicle speed (HighFrequent)**: the stock HMI subscribes
+   them only when MMI coding channels 53 (AdBlue) and 52 (Sport) are set. Does the car deliver
+   them?
+6. **Doors, locks, windows**: NOT_EXISTING in the view options. A capture where a door is opened
+   with the ignition on would close the question for DSI on this car.
 7. **Service intervals**: compare oil change "-800 km / -26 days" and inspection "11200 km / -26 days"
    with the MMI service screen; confirm days, and which struct is oil vs inspection.
-8. **Oil level**: meaning of `level 8` and `refillVolume 8 / unit 2` (compare with the MMI oil level bar).
+8. **Oil level**: meaning of `level 8` (MMI oil level bar), and the refill reading `8 × 0.125 l =
+   1.0 l` against the MMI oil level screen.
 9. **KeyData** targetValue/actualValue (3/3): test with a second key.
-10. **Climate**: `AirconTemp` scale (°C × 2? × 10?) and whether zone temperatures become available
-    with the engine running; meaning of `updateAirconHeater`.
-11. **Firmware**: re-dump `lsd.jxe` from K3346 with `j9_romdump.py`. The P3241 layouts match every
-    struct seen, but untested classes could differ.
+10. **Climate**: meaning of `updateAirconHeater`.
+11. **Firmware**: the K3346 `lsd.jxe` has the same `org/dsi/**` and Car application classes as
+    P3241 (fields, constants and listener methods); untested classes could still differ.
 
 ## Appendix: every `update*` method seen
 

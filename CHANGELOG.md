@@ -4,6 +4,34 @@ All notable changes to this repository. Versions: the repository/release version
 versions of its three parts: the daemon `hamib`, the Home Assistant integration `ha_mmi`
 (`manifest.json`) and the SD installer.
 
+## Unreleased
+
+Sensor map and documentation only, from an offline study of the K3346 HMI image and the saved
+captures. `hamib` and the integration are unchanged (no version bump); the new map reaches the
+car with the next SD installer run.
+
+- **Map** (`daemon/conf/ha_sensors.map`):
+  - New `oil_refill_volume` (L): `OilLevelData.refillVolume` × 0.125 l, the HMI's refill table
+    (0 to 3.875 l in 0.125 l steps), guarded on unit 2 = litre. The captures give 8 → 1.0 l.
+  - `battery_energy_state` is an enum with every firmware value: `bem_0` .. `bem_4`, `bem_7`
+    (5), `bem_21` (6); it was a raw number. One engine-off capture shows `bem_21`.
+  - `climate_ac` (A/C flag) is disabled: `AirconMasterViewOptions.airconAC` is NOT_EXISTING in
+    every capture, with the engine running too. An existing `climate_ac` entity in Home
+    Assistant gets no more values and can be deleted.
+  - New map section "not available on this car" for the commented-out lines whose view option
+    is NOT_EXISTING: `outside_temperature`, `oil_temperature`, `current_consumption`,
+    `refuel_volume`, `climate_ac`, `climate_temp_left`. The remaining candidates are the
+    MidFrequent light/ACC flags, `battery_voltage` (0.0 in every capture), `adblue_range` and
+    the PDC distance.
+- **Docs**: the HMI's car components subscribe their data when they start (gated by the MMI
+  coding: Car Function Adaptations channels 9 parking heater, 36 efficiency program, 52 Sport,
+  53 AdBlue), not when a screen opens. Tyre data is subscribed at HMI start. Outside, oil and
+  coolant temperature, current consumption, doors/locks/windows, interior temperature, seat
+  heating and the climate set temperatures are not provided to the MMI on the test car. AdBlue
+  exists as `DSICarVehicleStates` attribute 18 (`updateDynamicVehicleInfoSCR`) but the stock HMI
+  does not subscribe it there. `docs/SENSORS.md` lists the not-available lines apart from the
+  candidates.
+
 ## v0.3.3 (2026-12-21): first release
 
 Release assets: `hamib` (daemon, dynamically linked against the head unit's `libc.so.3` and

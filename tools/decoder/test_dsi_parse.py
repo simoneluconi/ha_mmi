@@ -337,10 +337,12 @@ class TestSensorMap(unittest.TestCase):
             "oil_change_due_km": "-800", "oil_change_due_days": "-26",
             "inspection_due_km": "11200", "inspection_due_days": "-26",
             "oil_level_status": "ok", "active_key": "1", "drive_select": "auto",
-            "gear_selector": "P", "climate_on": "OFF", "climate_ac": "unavailable",
+            "gear_selector": "P", "climate_on": "OFF", "oil_refill_volume": "1",
         }
         for k, v in expect.items():
             self.assertEqual(st.get(k), v, k)
+        # view option NOT_EXISTING on the test car: commented out in the map
+        self.assertNotIn("climate_ac", st)
 
     @unittest.skipUnless(HAVE_CAPS, "captures not present")
     def test_long_capture_ignition_off(self):

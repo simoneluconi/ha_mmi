@@ -142,13 +142,16 @@ offers is in [dsi_fields.md](dsi_fields.md).
 The tracer shows only calls that actually happen between the HMI and the services. It does not
 subscribe to anything by itself. Consequences, all **verified on car**:
 
-- An attribute appears only if some HMI component subscribed to it. Most car data is subscribed at
-  HMI start and stays subscribed. Other data only flows while a screen needs it: for example the
-  climate set temperatures are reported only while the MMI climate screen is open, and the tyre
-  pressures only while the tyre-pressure menu is open.
-- Some interfaces carry data that the HMI on this car never subscribes to
-  (`DynamicVehicleInfoHighFrequent` with engine speed and vehicle speed, `DynamicVehicleInfoSCR`
-  with AdBlue). A tracer-based reader cannot see them.
+- An attribute appears only if some HMI component subscribed to it. The car components subscribe
+  when they start, in the HMI start-up burst, and stay subscribed while the HMI runs; opening a
+  screen adds no subscription. Which components exist depends on the MMI coding (Car Function
+  Adaptations): see [dsi_fields.md](dsi_fields.md#who-subscribes-what).
+- Some interfaces carry data that the HMI on this car never subscribes to, because the component
+  that would is not coded (`DynamicVehicleInfoHighFrequent` with engine speed and vehicle speed,
+  `DynamicVehicleInfoSCR` with AdBlue). A tracer-based reader cannot see them.
+- A subscribed value can still be unavailable: the view options say which features the car offers
+  to the MMI at all (outside, oil and coolant temperature, current consumption, doors, locks and
+  windows are NOT_EXISTING on the test car).
 - The tracer does not replay state to a client that connects late. A client that connects after
   the HMI's initial burst sees only changes. `hamib` therefore starts early and reports
   "unknown" (not "off") for values it has not seen yet.

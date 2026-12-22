@@ -274,7 +274,8 @@ static void test_captures(const char *dir)
     CHECK_STR(val(&g_car, "inspection_due_km"), "11200");
     CHECK_STR(val(&g_car, "gear_selector"), "P");
     CHECK_STR(val(&g_car, "ignition"), "(none)");
-    CHECK_STR(val(&g_car, "climate_ac"), "null");
+    CHECK_STR(val(&g_car, "oil_refill_volume"), "1"); /* refillVolume 8 x 0.125 l */
+    CHECK_STR(val(&g_car, "climate_ac"), "(no such sensor)"); /* NOT_EXISTING: disabled */
     CHECK(g_car.lines_bad <= 1); /* the banner */
 
     car_init(&g_car, &g_map);

@@ -170,7 +170,8 @@ what the default map does, by topic:
 
 - **power**: `ignition` (clamp15) and `clamp_s` from ClampSignal, `mmi_power_state`
   (updatePowerManagementState, POWERSTATE_* enum), `battery_energy_state` (updateBEMState,
-  the battery energy management level behind the "battery low, system off" popup) and
+  the battery energy management level behind the "battery low, system off" popup, enum
+  `bem_0`..`bem_4`, `bem_7`, `bem_21`) and
   `ignition_reason` (BCViewOptions field 4 reason). The BCViewOptions ignition heuristic is in
   the map as a comment only;
 - **lights**: `lights_on` = MMI night design (DSIGeneralVehicleStates
@@ -186,8 +187,11 @@ what the default map does, by topic:
   firmware enum); `turn_signal` = field 2 (blinkingState, 0 off, 1 left, 2 right, 3 hazard) with
   `hold:1500`; `current_gear` = field 3 (engaged gear, 0 at a stop / neutral);
   `gearbox_oil_temperature` = field 1 with `int|na_le:-50` (reads -58 for a moment after start);
-- **tyres** from updateRDKTireDisplay (only sent while the tyre menu is open, so the values keep
-  the last reading): `tyre_pressure_fl/fr/rl/rr` (bar, 0.1 bar units, 32768 = n/a, guarded on
+- **engine oil** from updateOilLevelData: `oil_level_status` (warnings enum), `oil_level` (raw
+  bar graph value) and `oil_refill_volume` (refillVolume × 0.125 l, the HMI's refill table,
+  guarded on unit 2 = litre);
+- **tyres** from updateRDKTireDisplay (subscribed at HMI start; on the test car the values
+  arrived with the tyre menu open, so they keep the last reading): `tyre_pressure_fl/fr/rl/rr` (bar, 0.1 bar units, 32768 = n/a, guarded on
   unit 0 = bar), `tyre_temp_fl/fr/rl/rr` (°C, ≤ -50 = n/a), `tyre_state_fl/fr/rl/rr`
   (RDKWHEELSTATE enum) and the summary `tyre_state`;
 - **`@slow`** on `odometer`, `range`, `trip_short_distance`, `trip_short_avg_speed`,
@@ -199,7 +203,12 @@ what the default map does, by topic:
 - **disabled** (commented out): `low_beam`, `high_beam`, `fog_light_front`, `fog_light_rear`,
   `daytime_running_lights`, `acc_active` (all from `DynamicVehicleInfoMidFrequent`): with low
   beam, high beam and fog lights on (capture3/5, owner confirmed) those fields stay 0. Better
-  no sensor than a wrong "off".
+  no sensor than a wrong "off". `battery_voltage` (MidFrequent field 16) is 0.0 in every
+  capture;
+- **not available on this car** (commented out, view option NOT_EXISTING even with the engine
+  running): `outside_temperature`, `oil_temperature`, `current_consumption`, `refuel_volume`,
+  `climate_ac` (A/C flag), `climate_temp_left` (set temperature). AdBlue (`adblue_range`) is
+  not subscribed by the stock HMI on this car (MMI coding channel 53).
 
 The reference decoder `tools/decoder/dsi_sensors.py` accepts the hamib extensions (`@slow`,
 `na_le`, `na_ge`, `b64`, `hold`); `@slow` and `hold` are push-timing rules of the daemon, which

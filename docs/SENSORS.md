@@ -14,15 +14,17 @@ Confidence:
 - **unknown**: subscribed by the HMI, but never seen with a value on the test car.
 
 Values are only as fresh as the DSITracer stream: the HMI only receives (and the tracer only
-shows) what some HMI screen subscribes to. `@slow` sensors change often while driving; their
-changes go out with the regular push (every 30 s) instead of at once.
+shows) what some HMI component subscribes to. The car components subscribe when they start
+with the HMI, if the MMI coding enables them; opening a screen adds no subscription. `@slow`
+sensors change often while driving; their changes go out with the regular push (every 30 s)
+instead of at once.
 
 | id | name | unit | kind | confidence | source (interface.method [field]) | notes |
 |---|---|---|---|---|---|---|
 | `ignition` | Ignition |  | binary_sensor | verified | `DSIPowerManagement.updateClampSignal` [1] | Terminal 15 from ClampSignal (off 0:0:0:0, on 1:1:0:0). The daemon's power trigger. Shown as the built-in `binary_sensor.<car>_ignition`, no entity of its own. |
 | `clamp_s` | Key inserted (terminal S) |  | binary_sensor | likely | `DSIPowerManagement.updateClampSignal` [0] | Terminal S (key present / comfort access), first ClampSignal field. |
 | `mmi_power_state` | MMI power state |  | sensor | verified | `DSIPowerManagement.updatePowerManagementState` [-] | POWERSTATE_*: `on` with the ignition, `standby` after ignition off. |
-| `battery_energy_state` | Battery energy management level |  | sensor | likely | `DSIPowerManagement.updateBEMState` [-] | Battery energy management level (BEMSTATE). Rises before the "battery low, system off" popup. Raw number. |
+| `battery_energy_state` | Battery energy management level |  | sensor | likely | `DSIPowerManagement.updateBEMState` [-] | Battery energy management level, `BEMSTATE_*` enum (`bem_0`..`bem_4`, `bem_7`, `bem_21`). Rises before the "battery low, system off" popup; `bem_21` seen with the engine off. |
 | `ignition_reason` | Ignition state reason |  | sensor | verified | `DSICarKombi.updateBCViewOptions` [4.1] | Why the trip-computer view is unavailable: `kl15_off` = ignition off. |
 | `active_key` | Active key |  | sensor | likely | `DSICarVehicleStates.updateKeyData` [2] | Number of the recognised key (personalisation), 0 = none. |
 | `odometer` | Odometer (@slow) | km | sensor | verified | `DSICarKombi.updateBCTotalDistance` [1] |  |
@@ -42,6 +44,7 @@ changes go out with the regular push (every 30 s) instead of at once.
 | `inspection_due_days` | Inspection due in time | d | sensor | likely | `DSICarKombi.updateSIAServiceData` [4] | As oil change. |
 | `oil_level_status` | Oil level status |  | sensor | verified | `DSICarVehicleStates.updateOilLevelData` [2] | Warning enum from the firmware. |
 | `oil_level` | Oil level (raw bargraph) |  | sensor | unknown | `DSICarVehicleStates.updateOilLevelData` [0] | Raw bargraph value; scale unknown. |
+| `oil_refill_volume` | Oil refill volume | L | sensor | likely | `DSICarVehicleStates.updateOilLevelData` [1.0] | Oil to top up: `refillVolume` × 0.125 L (the HMI's refill table, 0 to 3.875 L), guarded on unit 2 = litre. 1 L in the captures. |
 | `gearbox_oil_temperature` | Gearbox oil temperature (@slow) | °C | sensor | likely | `DSICarVehicleStates.updateDynamicVehicleInfoMidFrequent` [1] | Reads -58 for a moment after start; values <= -50 are dropped. |
 | `gear_selector` | Gear selector |  | sensor | verified | `DSICarVehicleStates.updateDynamicVehicleInfoMidFrequent` [9] | P/R/N/D/S/... from the selector lever. |
 | `brake_pressed` | Brake pressed (@slow) |  | binary_sensor | verified | `DSICarVehicleStates.updateDynamicVehicleInfoMidFrequent` [7] | Sent with the regular pushes only (@slow). |
@@ -57,21 +60,20 @@ changes go out with the regular push (every 30 s) instead of at once.
 | `fuel_level_state` | Fuel level state (raw) |  | sensor | unknown | `DSIGeneralVehicleStates.updateTankInfo` [1] | Raw; subscribed, never seen on the test car. |
 | `fuel_warning_secondary` | Fuel reserve warning (secondary) |  | binary_sensor | unknown | `DSIGeneralVehicleStates.updateTankInfo` [2] | Subscribed, never seen on the test car. |
 | `climate_on` | Climate control |  | binary_sensor | verified | `DSICarAirCondition.updateAirconSystemOnOffRow1` [-] | Climatronic front row on/off. |
-| `climate_ac` | A/C |  | binary_sensor | unknown | `DSICarAirCondition.updateAirconAC` [-] | Never valid on the test car (A/C flag not delivered). |
 | `drive_select` | Audi drive select |  | sensor | likely | `DSICarDrivingCharacteristics.updateCharismaActiveProfile` [-] | Audi drive select profile. |
 | `tyre_state` | Tyre pressure system |  | sensor | likely | `DSICarComfort.updateRDKTireDisplay` [0.5] | Tyre pressure monitoring summary state. |
-| `tyre_pressure_fl` | Tyre pressure front left (@slow) | bar | sensor | verified | `DSICarComfort.updateRDKTireDisplay` [1.1] | Only sent while the MMI tyre-pressure menu is open: keeps the last reading. 0.1 bar units, guarded on unit = bar. |
-| `tyre_pressure_fr` | Tyre pressure front right (@slow) | bar | sensor | verified | `DSICarComfort.updateRDKTireDisplay` [1.2] | Only sent while the MMI tyre-pressure menu is open: keeps the last reading. 0.1 bar units, guarded on unit = bar. |
-| `tyre_pressure_rl` | Tyre pressure rear left (@slow) | bar | sensor | verified | `DSICarComfort.updateRDKTireDisplay` [1.3] | Only sent while the MMI tyre-pressure menu is open: keeps the last reading. 0.1 bar units, guarded on unit = bar. |
-| `tyre_pressure_rr` | Tyre pressure rear right (@slow) | bar | sensor | verified | `DSICarComfort.updateRDKTireDisplay` [1.4] | Only sent while the MMI tyre-pressure menu is open: keeps the last reading. 0.1 bar units, guarded on unit = bar. |
-| `tyre_temp_fl` | Tyre temperature front left (@slow) | °C | sensor | verified | `DSICarComfort.updateRDKTireDisplay` [3.1] | Only sent while the MMI tyre-pressure menu is open: keeps the last reading. |
-| `tyre_temp_fr` | Tyre temperature front right (@slow) | °C | sensor | verified | `DSICarComfort.updateRDKTireDisplay` [3.2] | Only sent while the MMI tyre-pressure menu is open: keeps the last reading. |
-| `tyre_temp_rl` | Tyre temperature rear left (@slow) | °C | sensor | verified | `DSICarComfort.updateRDKTireDisplay` [3.3] | Only sent while the MMI tyre-pressure menu is open: keeps the last reading. |
-| `tyre_temp_rr` | Tyre temperature rear right (@slow) | °C | sensor | verified | `DSICarComfort.updateRDKTireDisplay` [3.4] | Only sent while the MMI tyre-pressure menu is open: keeps the last reading. |
-| `tyre_state_fl` | Tyre state front left (@slow) |  | sensor | likely | `DSICarComfort.updateRDKTireDisplay` [0.0] | Only sent while the MMI tyre-pressure menu is open: keeps the last reading. RDKWHEELSTATE enum. |
-| `tyre_state_fr` | Tyre state front right (@slow) |  | sensor | likely | `DSICarComfort.updateRDKTireDisplay` [0.1] | Only sent while the MMI tyre-pressure menu is open: keeps the last reading. RDKWHEELSTATE enum. |
-| `tyre_state_rl` | Tyre state rear left (@slow) |  | sensor | likely | `DSICarComfort.updateRDKTireDisplay` [0.2] | Only sent while the MMI tyre-pressure menu is open: keeps the last reading. RDKWHEELSTATE enum. |
-| `tyre_state_rr` | Tyre state rear right (@slow) |  | sensor | likely | `DSICarComfort.updateRDKTireDisplay` [0.3] | Only sent while the MMI tyre-pressure menu is open: keeps the last reading. RDKWHEELSTATE enum. |
+| `tyre_pressure_fl` | Tyre pressure front left (@slow) | bar | sensor | verified | `DSICarComfort.updateRDKTireDisplay` [1.1] | Subscribed at HMI start; values seen with the tyre menu open (other times unknown). Keeps the last reading. 0.1 bar units, guarded on unit = bar. |
+| `tyre_pressure_fr` | Tyre pressure front right (@slow) | bar | sensor | verified | `DSICarComfort.updateRDKTireDisplay` [1.2] | Subscribed at HMI start; values seen with the tyre menu open (other times unknown). Keeps the last reading. 0.1 bar units, guarded on unit = bar. |
+| `tyre_pressure_rl` | Tyre pressure rear left (@slow) | bar | sensor | verified | `DSICarComfort.updateRDKTireDisplay` [1.3] | Subscribed at HMI start; values seen with the tyre menu open (other times unknown). Keeps the last reading. 0.1 bar units, guarded on unit = bar. |
+| `tyre_pressure_rr` | Tyre pressure rear right (@slow) | bar | sensor | verified | `DSICarComfort.updateRDKTireDisplay` [1.4] | Subscribed at HMI start; values seen with the tyre menu open (other times unknown). Keeps the last reading. 0.1 bar units, guarded on unit = bar. |
+| `tyre_temp_fl` | Tyre temperature front left (@slow) | °C | sensor | verified | `DSICarComfort.updateRDKTireDisplay` [3.1] | Subscribed at HMI start; values seen with the tyre menu open (other times unknown). Keeps the last reading. |
+| `tyre_temp_fr` | Tyre temperature front right (@slow) | °C | sensor | verified | `DSICarComfort.updateRDKTireDisplay` [3.2] | Subscribed at HMI start; values seen with the tyre menu open (other times unknown). Keeps the last reading. |
+| `tyre_temp_rl` | Tyre temperature rear left (@slow) | °C | sensor | verified | `DSICarComfort.updateRDKTireDisplay` [3.3] | Subscribed at HMI start; values seen with the tyre menu open (other times unknown). Keeps the last reading. |
+| `tyre_temp_rr` | Tyre temperature rear right (@slow) | °C | sensor | verified | `DSICarComfort.updateRDKTireDisplay` [3.4] | Subscribed at HMI start; values seen with the tyre menu open (other times unknown). Keeps the last reading. |
+| `tyre_state_fl` | Tyre state front left (@slow) |  | sensor | likely | `DSICarComfort.updateRDKTireDisplay` [0.0] | Subscribed at HMI start; values seen with the tyre menu open (other times unknown). Keeps the last reading. RDKWHEELSTATE enum. |
+| `tyre_state_fr` | Tyre state front right (@slow) |  | sensor | likely | `DSICarComfort.updateRDKTireDisplay` [0.1] | Subscribed at HMI start; values seen with the tyre menu open (other times unknown). Keeps the last reading. RDKWHEELSTATE enum. |
+| `tyre_state_rl` | Tyre state rear left (@slow) |  | sensor | likely | `DSICarComfort.updateRDKTireDisplay` [0.2] | Subscribed at HMI start; values seen with the tyre menu open (other times unknown). Keeps the last reading. RDKWHEELSTATE enum. |
+| `tyre_state_rr` | Tyre state rear right (@slow) |  | sensor | likely | `DSICarComfort.updateRDKTireDisplay` [0.3] | Subscribed at HMI start; values seen with the tyre menu open (other times unknown). Keeps the last reading. RDKWHEELSTATE enum. |
 
 Plus the entities the integration adds itself: `binary_sensor.<car>_ignition` (from the push's
 `ignition` field, the same signal as the map's `ignition`), `sensor.<car>_last_seen`,
@@ -86,18 +88,30 @@ entity than a wrong "off":
 - **headlight beam states** (low / high / fog / daytime running lights): the fields exist in
   `DynamicVehicleInfoMidFrequent` but stay 0 with the lights on; `lights_on` (night
   design) is the only light signal;
-- **A/C compressor flag** (`climate_ac` stays unknown) and the climate set temperatures (only
-  while the MMI climate screen is open);
-- **doors, locks, windows**: the view options say NOT_EXISTING (only the lock *settings* exist);
-- adaptive cruise control state, outside / engine oil / coolant temperature, current
-  consumption, refuel volume, AdBlue range, engine speed and vehicle speed (never subscribed
-  by the HMI), battery voltage (0.0 at standstill);
-- tyre values only while the tyre menu is open (they keep the last reading otherwise);
+- **not provided to the MMI** (view option NOT_EXISTING, also with the engine running; the
+  cluster keeps them): outside, engine oil and coolant temperature, current consumption,
+  refuel volume, the **A/C compressor flag**, the climate set temperatures, seat heating,
+  interior temperature (no DSI field at all), **doors, locks, windows** (only the lock
+  *settings* exist);
+- **AdBlue** (`DSICarVehicleStates` attribute 18, `updateDynamicVehicleInfoSCR`): exists, but
+  the stock HMI on this car does not subscribe it (its AdBlue component needs MMI coding
+  channel 53); the same holds for engine speed and vehicle speed (`DynamicVehicleInfoHighFrequent`);
+- adaptive cruise control state; battery voltage (0.0 in every capture, availability unverified);
 - **GPS position**: the daemon and the integration support `location`, but no map line feeds it.
 
-## Disabled candidates in the map
+## Disabled lines in the map
 
-Commented out in `daemon/conf/ha_sensors.map`; enable one only after a capture shows real values
+Commented out in `daemon/conf/ha_sensors.map`. Not available on the test car (view option
+NOT_EXISTING), kept as reference for other cars:
+
+- `outside_temperature`: Outside temperature (`updateBCOutsideTemperature`)
+- `oil_temperature`: Engine oil temperature (`updateBCOilTemperatureValue`)
+- `current_consumption`: Current consumption (`updateBCCurrentConsumption1`)
+- `refuel_volume`: Refuel volume (`updateBCRefuelVolume1`)
+- `climate_ac`: A/C (`updateAirconAC`)
+- `climate_temp_left`: Climate set temperature left (`updateAirconTempZone1`)
+
+Candidates: enable one only after a capture shows real values
 (see [DEVELOPMENT.md](DEVELOPMENT.md#adding-a-sensor)):
 
 - `low_beam`: Low beam (`updateDynamicVehicleInfoMidFrequent`)
@@ -107,10 +121,5 @@ Commented out in `daemon/conf/ha_sensors.map`; enable one only after a capture s
 - `daytime_running_lights`: Daytime running lights (`updateDynamicVehicleInfoMidFrequent`)
 - `acc_active`: Adaptive cruise control active (`updateDynamicVehicleInfoMidFrequent`)
 - `battery_voltage`: Battery voltage (`updateDynamicVehicleInfoMidFrequent`)
-- `outside_temperature`: Outside temperature (`updateBCOutsideTemperature`)
-- `oil_temperature`: Engine oil temperature (`updateBCOilTemperatureValue`)
-- `current_consumption`: Current consumption (`updateBCCurrentConsumption1`)
-- `refuel_volume`: Refuel volume (`updateBCRefuelVolume1`)
 - `adblue_range`: AdBlue range (`updateDynamicVehicleInfoSCR`)
-- `climate_temp_left`: Climate set temperature left (`updateAirconTempZone1`)
 - `pdc_rear_left_middle`: Parking sensor rear left-middle (`updatePDCDistanceValuesRear`)
