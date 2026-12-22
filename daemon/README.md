@@ -4,14 +4,17 @@
 Tegra 3 / Cortex-A9). It reads car data from the local DSITracer telnet stream
 (`127.0.0.1:1798`), maps it to sensors with `ha_sensors.map`, and pushes the latest
 values to the custom Home Assistant integration **`ha_mmi`** over HTTPS. Commands from
-HA (messages, the on-demand SSH tunnel, "Reboot MMI") come back in each push response.
+HA (messages, the on-demand SSH tunnel, "Reboot MMI") come back in each push response; while
+the ignition is on, HA asks for that push at once over a small control WebSocket.
 
-- one binary (`out/hamib-dyn`, ~270 KB, only the unit's `libc.so.3` and `libsocket.so.3`;
-  or the static `out/hamib`, ~490 KB, for own use), mbedTLS 3.6.8 LTS vendored and linked in
+- one binary (`out/hamib-dyn`, ~290 KB, only the unit's `libc.so.3` and `libsocket.so.3`;
+  or the static `out/hamib`, ~510 KB, for own use), mbedTLS 3.6.8 LTS vendored and linked in
 - TLS 1.2/1.3 verified against bundled Let's Encrypt roots, hostname checked, **no
   certificate date checks** (the unit's clock reads 1970), optional SPKI pin
 - event-driven pushes (changes go out ~1.5 s after they happen, bursts coalesced) over a
   kept-alive HTTPS connection while the ignition is on
+- control socket while the ignition is on: a "poke" from HA makes it push at once, so queued
+  commands arrive in about 1–2 s (see [Control socket](#control-socket-protocol-v12))
 - own DNS client (the unit's nameserver lives in `confstr(_CS_RESOLVE)`, which a resolver that
   only reads `/etc/resolv.conf` does not see)
 - never keeps the unit awake (see [Power rules](#power-rules))
@@ -19,7 +22,8 @@ HA (messages, the on-demand SSH tunnel, "Reboot MMI") come back in each push res
 - on-demand SSH tunnel over the same HTTPS endpoint (WebSocket)
 - raw recorder mode for test drives
 
-Protocol reference: [`docs/PROTOCOL.md`](../docs/PROTOCOL.md) (v1 push, v1.1 tunnel).
+Protocol reference: [`docs/PROTOCOL.md`](../docs/PROTOCOL.md) (v1 push, v1.1 tunnel, v1.2
+control socket).
 Map grammar reference: [`tools/decoder/README.md`](../tools/decoder/README.md), section "Sensor map".
 Installing on a car: [`docs/INSTALL.md`](../docs/INSTALL.md) (SD card, no Ethernet needed).
 Paths in this file are relative to `daemon/`.
@@ -95,6 +99,9 @@ are git-ignored (`*.conf`).
 | `car_token` | (required) | token from the `ha_mmi` config flow, sent as `Authorization: Bearer` |
 | `car_id` | `a4b9` | `car_id` in every push |
 | `tunnel_path` | push path with `push` → `tunnel` | WebSocket path, `/api/ha_mmi/tunnel` |
+| `control` | 1 | 1 = keep the control socket open while the ignition is on, 0 = never (commands then wait for the next push) |
+| `control_path` | push path with `push` → `control` | control WebSocket path, `/api/ha_mmi/control` |
+| `control_ping_s` | 45 | control socket ping interval, 2..55 (below nginx's 60 s proxy read timeout); no frame from HA for 2 pings + 10 s = dead |
 | `server_ip` | empty | skip DNS, connect to this IPv4 (SNI/Host/verification still use the URL host) |
 | `dns_server` | empty | nameserver override, `ip[:port]` list; empty = `confstr(_CS_RESOLVE)`, then `/etc/resolv.conf`, then `127.0.0.1` |
 | `ca_file` | empty | PEM bundle replacing the built-in roots |
@@ -238,6 +245,10 @@ HMI subscribes avoids the gap altogether.
   - `@slow` sensors (odometer, trip, consumption, temperatures, AdBlue) and the location wait
     for the regular `interval_s` (30 s), or ride along with the next event-driven push;
   - `heartbeat_s` (60 s) without any change, so HA can deliver commands;
+  - a poke on the control socket: at once, at least 0.5 s (not `min_gap_ms`) after the
+    previous push start, after any backoff; pokes that arrive before it starts are one push
+    (see [Control socket](#control-socket-protocol-v12)). The interval and the heartbeat are
+    the same with and without the control socket;
   - `startup`: first push after the daemon starts (after `first_push_delay_s`), with `schema`
     and the full sensor set; `ignition_on`: first push after the ignition comes back;
     `ignition_off`: full sensor set, see power rules.
@@ -263,8 +274,10 @@ HMI subscribes avoids the gap altogether.
   `results.ok=false, msg="unsupported"`. Every command id is acked once; re-delivered ids are
   ignored. Acks/results **never trigger a push by themselves**: they ride on the next event,
   interval (30 s) or heartbeat push, so HA re-issuing a refused `tunnel_open` causes no push
-  loop. Only a real tunnel state change (tunnel opened, or closed by `tunnel_close`) and a
-  `reboot_mmi` result push promptly (HA never re-issues a `reboot_mmi` after its ack).
+  loop. Only a real tunnel state change (tunnel opened, or closed by `tunnel_close`), a
+  `reboot_mmi` result (HA never re-issues a `reboot_mmi` after its ack) and the first results
+  after a poke push that brought new commands push promptly (one push, ~2 s later; it does not
+  repeat).
 - **Location**: see [Location](#location). **AdBlue**: see [AdBlue](#adblue-extra-file).
 - **Offline**: values stay in RAM until a push is accepted (a value that changes during a push
   stays pending). Network errors back off 15 s → 300 s while the ignition is on. HTTP 401/403
@@ -380,7 +393,8 @@ The hard requirement: **the daemon must never keep the head unit awake.**
   never talks to any power API. It is a plain process; when QNX shuts down it is killed. The
   only exception is `reboot_mmi` (see [Reboot MMI](#reboot-mmi-reboot_mmi)): a reboot that Home
   Assistant asks for while the ignition is on.
-- Ignition off (trigger sensor goes off): the tunnel is closed at once, then **one**
+- Ignition off (trigger sensor goes off): the tunnel and the control socket are closed at
+  once, then **one**
   `ignition_off` push with the full sensor set is sent within `final_timeout_s` (≤ 10 s, hard
   cap). A push already running when the ignition goes off has its deadline pulled in to the
   same window. There are no retries.
@@ -397,7 +411,8 @@ The hard requirement: **the daemon must never keep the head unit awake.**
 - If the ignition was never on in this boot and no push ever succeeded, a switch-off sends no
   final push at all: nothing changed since the last one.
 - After that the daemon is **parked**: no network activity at all (no pushes, heartbeats,
-  DNS, tunnel, no kept connection: the ignition-off push closes it) until the ignition is on
+  DNS, tunnel, control socket, no kept connection: the ignition-off push closes it) until the
+  ignition is on
   again. It keeps reading the local stream (no wakeups
   of its own: it sleeps in `poll`) so values changed while parked are sent at the next
   ignition on.
@@ -436,12 +451,13 @@ last_push_ok=<uptime s of the last accepted push, 0 = never>
 last_error=<text>
 pending_cmds=<command results waiting for the next push>
 ignition=0|1
-version=0.3.6
+version=0.3.7
 enabled=1  send_location=1  show_popups=1  interval_s=30  tunnel_allowed=1
 parked=0|1  dsi_connected=0|1  boot=<n>  seq=<n>  uptime=<s>
 tunnel=off|connecting|up  ignition_known=0|1  connection=kept|none
 location=off|map|none|ok|stale
 extra=off|none|ok|paused
+control=off|down|up
 ```
 
 (one `key=value` per line; the second block lists extra keys). `offline` = last push failed on
@@ -451,6 +467,10 @@ or no `location_path`), `map` (the map's `_gps_*` ids), `none` (no usable positi
 yet), `ok`, `stale` (see [Location](#location)). `extra`: `off` (no `extra_path`), `none` (no
 usable extra file: missing, malformed or without `extra_state`; the AdBlue values are kept),
 `ok` (`extra_state=on`), `paused` (`extra_state=paused`); see [AdBlue](#adblue-extra-file).
+`control`: `off` (not wanted now: ignition off or unknown, parked, `enabled=0`, `control=0`),
+`up` (connected), `down` (wanted but not connected: connecting, waiting for the next attempt
+after a drop or a dead socket, or refused by HA, e.g. 404 from an integration older than
+0.2.3); see [Control socket](#control-socket-protocol-v12).
 
 On the unit `/tmp` is a link to `/dev/shmem`, which does not support `rename()`. All
 "atomic" writes (status, messages, settings, state, pid file) therefore fall back to writing the
@@ -506,6 +526,50 @@ A close started by HA is answered without a reason. Never reopened while parked.
 shares the daemon's single thread: while a push is in flight (normally < 1 s) tunnel traffic
 pauses.
 
+## Control socket (protocol v1.2)
+
+Without it, a command queued in HA waits for the next push: within ~2 s when car data changes,
+else up to `heartbeat_s` (60 s). With it, HA asks for that push at once.
+
+- **Open** (`wss://<host>/api/ha_mmi/control`, `Authorization: Bearer <car_token>`, the WebSocket
+  client of the tunnel: same TLS checks, `Sec-WebSocket-Accept` verified, masked frames) when
+  all of these hold: `control=1`, `enabled=1`, the ignition **definitely on** (never with it
+  off or unknown), not parked and no final push running, the `startup` / `ignition_on` push
+  went through, the status is `ok` (no attempts while pushes fail or during the 401 pause), no
+  `reboot_mmi` waiting, and the retry time has come. The connect blocks the loop like a push
+  (the DSI stream is still read), at most 10 s (`net_timeout_s` if lower), and an ignition off
+  aborts it at once.
+- **Close** (close frame 1000 + reason, then HA's reply, at most 1 s): `ignition_off` (definite
+  ignition off, before the final push), `disabled` (`enabled=0`), `shutdown` (SIGTERM, and
+  before a `reboot_mmi`, after which it stays closed), `no_response` and `error` (without
+  waiting for a reply). Never open while parked.
+- **Poke**: a text message `{"t":"poke"}` (any other JSON or type is ignored, messages over
+  1024 bytes are a protocol error). It makes the next push due at once: at least 0.5 s after
+  the previous push start (not `min_gap_ms`), after any backoff; every poke that arrives
+  before that push starts is served by it (every response carries all pending commands). A
+  poke push whose response has new commands schedules one more push for their acks/results
+  (`coalesce_ms` later, `min_gap_ms` applies); that one does not do it again. Pokes are
+  logged at INFO level.
+- **Keep-alive**: a ping every `control_ping_s` (45 s: below nginx's 60 s default proxy read
+  timeout, far below mobile NAT idle timeouts); HA answers with a pong. No frame from HA for
+  2 × `control_ping_s` + 10 s (100 s) = dead: logged ("nothing from Home Assistant for N s (no
+  pong): dead"), closed with `no_response`, `control=down`, reconnected with backoff.
+- **The regular pushes do not change**: `interval_s` and `heartbeat_s` work exactly as without
+  the control socket, so a socket that dies without closing (a black hole) costs at most the
+  old wait until the dead-socket check reconnects it.
+- **Reconnect**: after a failed open, or when the connection ends (HA closed it, no pong,
+  error), the next attempt waits 2, 5, 15, 30, then 60 s, each + 0–25 % jitter (from the TLS
+  DRBG). A connection that lasted at least 60 s restarts the sequence at 2 s, and so does
+  ignition on. HTTP 404, 400 or 405 (HA without the control socket: ha_mmi before 0.2.3, or a
+  proxy without WebSocket upgrades) and 401/403: next attempt after 10 minutes, logged once
+  ("not offered by Home Assistant"); meanwhile everything works as without it.
+- **Single thread**: the socket is one more entry in the daemon's `poll()`; buffers are fixed
+  (about 2 KB in, 1 KB out); the WebSocket client code (`src/wsc.c`) is shared with the
+  tunnel. While a push is in flight the socket is not read; a poke that arrives
+  meanwhile gives one more push right after it.
+- **Data**: one TLS handshake per drive and per reconnect (4–7 KB), then ~220 bytes per
+  ping/pong on the wire (headers included): ~18 KB per hour of driving.
+
 ## Reboot MMI (`reboot_mmi`)
 
 Home Assistant's "Reboot MMI" button sends `reboot_mmi` (TTL 60 s). hamib reboots the unit
@@ -526,8 +590,9 @@ Accepted (`ok`, `rebooting`):
    no reboot, the result becomes `cancelled: <why>`;
 2. markers and tool checked again; `reboot.dat` written (boot counter, uptime, command id) and
    the reason logged;
-3. tunnel closed with `shutdown` (HA keeps the switch on), HTTPS connection closed,
-   `state.dat` and the status file written;
+3. tunnel closed with `shutdown` (HA keeps the switch on), control socket closed with
+   `shutdown` (not reopened for 10 minutes), HTTPS connection closed, `state.dat` and the
+   status file written;
 4. `sync` ×3, then a double fork: the child calls `setsid` and forks again, the grandchild
    resets the signals, closes every inherited descriptor, puts stdio on `/dev/null` and
    `execv`s `/bin/on` with the constant argument list `{"on", "-f", "rcc",
@@ -607,7 +672,7 @@ in whole seconds (DNS 2 s per try, final-push retry 5 s, settings poll 1 s, stat
 `first_push_delay_s`, `keepalive_idle_s`) are not scaled: the daemon has no test-only code,
 except the `HAMIB_REBOOT_ROOT` path prefix for `reboot_mmi`, which exists in host builds only.
 
-- `tests/unit_tests.c` (714 checks): DSI parser, field paths, map grammar and every transform
+- `tests/unit_tests.c` (763 checks): DSI parser, field paths, map grammar and every transform
   (incl. `na_le`, `@slow`, `@diag`, `hold`, `round` without libm), the nine masked captures through `conf/ha_sensors.map`
   (odometer 170295, gearbox -58 → null in `capture3_lights`, lights/selector/brake in
   `capture5_lights`, ClampSignal ignition off → on in `capture6_lightswitch`, blinker as one
@@ -639,7 +704,11 @@ except the `HAMIB_REBOOT_ROOT` path prefix for `reboot_mmi`, which exists in hos
   (exact schema entries, `@slow`, only the tank `@diag`, enum options), values pending without
   a fast push, sent once, unchanged re-read no change, `state.dat` round trip, an id the map
   defines is skipped; `@diag` with `@slow` in either order; `stat` change detection as above.
-- `tests/e2e.py` (268 checks): a fake `ha_mmi` server (HTTPS keep-alive + WebSocket; like the
+  Control socket: the config keys (`control`, `control_path` derived from the push path or
+  kept, `control_ping_s` limits), the poke parser (spacing and extra keys accepted; other
+  types, other keys, non-objects, trailing bytes, truncated JSON rejected), the backoff steps
+  and their 0–25 % jitter bounds.
+- `tests/e2e.py` (338 checks): a fake `ha_mmi` server (HTTPS keep-alive + WebSocket; like the
   real integration it keeps reading while it sends), a fake DNS
   server, a fake DSITracer and an echo "sshd". TLS: expired and not-yet-valid certificates
   accepted, ECDSA and RSA, TLS 1.2 and 1.3, wrong hostname / unknown CA / built-in bundle vs
@@ -684,7 +753,23 @@ except the `HAMIB_REBOOT_ROOT` path prefix for `reboot_mmi`, which exists in hos
   published, the full `ignition_off` push keeps the last ones; file removed → `extra=none`, no
   `null`; `scr_view=0` → every sensor `null`, values back after `scr_view=2`; no values in the
   log; a restart without the file sends the last values from `state.dat`; `extra_path=` → no
-  `adblue_*` in the schema, `extra=off`.
+  `adblue_*` in the schema, `extra=off`. The fake server accepts the control socket by default,
+  so every scenario runs with it up (the `daemon` scenario checks it beside the tunnel).
+  Control (`control`, with `control_ping_s=2`): no socket while the ignition is unknown
+  (`control=off`), opened after the `ignition_on` push with the car token, `control=up`; pings
+  answered on one connection; a command + poke delivered in well under 1 s (measured ~0.06 s)
+  and its ack ~2 s later, nothing more; a poke right after a push → the next push 0.5 s after
+  it; 8 pokes within 0.3 s → 1 push; `tunnel_open` + poke → tunnel up in ~0.2 s, tunnel data
+  with both sockets up, `tunnel_close` + poke; HA closes the socket → reconnect after 2 s, again
+  within a minute → after 5 s (+ jitter); ignition off → closed with `ignition_off` before the
+  final push, `control=off`, nothing while parked, reopened at ignition on; `enabled=0` →
+  closed with `disabled`, not reopened, reopened at `enabled=1`; SIGTERM → `shutdown`.
+  Dead socket and fallbacks (`control_dead`, heartbeat and interval 4 s): HA black-holes the
+  socket (keeps it open, answers nothing) → a queued command still arrives with the next
+  regular push while `control=up`, the regular pushes go on, the dead socket is detected
+  ~14 s later (2 pings + 10 s), logged, `control=down`, reconnected, pokes work again; HA
+  answers 404 → one attempt, `control=down`, logged once, commands by the regular push, no
+  retry, state `ok`; `control=0` → never opened.
 - Not covered on the host: the `/dev/shmem` rename fallback (Linux `/tmp` supports rename),
   whether `/dev/shmem` updates the mtime of the location file on an in-place rewrite (the
   20 s re-read covers it if not), and `confstr(_CS_RESOLVE)` (QNX only; the parser is
@@ -692,13 +777,16 @@ except the `HAMIB_REBOOT_ROOT` path prefix for `reboot_mmi`, which exists in hos
 
 ## Resource use
 
-- Binary (QNX armv7, stripped): ~285 KB dynamic (`hamib-dyn`, the release binary), ~510 KB
+- Binary (QNX armv7, stripped): ~290 KB dynamic (`hamib-dyn`, the release binary), ~515 KB
   static (`hamib`).
 - Memory: fixed tables (~0.5 MB, incl. the 128 KB response buffer) + mbedTLS during a handshake + 0.4 MB of tunnel buffers when
-  the tunnel is up. ~3.6 MB RSS measured on the host (glibc), tunnel up.
+  the tunnel is up + one more TLS connection for the control socket (mbedTLS record buffers
+  16 KB in + 4 KB out, plus ~3 KB of WebSocket buffers).
+  ~3.6 MB RSS measured on the host (glibc), tunnel up.
 - Data: one TLS handshake (~4-7 KB depending on ECDSA/RSA chain) per drive and after each idle
   minute, then per push the HTTP headers (~250 bytes) + JSON (~6.5 KB for `startup` with schema,
-  ~150-300 bytes for updates).
+  ~150-300 bytes for updates). Control socket: one more handshake per drive, then ~18 KB per
+  hour of driving (a ping and pong every 45 s).
 
 ## Known limits / open items
 
@@ -710,7 +798,10 @@ except the `HAMIB_REBOOT_ROOT` path prefix for `reboot_mmi`, which exists in hos
   inferred (consistent with the 12 l tank and the 6 l refill, and with the stock HMI's segment
   thresholds), not compared with a stock display; ranges in miles and volumes in gallons are
   not converted (unavailable).
-- While a push is in flight the tunnel pauses (single thread).
+- While a push is in flight the tunnel pauses (single thread), and so does a control socket
+  connect: a push due meanwhile waits for it (at most 10 s).
+- A poke push after more than `keepalive_idle_s` (60 s) without pushes pays a new TLS
+  handshake (no session resumption), about 0.5–1 s on LTE.
 - DNS: IPv4 (A records) only, no TCP fallback for truncated answers.
 - Lights are only the night-design approximation; ACC has no verified source (see Sensor map).
 - Messages from Home Assistant are stored and logged, not shown on the MMI screen.

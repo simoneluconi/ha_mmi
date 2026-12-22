@@ -3,13 +3,15 @@
 The car POSTs to /api/ha_mmi/push (see view.py); pending commands queued by
 the ha_mmi.send_* services and the Reboot MMI button ride back in the
 response. The on-demand SSH tunnel (protocol v1.1) uses the WebSocket
-/api/ha_mmi/tunnel (tunnel.py).
+/api/ha_mmi/tunnel (tunnel.py). While the ignition is on, the car keeps the
+control WebSocket /api/ha_mmi/control (protocol v1.2, control.py) open: a
+queued command pokes the car, which pushes at once.
 """
 
 from __future__ import annotations
 
-from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
+from homeassistant.core import Event, HomeAssistant
 from homeassistant.helpers import config_validation as cv, device_registry as dr
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
@@ -17,7 +19,7 @@ from homeassistant.helpers.typing import ConfigType
 from .car import AudiCar, AudiMmiConfigEntry, storage_key
 from .const import DOMAIN, STORAGE_VERSION
 from .services import async_setup_services
-from .view import AudiMmiPushView, AudiMmiTunnelView
+from .view import AudiMmiControlView, AudiMmiPushView, AudiMmiTunnelView
 
 PLATFORMS: list[Platform] = [
     Platform.SENSOR,
@@ -34,6 +36,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Register the push view and the services once per hass instance."""
     hass.http.register_view(AudiMmiPushView())
     hass.http.register_view(AudiMmiTunnelView())
+    hass.http.register_view(AudiMmiControlView())
     async_setup_services(hass)
     return True
 
@@ -56,6 +59,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: AudiMmiConfigEntry) -> b
     entry.runtime_data = car
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
+
+    async def _async_stop(_event: Event) -> None:
+        # Tell the car why its control socket goes away (it reconnects with
+        # backoff once Home Assistant is back).
+        await car.control.async_shutdown("stop")
+
+    entry.async_on_unload(hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, _async_stop))
     return True
 
 
@@ -72,6 +82,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: AudiMmiConfigEntry) -> 
     """Unload a car: stop the tunnel, flush its state to disk."""
     unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unloaded:
+        await entry.runtime_data.control.async_shutdown("unload")
         await entry.runtime_data.tunnel.async_shutdown()
         await entry.runtime_data.async_flush()
     return unloaded

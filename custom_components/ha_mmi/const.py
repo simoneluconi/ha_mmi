@@ -22,6 +22,17 @@ PUSH_URL: Final = "/api/ha_mmi/push"
 PUSH_VIEW_NAME: Final = "api:ha_mmi:push"
 TUNNEL_URL: Final = "/api/ha_mmi/tunnel"
 TUNNEL_VIEW_NAME: Final = "api:ha_mmi:tunnel"
+CONTROL_URL: Final = "/api/ha_mmi/control"
+CONTROL_VIEW_NAME: Final = "api:ha_mmi:control"
+
+# Control socket (protocol v1.2). The car pings every 45 s (its control_ping_s,
+# at most 55 s); nothing from it for this long means the connection is dead.
+CONTROL_RECEIVE_TIMEOUT: Final = 120
+# Messages from the car are never larger than this (it sends none; pings are
+# control frames).
+CONTROL_MAX_MSG: Final = 1024
+# Closing a connection (close frame + the car's reply) takes at most this long.
+CONTROL_CLOSE_TIMEOUT: Final = 5
 
 # SSH tunnel (protocol v1.1) options.
 CONF_TUNNEL_BIND: Final = "tunnel_bind"

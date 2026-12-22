@@ -8,7 +8,8 @@
  │     └─ DSITracer: telnet 127.0.0.1:1798 ──┐   │  (LTE, TLS)   │  entities, device,       │
  │                                           v   │ ────────────> │  services, events        │
  │   hamib daemon: ha_sensors.map -> values ─────┼─  <── commands │                          │
- │   (/mnt/ota/app/hamib, started by lsd.sh)     │   in response │  /api/ha_mmi/tunnel (WS) │
+ │   (/mnt/ota/app/hamib, started by lsd.sh)     │   in response │  /api/ha_mmi/control (WS)│
+ │                                               │   <── "poke"  │  /api/ha_mmi/tunnel (WS) │
  └───────────────────────────────────────────────┘               └──────────────────────────┘
 ```
 
@@ -18,7 +19,8 @@ Four pieces:
    installer. It prints the HMI's DSI traffic as text on a local telnet port.
 2. **`hamib`**, a small native daemon on the head unit. It reads that text stream, turns the
    interesting lines into sensor values with `ha_sensors.map`, and pushes them to Home Assistant.
-3. **The protocol**: one HTTPS request per push, commands ride back in the response.
+3. **The protocol**: one HTTPS request per push, commands ride back in the response; while the
+   ignition is on, a small WebSocket lets Home Assistant ask for a push at once.
 4. **`ha_mmi`**, the Home Assistant custom integration that receives the pushes and creates the
    entities.
 
@@ -57,7 +59,7 @@ Important properties:
 
 ## 2. The daemon (`hamib`)
 
-A single binary (~270 KB, C, mbedTLS 3.6 for TLS built in; it uses the unit's own `libc.so.3`
+A single binary (~290 KB, C, mbedTLS 3.6 for TLS built in; it uses the unit's own `libc.so.3`
 and `libsocket.so.3`), installed in `/mnt/ota/app/hamib/`
 and started at every HMI start by one line in `/mnt/app/eso/hmi/lsd/lsd.sh`, through
 `start.sh`, which exits at once if the daemon is switched off (`/mnt/ota/app/hamib/off`, or a file
@@ -85,6 +87,13 @@ What it does:
   ignition off the module pauses and the sensors keep their last values;
 - keeps the HTTPS connection open while the ignition is on (one TLS handshake per drive instead
   of per push);
+- keeps a control WebSocket (`/api/ha_mmi/control`) open while the ignition is on: when Home
+  Assistant queues a command it sends a "poke" on it, and the daemon pushes at once, so the
+  command arrives in about 1–2 s instead of with the next regular push (up to the 60 s
+  heartbeat). The poke only means "push now": the command itself still comes in the push
+  response. A ping every 45 s keeps it alive through the mobile network; the regular pushes
+  go on as before, so a silently dead socket only costs the old wait. Closed at ignition off,
+  never open while parked;
 - resolves DNS with its own small client, which reads the unit's resolver configuration from
   QNX's `confstr(_CS_RESOLVE)` (see [research/network.md](research/network.md#dns));
 - executes commands from the response: `message` (stored in `messages.log` and the log; it is
@@ -101,18 +110,21 @@ Configuration (`hamib.conf`) and every option: [daemon/README.md](../daemon/READ
 version, car id, sequence numbers, event (`startup`, `update`, `ignition_on`, `ignition_off`),
 ignition, the sensor schema (on startup), the changed sensor values, the position (when it
 changed), command acks/results.
-The response carries the suggested interval and pending commands. The optional SSH tunnel is a
-WebSocket on `/api/ha_mmi/tunnel` that the car opens on request. Full specification:
-[PROTOCOL.md](PROTOCOL.md).
+The response carries the suggested interval and pending commands. While the ignition is on the
+car keeps the control WebSocket `/api/ha_mmi/control` open; Home Assistant sends
+`{"t":"poke"}` on it when it queues a command, and the car pushes at once. The optional SSH
+tunnel is a WebSocket on `/api/ha_mmi/tunnel` that the car opens on request. Full
+specification: [PROTOCOL.md](PROTOCOL.md).
 
-Home Assistant never connects to the car; the car always calls home.
+Home Assistant never connects to the car; the car always calls home (the control socket too).
 
 ## 4. The integration (`ha_mmi`)
 
 A Home Assistant custom integration (config flow "MMI Bridge"). It checks the token, keeps one
 device per car, creates entities from the schema as they appear, stores the last values (so
 entities keep their state while the car is off), queues commands (`ha_mmi.send_message`,
-`ha_mmi.send_command`) and runs the LAN side of the SSH tunnel. Details:
+`ha_mmi.send_command`), pokes the car over its control socket when it queues one, and runs
+the LAN side of the SSH tunnel. Details:
 [HOME_ASSISTANT.md](HOME_ASSISTANT.md).
 
 ## Power rules
@@ -122,11 +134,13 @@ The hard requirement: **the daemon must never keep the head unit awake.**
 - It makes no power-management requests of any kind (no wake locks, no DSI power calls, no
   terminal-15 holds). It is a plain process; when QNX shuts down, it is killed.
 - The ignition signal is terminal 15 from `DSIPowerManagement` (ClampSignal). When it goes off,
-  the tunnel is closed at once, then **one** final `ignition_off` push with all values is sent
+  the tunnel and the control socket are closed at once, then **one** final `ignition_off` push
+  with all values is sent
   (10 s timeout). Only if it fails for a network reason (no LTE yet, DNS, timeout) it is retried
   every 5 s for up to 60 s after the switch-off (never more than 90 s), which is well inside the
   time the MMI stays on anyway. Then the daemon *parks*: no network activity at all (no pushes,
-  heartbeats, DNS, tunnel; the kept connection is closed) until the ignition is on again. It
+  heartbeats, DNS, tunnel, control socket; the kept connection is closed) until the ignition is
+  on again. It
   keeps reading the local stream so values changed meanwhile go out at the next ignition on.
 - An unknown ignition (e.g. the daemon restarted mid-drive and has not seen ClampSignal yet)
   never parks, and a short off/on flap at start-up is filtered.
@@ -144,7 +158,10 @@ Measured on the host and estimated for LTE:
   with the schema, typically 150–300 bytes for updates);
 - while driving that is one small request every few seconds (when values change) to every
   60 s (heartbeat): typically well under 1 MB per hour, a few MB at most when many values change
-  all the time; **nothing while parked**.
+  all the time; **nothing while parked**;
+- the control socket: one more TLS handshake per drive (4–7 KB), then a ping and its pong
+  every 45 s, about 220 bytes on the wire each time: about 18 KB per hour of driving. A poke
+  costs about 150 bytes plus the push it triggers.
 
 The optional SSH tunnel uses what your SSH session uses, plus a WebSocket ping every 30 s.
 

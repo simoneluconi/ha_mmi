@@ -53,7 +53,7 @@ Tests (`make test`): `tests/unit_tests.c` (DSI parser, map grammar and transform
 captures through the real map, push bodies, commands, persistence, JSON, HTTP, WebSocket, DNS,
 settings) and `tests/e2e.py` (a fake Home Assistant over HTTPS + WebSocket, fake DNS, fake
 DSITracer and an echo "sshd": TLS acceptance/rejection, pins, pushes, keep-alive, ignition rules,
-tunnel, recorder). Details and every configuration key: [daemon/README.md](../daemon/README.md).
+tunnel, control socket, recorder). Details and every configuration key: [daemon/README.md](../daemon/README.md).
 
 Useful offline: `build/host/hamib -c conf/hamib.example.conf -m conf/ha_sensors.map parse tests/fixtures/drive1.txt`
 runs a capture through the map and prints the values and the push body.

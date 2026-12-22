@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define HAMIB_VERSION "0.3.6"
+#define HAMIB_VERSION "0.3.7"
 
 /* Monotonic milliseconds since boot (CLOCK_MONOTONIC; the wall clock is unset on the unit). */
 int64_t now_ms(void);

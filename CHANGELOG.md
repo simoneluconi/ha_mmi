@@ -7,9 +7,53 @@ versions of its three parts: the daemon `hamib`, the Home Assistant integration 
 ## Unreleased
 
 "Reboot MMI" button (hamib 0.3.4, ha_mmi 0.2.2), GPS position from the HMI module (hamib
-0.3.5), AdBlue sensors from the HMI module (hamib 0.3.6), plus sensor map and documentation
-changes from an offline study of the K3346 HMI image and the saved captures; the new map
-reaches the car with the next SD installer run.
+0.3.5), AdBlue sensors from the HMI module (hamib 0.3.6), near-instant command delivery over a
+control socket (hamib 0.3.7, ha_mmi 0.2.3), plus sensor map and documentation changes from an
+offline study of the K3346 HMI image and the saved captures; the new map reaches the car with
+the next SD installer run.
+
+- **hamib 0.3.7** (daemon): control socket (protocol v1.2), so a command queued in Home
+  Assistant reaches the car in about 1–2 s while the ignition is on (before: with the next
+  push, up to the 60 s heartbeat).
+  - While the ignition is definitely on and `enabled=1`, after the `startup` / `ignition_on`
+    push went through, the daemon keeps a WebSocket to `/api/ha_mmi/control` open (Bearer
+    car token, the same TLS checks). Closed with `ignition_off` before the final push, with
+    `disabled`, with `shutdown` (SIGTERM, `reboot_mmi`); never open while parked or with the
+    ignition off or unknown.
+  - A poke `{"t":"poke"}` from Home Assistant makes the next push due at once: at least
+    0.5 s after the previous push start (not `min_gap_ms`), after any backoff; pokes before it
+    starts are one push. Commands, acks and results stay on the push and its response; a
+    poke push that brings new commands is followed by one push with their results (~2 s).
+  - Ping every 45 s (`control_ping_s`, 2..55; below nginx's 60 s proxy read timeout); no frame
+    from Home Assistant for 2 pings + 10 s: dead (logged, `no_response`), reconnected.
+    Reconnect backoff 2, 5, 15, 30, 60 s + 0–25 % jitter; 404/400/405 (older integration,
+    proxy without upgrades) and 401/403: next try after 10 minutes, logged once.
+  - The regular pushes (`interval_s`, `heartbeat_s`) are unchanged with the socket up, so a
+    silently dead socket costs at most the old wait.
+  - New config keys `control` (default 1), `control_path`, `control_ping_s` (default 45); new
+    status file key `control=off|down|up`.
+  - The WebSocket client (upgrade, masking, send queue, close handshake) moved from the
+    tunnel into `src/wsc.c`, shared by the tunnel and the control socket.
+  - Data: one more TLS handshake per drive (4–7 KB) and about 18 KB per hour of driving.
+  - Tests: unit tests (config keys, the poke parser, the backoff and its jitter) and the e2e
+    scenarios `control` (ignition rules, poke delivery, gap, coalescing, keep-alive,
+    reconnect backoff, tunnel alongside, close reasons) and `control_dead` (a black-holed
+    socket: the command still arrives with the regular push, the dead socket is detected and
+    reconnected; 404 fallback; `control=0`); every other scenario runs with the socket up.
+- **ha_mmi 0.2.3** (integration):
+  - New WebSocket view `/api/ha_mmi/control` (same token check as the push; one connection per
+    car, a new one replaces the old with `replaced`; no server pings, the car's pings are
+    answered; nothing from the car for 120 s closes it with `timeout`).
+  - Every queued command (`send_message`, `send_command`, the Reboot MMI button,
+    `tunnel_close`) and turning the tunnel switch on send one poke; commands queued together
+    give one poke. Without a connection nothing changes.
+  - Closed with `unload` on entry unload and with `stop` when Home Assistant stops.
+  - New diagnostic `binary_sensor.<car>_control_link` (connectivity; attributes
+    `connected_since`, `pokes_sent`) and a `control` block in the diagnostics.
+  - Tests: `tests/test_control.py` (auth, pokes from every source, coalescing, no socket,
+    replace, timeout, unload, stop, diagnostics).
+- **Docs**: the control socket in PROTOCOL.md (v1.2), HOW_IT_WORKS.md, HOME_ASSISTANT.md,
+  SECURITY.md (authentication, what a poke can and cannot do) and daemon/README.md.
 
 - **hamib 0.3.6** (daemon):
   - New AdBlue sensors from `/tmp/hamib_extra`, written by the HMI module (jar 0.8), which

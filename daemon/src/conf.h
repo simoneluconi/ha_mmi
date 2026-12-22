@@ -34,6 +34,11 @@ struct conf {
     int tunnel_idle_s;
     int tunnel_open_timeout_s;
 
+    /* control socket: HA pokes the car to push at once (ignition on only) */
+    int control;               /* 1 = open it while the ignition is on, 0 = never */
+    char control_path[256];    /* "" = push path with the last segment replaced by "control" */
+    int control_ping_s;        /* WebSocket ping interval; no frame for 2 pings + 10 s = dead */
+
     /* timing (seconds) */
     int interval_s;            /* default push interval while ignition on (server may change it) */
     int heartbeat_s;           /* push even without changes this often (0 = only on change) */

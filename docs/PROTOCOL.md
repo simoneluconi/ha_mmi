@@ -1,10 +1,11 @@
-# hamib ↔ Home Assistant "ha_mmi" protocol (v1, tunnel v1.1)
+# hamib ↔ Home Assistant "ha_mmi" protocol (v1, tunnel v1.1, control v1.2)
 
 The car (daemon `hamib` on the MMI) talks to the custom Home Assistant integration `ha_mmi`.
 One HTTPS request per push; commands ride back in the response. No polling and no
 long-lived connection is needed while the ignition is off (the daemon must never keep the MMI
 awake). While the ignition is on, the daemon may keep the HTTPS connection open between
-pushes (HTTP/1.1 keep-alive).
+pushes (HTTP/1.1 keep-alive), and keeps the control WebSocket open, on which Home Assistant
+asks for a push when it queues a command (see [Control socket](#control-socket-v12)).
 
 In the examples, `https://ha.example.com` stands for your Home Assistant's public HTTPS address.
 
@@ -92,7 +93,10 @@ In the examples, `https://ha.example.com` stands for your Home Assistant's publi
 - Ignition on: push on change (changes coalesced for ~1.5 s, at least 2 s between pushes),
   slow-changing values and the location at most every `interval_s` (default 30 s) unless they
   ride along with another push, a heartbeat every 60 s
-  without changes; `startup` once.
+  without changes; `startup` once. A poke on the control socket: a push at once, at least
+  0.5 s after the previous push start (pokes before it starts are one push); if its response
+  brings new commands, their acks/results follow with one more push after ~2 s. The interval
+  and the heartbeat do not depend on the control socket.
 - Ignition off: one `ignition_off` push (full sensor set) within ≤ 10 s, then silence until
   the ignition is on again. Network failures while the ignition is on: keep the latest state in
   RAM, send at the next opportunity.
@@ -203,16 +207,65 @@ without opening router ports. Everything rides on the existing HTTPS endpoint.
    MMI's sshd, which should be key-only (see [SECURITY.md](SECURITY.md)). Every open/close is
    logged in Home Assistant and fires `ha_mmi_tunnel` events.
 
+## Control socket (v1.2)
+Goal: a command queued in Home Assistant reaches the car in about 1–2 s while the ignition is
+on, instead of with the next regular push (up to the 60 s heartbeat). The socket only says
+"push now"; commands, acks and results stay on the push and its response.
+
+1. Endpoint: `GET wss://ha.example.com/api/ha_mmi/control` with `Authorization: Bearer
+   <car_token>` (HTTP/1.1 Upgrade, RFC 6455, client frames masked). Same token check as the
+   push: 401 for a missing or wrong token (a failed login for the ip_ban), 403 for a disabled
+   entry, 503 while the entry is not loaded, 400 `websocket_required` without an upgrade.
+2. When the daemon opens it: the ignition is definitely on (terminal 15; never with the
+   ignition off or unknown), `enabled=1`, `control=1` in hamib.conf, the `startup` /
+   `ignition_on` push went through, pushes work (status `ok`: no attempt while offline or in
+   the 401 pause), no `reboot_mmi` waiting. The connect is bounded by 10 s (or
+   `net_timeout_s` if lower) and aborted at once by an ignition off.
+3. When it closes it (close frame 1000 + reason, informational for Home Assistant):
+   `ignition_off` (definite ignition off, before the final push; also when parked),
+   `disabled` (`enabled=0`), `shutdown` (SIGTERM, `reboot_mmi`), `no_response` (no frame from
+   Home Assistant for 2 pings + 10 s), `error` (protocol or write error). It is never open
+   while parked, so it never keeps the head unit awake.
+4. Messages from Home Assistant: text frames with a JSON object; the only type is
+   `{"t":"poke"}` (no other keys needed, at most 1024 bytes). Home Assistant sends one when it
+   queues a command (any type) and when the tunnel switch turns on; commands queued together
+   give one poke. Responses never poke. Unknown types and binary frames are ignored. The
+   daemon sends nothing but pings, pongs and its close frame.
+5. On a poke the daemon pushes (`event: update`) at once, at least 0.5 s after the previous
+   push start, after any network or 401 backoff; pokes that arrive before that push starts
+   are one push. A poke push whose response brings new commands is followed by one push with
+   their acks/results after the usual coalescing window (~1.5 s, at least 2 s after it); that
+   push does not do it again, so nothing can loop.
+6. Keep-alive: the daemon pings every `control_ping_s` (45 s): below nginx's default 60 s
+   proxy read timeout and far below mobile carriers' NAT idle timeouts (minutes). Home
+   Assistant answers with a pong (aiohttp autoping) and sends no pings of its own. Dead
+   connection: the daemon gets no frame for 2 × 45 + 10 = 100 s; Home Assistant gets nothing
+   for 120 s (closes with `timeout`).
+7. Reconnect: after a failed open, or a connection that ended (Home Assistant closed it, no
+   pong, error), the next attempt waits 2, 5, 15, 30, then 60 s, each plus 0–25 % jitter. A
+   connection that lasted at least a minute starts the sequence again at 2 s; a new drive
+   (ignition on) too. HTTP 404, 400 or 405 (an integration without the control socket, or a
+   proxy without WebSocket upgrades) and 401/403: no retry for 10 minutes; logged once.
+8. One connection per car: a new one replaces the old one (Home Assistant closes it with
+   `replaced`). Home Assistant's close reasons: `replaced`, `timeout`, `unload`, `stop`.
+9. Compatibility: an older daemon never opens it (commands wait for the next push, as in
+   v1). A newer daemon with an older integration gets 404 and pushes as in v1.
+10. Data: a TLS handshake (4–7 KB) per drive and per reconnect, then about 220 bytes per ping
+    and pong exchange on the wire (IP/TCP/TLS headers included), about 18 KB per hour of
+    driving; a poke and its acknowledgement are about 150 bytes.
+
 ## Integration side (Home Assistant)
 - Domain `ha_mmi`; the config flow creates one entry per car (name, car_id) and shows the
   generated `car_token` once (also retrievable in the options).
-- Registers the HTTP views `/api/ha_mmi/push` and `/api/ha_mmi/tunnel` (`requires_auth = False`,
-  own token check).
+- Registers the HTTP views `/api/ha_mmi/push`, `/api/ha_mmi/control` and `/api/ha_mmi/tunnel`
+  (`requires_auth = False`, own token check).
 - One device per car with entities from `schema`; `device_tracker` from `location`;
-  `binary_sensor.<car>_ignition`; `sensor.<car>_last_seen`; `button.<car>_reboot_mmi`.
+  `binary_sensor.<car>_ignition`; `sensor.<car>_last_seen`; `button.<car>_reboot_mmi`;
+  `binary_sensor.<car>_control_link`.
 - Services: `ha_mmi.send_message` {text, ttl_s}, `ha_mmi.send_command` {type, data};
-  queued in memory and on disk (Store), delivered in the next push response, removed on ack
-  or expiry. Event `ha_mmi_command_result` fired on results.
+  queued in memory and on disk (Store), delivered in the next push response (a poke on the
+  control socket asks for it at once), removed on ack or expiry. Event
+  `ha_mmi_command_result` fired on results.
 
 Full details of the integration: [HOME_ASSISTANT.md](HOME_ASSISTANT.md). Daemon behaviour:
 [daemon/README.md](../daemon/README.md).

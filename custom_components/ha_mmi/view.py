@@ -19,6 +19,9 @@ from homeassistant.util.json import json_loads
 from .car import AudiCar
 from .const import (
     CONF_CAR_TOKEN,
+    CONTROL_MAX_MSG,
+    CONTROL_URL,
+    CONTROL_VIEW_NAME,
     DOMAIN,
     PUSH_URL,
     PUSH_VIEW_NAME,
@@ -141,6 +144,34 @@ class AudiMmiTunnelView(HomeAssistantView):
             return _error(HTTPStatus.BAD_REQUEST, "websocket_required")
         await ws.prepare(request)
         await car.tunnel.async_run(ws, request.remote)
+        return ws
+
+
+class AudiMmiControlView(HomeAssistantView):
+    """WebSocket the car keeps open while the ignition is on (v1.2).
+
+    Same authentication as the push view. Home Assistant sends a poke on it
+    whenever a command is queued; the car answers with a push. See control.py.
+    """
+
+    url = CONTROL_URL
+    name = CONTROL_VIEW_NAME
+    requires_auth = False
+
+    async def get(self, request: web.Request) -> web.StreamResponse:
+        """Upgrade to a WebSocket and keep it until it closes."""
+        car = authenticate(request)
+        if isinstance(car, web.Response):
+            return car
+        # No server pings: the car pings (its interval fits its mobile network's
+        # NAT); aiohttp answers them, and control.py closes a silent connection.
+        ws = web.WebSocketResponse(
+            heartbeat=None, autoping=True, max_msg_size=CONTROL_MAX_MSG
+        )
+        if not ws.can_prepare(request).ok:
+            return _error(HTTPStatus.BAD_REQUEST, "websocket_required")
+        await ws.prepare(request)
+        await car.control.async_run(ws, request.remote)
         return ws
 
 

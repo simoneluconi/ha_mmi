@@ -2,7 +2,8 @@
 
 Receives car data pushed by the `hamib` daemon running on the Audi MMI head unit
 (MHI2) and hands pending commands back in each response. It also provides an
-on-demand SSH tunnel to the head unit. The protocol (v1, tunnel v1.1) is defined
+on-demand SSH tunnel to the head unit. The protocol (v1, tunnel v1.1, control
+socket v1.2) is defined
 in [PROTOCOL.md](PROTOCOL.md); this integration implements the
 "Integration side" of that document. Step-by-step setup of the whole bridge:
 [INSTALL.md](INSTALL.md).
@@ -13,8 +14,11 @@ car (hamib) --POST /api/ha_mmi/push, Bearer car_token--> Home Assistant
 ```
 
 No polling: Home Assistant never contacts the car. Commands wait in a queue until
-the car's next push. The only long-lived connection is the tunnel WebSocket, which
-the car opens only on request.
+the car's next push. While the ignition is on, the car also keeps a small control
+WebSocket open; when a command is queued, Home Assistant sends a "poke" on it and
+the car pushes at once, so the command arrives in about 1–2 s instead of at the
+next regular push (see [Control socket](#control-socket-v12)). The tunnel
+WebSocket is opened only on request.
 
 Tested against Home Assistant 2026.10 (the version pinned by
 `pytest-homeassistant-custom-component` 0.13.375). Targets any 2026.x release.
@@ -33,9 +37,11 @@ Requirements on the Home Assistant side:
 
 - The car reaches Home Assistant over the internet, usually through a reverse
   proxy (nginx, SWAG, Caddy, Traefik, ...) with a valid certificate, at
-  `https://<your-ha>/api/ha_mmi/push` and `wss://<your-ha>/api/ha_mmi/tunnel`.
-  Both paths are under `/api/`, so the proxy forwards them, WebSocket upgrades
-  included, like any other API call.
+  `https://<your-ha>/api/ha_mmi/push`, `wss://<your-ha>/api/ha_mmi/control` and
+  `wss://<your-ha>/api/ha_mmi/tunnel`. All paths are under `/api/`, so the proxy
+  forwards them, WebSocket upgrades included, like any other API call. A proxy
+  read timeout of at least 60 s (nginx's default) keeps the control socket up:
+  the car pings every 45 s.
 - `http:` must trust the proxy (`use_x_forwarded_for: true` and
   `trusted_proxies`). Otherwise every request seems to come from the proxy IP,
   and an ip_ban would lock out the whole proxy.
@@ -79,6 +85,7 @@ Entity IDs below assume the name "Audi A4".
 | `device_tracker.audi_a4` | GPS tracker from `location` (`acc_m` → GPS accuracy, 0 without it; `speed_kmh` and `heading` as attributes, absent when the push leaves them out). Created on the first push that carries a location; hamib sends one only with its HMI module's position file (or a map with `_gps_*` ids) and `send_location=1` |
 | `switch.audi_a4_ssh_tunnel` | requests the SSH tunnel; off after every restart |
 | `binary_sensor.audi_a4_tunnel` | on while the tunnel WebSocket is up and the LAN listener runs (diagnostic). Attributes: `listen`, `channels`, `connected_since` |
+| `binary_sensor.audi_a4_control_link` | "Control link" (it: "Collegamento di controllo"; connectivity, diagnostic): on while the car's control socket is connected, i.e. queued commands reach the car at once. Off with the ignition off, and with a daemon older than 0.3.7. Attributes: `connected_since`, `pokes_sent` |
 | `button.audi_a4_reboot_mmi` | "Reboot MMI" (it: "Riavvia MMI"; device class `restart`, configuration category): reboots the head unit, see [Reboot MMI](#reboot-mmi). Attributes: `command_id`, `pressed`, `result`, `message` |
 
 Behaviour:
@@ -161,7 +168,10 @@ Behaviour:
 Commands are queued per car and stored on disk. They are sent in every push
 response until the car acks them (or reports a result) or they expire. Each car
 holds at most 20 commands; when the queue is full, the oldest command is dropped
-and a warning is logged.
+and a warning is logged. Every queued command pokes the car over its control
+socket when it is connected, so it goes out in about 1–2 s; otherwise it waits
+for the next push (at the latest the daemon's 60 s heartbeat while the ignition
+is on). The car's ack and result follow about 2 s later.
 
 Both services can return a response
 (`{"commands": [{"car_id": "a4b9", "command_id": "..."}]}`) when called with
@@ -188,8 +198,9 @@ sends a `startup` push, and an SSH tunnel whose switch is still on is opened aga
 - **Press**: refused with an error, and nothing queued, when the car is not online:
   ignition off (`binary_sensor.audi_a4_ignition` off) or no push in the last 3 minutes.
   Also refused while an earlier press still waits for the car. Otherwise the command
-  `reboot_mmi` is queued with a TTL of 60 s and goes out with the next push response
-  (the daemon pushes at least every 60 s while the ignition is on).
+  `reboot_mmi` is queued with a TTL of 60 s and goes out with the next push response:
+  at once with the control socket up, else within 60 s (the daemon pushes at least
+  every 60 s while the ignition is on).
 - **Result** in the button's attributes (and in the `ha_mmi_command_result` event, `type:
   reboot_mmi`):
 
@@ -222,7 +233,8 @@ ssh -p 2223 root@<ha-host>  ->  HA listener <tunnel_bind>:<tunnel_port>
     -> WebSocket /api/ha_mmi/tunnel (opened by the car) -> MMI 127.0.0.1:22
 ```
 
-1. Turn on `switch.audi_a4_ssh_tunnel`.
+1. Turn on `switch.audi_a4_ssh_tunnel`. With the control socket up, this pokes
+   the car, so the tunnel opens in a second or two.
 2. While the switch is on and the tunnel is not up, every push response carries
    `{"id": <new uuid>, "type": "tunnel_open", "ttl_s": 120}`. Each response uses a
    fresh id, so a daemon that de-duplicates ids still retries. When the car
@@ -296,6 +308,49 @@ interface of the Home Assistant host:
   (option `tunnel_bind`) or firewall the port.
 - The listener does no authentication of its own. It forwards only to the MMI's
   sshd, which is key-only.
+
+## Control socket (v1.2)
+
+Commands normally ride on the response to the car's next push, which can be up to
+a minute away when nothing changes in the car. The control socket removes that
+wait:
+
+```
+car (hamib) --wss /api/ha_mmi/control, Bearer car_token--> Home Assistant
+            <-- {"t":"poke"} (a command was queued)
+car         --POST /api/ha_mmi/push--> ... response with the command
+```
+
+- The daemon (0.3.7 and later) opens `wss://<your-ha>/api/ha_mmi/control` with
+  the car token while the ignition is on and `enabled=1`, after its
+  `startup`/`ignition_on` push went through, and closes it at ignition off,
+  when disabled, and when it stops. It is never open with the ignition off.
+- Authentication as for the push: a missing or wrong token returns 401 and counts
+  as a failed login (ip_ban); a disabled entry returns 403, an entry not loaded
+  503. A plain GET without a WebSocket upgrade returns 400 `websocket_required`.
+- One connection per car: a new one replaces the old one (closed with the reason
+  `replaced`).
+- Whenever a command is queued (`ha_mmi.send_message`, `ha_mmi.send_command`, the
+  Reboot MMI button, the `tunnel_close` of the tunnel switch, any future command)
+  and when the tunnel switch turns on, Home Assistant sends one text message
+  `{"t":"poke"}`. Commands queued together give one poke. The poke carries no
+  data: the car answers with a normal push, and the commands, acks and results
+  travel in the push and its response exactly as before. Responses never poke,
+  so there is no loop.
+- Keep-alive: the car pings every 45 s and Home Assistant answers (aiohttp
+  autoping). Nothing from the car for 120 s: the connection is dead and closed
+  (`timeout`). The car declares it dead after 100 s without a pong and reconnects.
+- Close reasons sent by Home Assistant: `replaced`, `timeout`, `unload` (entry
+  unloaded or reloaded), `stop` (Home Assistant stops). The car reconnects with
+  backoff (2, 5, 15, 30, 60 s, plus jitter).
+- Without a control socket (an older daemon, the car parked, the proxy drops
+  WebSocket upgrades) nothing changes: commands wait for the next push. The
+  daemon's regular pushes (heartbeat 60 s, interval 30 s) go on with the socket
+  up too, so a socket that dies silently costs at most that wait.
+- `binary_sensor.audi_a4_control_link` shows the state; diagnostics have a
+  `control` block (`up`, `connected_since`, `connects`, `pokes_sent`,
+  `last_poke`, `last_close_reason`, `receive_timeout_s`). Connections and closes
+  are logged at INFO level, pokes at DEBUG.
 
 ## Example automation: message to the car when the gate opens
 
@@ -609,7 +664,8 @@ views:
 
 ## Security notes
 
-- Both endpoints (`/api/ha_mmi/push`, `/api/ha_mmi/tunnel`) are public
+- The three endpoints (`/api/ha_mmi/push`, `/api/ha_mmi/control`,
+  `/api/ha_mmi/tunnel`) are public
   (`requires_auth = False`) because the car has no Home Assistant credentials.
   They check their own token: 256 random bits per car, compared in constant
   time. The body is not read, and the WebSocket not upgraded, before the token is
@@ -636,6 +692,9 @@ views:
   someone:
   - push fake car data;
   - read the queued commands (e.g. messages);
+  - hold the car's control socket (replacing the car's own connection), so it
+    learns when a command is queued; the real car then gets its commands with
+    its next regular push instead of at once;
   - while the tunnel switch is on, impersonate the car on the tunnel. LAN SSH
     clients would then talk to the attacker instead of the MMI, so host-key
     checking in the SSH client matters.
@@ -650,6 +709,7 @@ views:
 custom_components/ha_mmi/     the integration
 tests/                        pytest-homeassistant-custom-component tests (Linux/WSL),
                               including a loopback tunnel test (fake car + echo server)
+                              and the control socket (pokes, replace, timeout, unload)
 tests/fixtures/               sample payloads (no VIN)
 tests_standalone/             protocol tests, no Home Assistant needed
 ```

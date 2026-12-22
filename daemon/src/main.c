@@ -15,6 +15,7 @@
  */
 #include "car.h"
 #include "conf.h"
+#include "control.h"
 #include "extra.h"
 #include "http.h"
 #include "log.h"
@@ -69,6 +70,16 @@ struct app {
     char reboot_id[CMD_ID_MAX];
     int64_t reboot_next_try, reboot_deadline;
     struct reboot_mark reboot_last; /* in memory, for a reboot_path that cannot be written */
+
+    /* control socket: HA pokes, the daemon pushes at once (ignition on only) */
+    struct control *ctl;
+    int ctl_fails;             /* consecutive failed opens / short-lived connections */
+    int64_t ctl_retry_at;      /* no open attempt before this */
+    int ctl_long_wait;         /* ctl_retry_at is the 10 min wait after a 404/400/401/403 */
+    int ctl_last_http;         /* HTTP status of the last refused upgrade (log it once) */
+    int64_t ctl_up_at;
+    int poke_pending;          /* a poke arrived: push now (CTL_POKE_GAP_MS after the last push) */
+    int last_new_cmds;         /* new commands in the last push response */
 
     int dsi_fd;
     char lbuf[LBUF];
@@ -167,6 +178,23 @@ static const char *extra_state(const struct app *a)
     return a->extra_state == EXTRA_ON ? "ok" : a->extra_state == EXTRA_PAUSED ? "paused" : "none";
 }
 
+/* The control socket may stay open: control=1 in the config, enabled, ignition definitely on,
+ * not parked and no final push running. */
+static int control_keep(const struct app *a)
+{
+    return a->ctl && a->conf.control && a->set.enabled && a->car.ignition == 1 && !a->parked &&
+           !a->final_pending;
+}
+
+/* Control socket state for the status file: off (not wanted now), up, down (wanted, not up:
+ * connecting, waiting for the next attempt, or Home Assistant does not offer it). */
+static const char *control_status(const struct app *a)
+{
+    if (!control_keep(a))
+        return "off";
+    return control_state(a->ctl) == CTL_UP ? "up" : "down";
+}
+
 static void set_state(struct app *a, int st, const char *err)
 {
     if (a->state != st)
@@ -192,13 +220,15 @@ static void status_write(struct app *a, int force)
                  "state=%s\nlast_push_ok=%u\nlast_error=%s\npending_cmds=%d\nignition=%d\n"
                  "version=%s\nenabled=%d\nsend_location=%d\nshow_popups=%d\ninterval_s=%d\n"
                  "parked=%d\ndsi_connected=%d\nboot=%u\nseq=%u\nuptime=%u\ntunnel=%s\n"
-                 "tunnel_allowed=%d\nignition_known=%d\nconnection=%s\nlocation=%s\nextra=%s\n",
+                 "tunnel_allowed=%d\nignition_known=%d\nconnection=%s\nlocation=%s\nextra=%s\n"
+                 "control=%s\n",
                  k_state[a->state], a->last_ok_s, a->last_error, a->car.nres,
                  a->car.ignition == 1, HAMIB_VERSION, a->set.enabled, a->set.send_location,
                  a->set.show_popups, effective_interval(a), a->parked, a->dsi_fd >= 0,
                  a->car.boot, a->car.seq, uptime_s(),
                  a->tun_connecting ? "connecting" : tunnel_state_name(a->tun), a->set.tunnel_allowed,
-                 a->car.ignition >= 0, a->conn ? "kept" : "none", location_state(a), extra_state(a));
+                 a->car.ignition >= 0, a->conn ? "kept" : "none", location_state(a), extra_state(a),
+                 control_status(a));
     if (n > 0 && write_file_atomic(a->conf.status_path, buf, (size_t)n) == 0) {
         a->status_dirty = 0;
         a->status_written = now;
@@ -262,6 +292,8 @@ static void ignition_off_now(struct app *a)
     a->status_dirty = 1;
     if (tunnel_state(a->tun) != TUN_OFF)
         tunnel_close(a->tun, "ignition off", TUN_CLOSE_IGNITION_OFF);
+    control_close(a->ctl, "ignition off", CTL_CLOSE_IGNITION_OFF);
+    a->poke_pending = 0;
     if (a->parked || a->final_pending)
         return;
     a->final_pending = 1;
@@ -306,6 +338,10 @@ static void on_ignition(struct app *a, int prev)
         LOGI("ignition on%s", a->parked ? ": leaving parked mode" : "");
         a->ever_on = 1;
         a->tun_refused_until = 0; /* a refusal for "ignition off" no longer applies */
+        if (!a->ctl_long_wait) { /* a new drive: the control socket starts afresh */
+            a->ctl_fails = 0;
+            a->ctl_retry_at = 0;
+        }
         if (a->parked || a->final_pending) {
             a->parked = 0;
             a->final_pending = 0;
@@ -503,6 +539,7 @@ static int do_push(struct app *a, const char *event, int full, int64_t *deadline
     int len, hlen, rc, n, keep, reused = a->conn != NULL;
     int64_t t0 = now_ms();
 
+    a->last_new_cmds = 0;
     /* ignition_unknown=infer: report "on" while the stream is alive and the sensor unseen */
     a->car.ignition_assume_on = a->conf.ignition_infer && a->last_line_ms &&
                                 t0 - a->last_line_ms < 60000;
@@ -562,6 +599,7 @@ static int do_push(struct app *a, const char *event, int full, int64_t *deadline
     n = car_handle_response(&a->car, a->resp + r.body_off, r.body_len, uptime_s());
     if (n < 0)
         LOGW("push %s: response is not valid JSON", event);
+    a->last_new_cmds = n > 0 ? n : 0;
     LOGI("push %s seq %u ok (%d bytes, %lld ms, %s connection)%s", event, a->car.seq, len,
          (long long)(now_ms() - t0), reused && a->conn ? "kept" : "new", n > 0 ? ", new commands" : "");
     a->last_ok_s = uptime_s();
@@ -668,6 +706,9 @@ static void reboot_go(struct app *a)
          reboot_argv[0], reboot_argv[1], reboot_argv[2], reboot_argv[3], reboot_argv[4]);
     if (tunnel_state(a->tun) != TUN_OFF)
         tunnel_close(a->tun, "rebooting the MMI", TUN_CLOSE_SHUTDOWN);
+    control_close(a->ctl, "rebooting the MMI", CTL_CLOSE_SHUTDOWN);
+    a->ctl_retry_at = now_ms() + 600000; /* not reopened while the unit goes down */
+    a->ctl_long_wait = 1;
     net_close(a->conn);
     a->conn = NULL;
     save_state(a);
@@ -815,6 +856,86 @@ static void tunnel_requests(struct app *a)
     }
 }
 
+/* ---------------- control socket ---------------- */
+
+static uint32_t rnd32(struct app *a)
+{
+    uint32_t r = 0;
+    if (net_random(a->net, (unsigned char *)&r, sizeof r))
+        r = (uint32_t)now_ms();
+    return r;
+}
+
+/* May a new control connection be opened now? Only while it may stay open, after the
+ * startup / ignition_on push went through and while pushes work (state ok: no attempts on a
+ * network that is down, none during the 401 pause), never while a reboot waits. */
+static int control_may_open(const struct app *a, int64_t now)
+{
+    return control_keep(a) && control_state(a->ctl) == CTL_OFF && a->car.startup_done &&
+           !a->ign_on_pending && !a->reboot_pending && a->state == ST_OK && now >= a->ctl_retry_at &&
+           now >= a->backoff_until;
+}
+
+static void control_retry(struct app *a, int64_t delay_ms, int long_wait)
+{
+    a->ctl_retry_at = now_ms() + delay_ms;
+    a->ctl_long_wait = long_wait;
+    a->status_dirty = 1;
+}
+
+/* Open the control socket (blocking, bounded; an ignition off aborts it). A refusal by Home
+ * Assistant (404/400: an integration without the control socket; 401/403) waits 10 minutes,
+ * anything else backs off 2, 5, 15, 30, 60 s with jitter. */
+static void control_connect(struct app *a)
+{
+    char err[200] = "";
+    int http = 0;
+    int64_t dl = now_ms() + (int64_t)(a->conf.net_timeout_s < 10 ? a->conf.net_timeout_s : 10) * 1000;
+    a->status_dirty = 1;
+    if (control_open(a->ctl, &dl, &http, err, sizeof err) == 0) {
+        a->ctl_up_at = now_ms();
+        a->ctl_long_wait = 0;
+        a->ctl_last_http = 0;
+        return;
+    }
+    if (http == 404 || http == 400 || http == 405 || http == 401 || http == 403) {
+        if (http != a->ctl_last_http) {
+            if (http == 401 || http == 403)
+                LOGW("control: refused, HTTP %d (car_token rejected); commands arrive with the next "
+                     "push; next try in 10 min", http);
+            else
+                LOGI("control: not offered by Home Assistant (HTTP %d: ha_mmi older than 0.2.3, or a "
+                     "proxy without WebSocket upgrades); commands arrive with the next push; next try "
+                     "in 10 min", http);
+        } else {
+            LOGD("control: still refused (HTTP %d); next try in 10 min", http);
+        }
+        a->ctl_last_http = http;
+        control_retry(a, 600000, 1);
+        return;
+    }
+    a->ctl_fails++;
+    {
+        int64_t d = control_backoff_ms(a->ctl_fails, rnd32(a));
+        LOGI("control: open failed: %s; next try in %lld.%lld s", err, (long long)(d / 1000),
+             (long long)(d % 1000 / 100));
+        control_retry(a, d, 0);
+    }
+}
+
+/* The control connection ended (HA closed it, no pong, error): reconnect with backoff. A
+ * connection that lasted a minute counts as good: the next attempt waits the first step. */
+static void control_down(struct app *a)
+{
+    int64_t d;
+    if (now_ms() - a->ctl_up_at >= 60000)
+        a->ctl_fails = 0;
+    a->ctl_fails++;
+    d = control_backoff_ms(a->ctl_fails, rnd32(a));
+    LOGI("control: reconnect in %lld.%lld s", (long long)(d / 1000), (long long)(d % 1000 / 100));
+    control_retry(a, d, 0);
+}
+
 static void save_state(struct app *a)
 {
     if (a->conf.state_path[0] && car_state_save(&a->car, a->conf.state_path))
@@ -896,6 +1017,16 @@ static int setup_net(struct app *a)
         tc.ping_s = 30;
         a->tun = tunnel_new(a->net, &tc);
     }
+    {
+        struct control_cfg cc;
+        memset(&cc, 0, sizeof cc);
+        cc.host = a->conf.host;
+        cc.port = a->conf.port;
+        cc.path = a->conf.control_path;
+        cc.token = a->conf.car_token;
+        cc.ping_s = a->conf.control_ping_s;
+        a->ctl = control_new(a->net, &cc);
+    }
     return 0;
 }
 
@@ -968,10 +1099,13 @@ static int setup_run(struct app *a, const char *cfg)
  *  - slow changes and location: at the regular interval;
  *  - heartbeat: heartbeat_s after the last push.
  * Always at least min_gap_ms after the previous push start, after hold_until and after any
- * network/401 backoff. Never while parked. */
+ * network/401 backoff. Never while parked.
+ * A poke from Home Assistant (control socket) asks for a push at once: only CTL_POKE_GAP_MS
+ * after the previous push start (not min_gap_ms), still after hold_until and any backoff.
+ * Pokes that arrive before it starts are one push. */
 static int64_t push_time(struct app *a)
 {
-    int64_t t = NEVER, gate;
+    int64_t t = NEVER, gate, poke = NEVER;
     if (a->parked || a->final_pending) /* the final push has its own schedule */
         return NEVER;
     if (a->reboot_pending) /* so has the push that delivers the reboot_mmi result */
@@ -987,14 +1121,23 @@ static int64_t push_time(struct app *a)
         if (hb < t)
             t = hb;
     }
+    if (a->poke_pending) {
+        poke = a->last_push_try + CTL_POKE_GAP_MS;
+        if (a->hold_until > poke)
+            poke = a->hold_until;
+        if (a->backoff_until > poke)
+            poke = a->backoff_until;
+    }
     if (t == NEVER)
-        return NEVER;
+        return poke;
     gate = a->last_push_try + a->conf.min_gap_ms;
     if (a->hold_until > gate)
         gate = a->hold_until;
     if (a->backoff_until > gate)
         gate = a->backoff_until;
-    return t > gate ? t : gate;
+    if (t < gate)
+        t = gate;
+    return poke < t ? poke : t;
 }
 
 static int run(struct app *a)
@@ -1042,6 +1185,10 @@ static int run(struct app *a)
                 a->status_dirty = 1;
                 if (!a->set.enabled || !a->set.tunnel_allowed)
                     tunnel_close(a->tun, "disabled by settings", TUN_CLOSE_DISABLED);
+                if (!a->set.enabled) {
+                    control_close(a->ctl, "disabled by settings", CTL_CLOSE_DISABLED);
+                    a->poke_pending = 0;
+                }
                 if (was && !a->set.enabled) {
                     dsi_close(a);
                     a->final_pending = 0;
@@ -1160,7 +1307,11 @@ static int run(struct app *a)
                              : a->ign_on_pending  ? "ignition_on"
                                                   : "update";
             int64_t dl = now + (int64_t)a->conf.net_timeout_s * 1000;
-            int rc = do_push(a, ev, !a->car.startup_done, &dl);
+            int poked = a->poke_pending, rc;
+            a->poke_pending = 0; /* every response carries all pending commands */
+            if (poked)
+                LOGD("push for a poke");
+            rc = do_push(a, ev, !a->car.startup_done, &dl);
             after_push(a, rc);
             if (rc == PUSH_OK)
                 a->ign_on_pending = 0;
@@ -1168,6 +1319,10 @@ static int run(struct app *a)
             a->next_push_at = now + (int64_t)effective_interval(a) * 1000;
             /* changes that arrived during the push (or a failed push) open a new window */
             a->fast_due = car_has_fast_changes(&a->car) ? now_ms() + a->conf.coalesce_ms : 0;
+            /* a poke brought new commands: their acks/results follow promptly, once (that push
+             * is no poke push, so this cannot chain) */
+            if (poked && rc == PUSH_OK && a->last_new_cmds > 0 && a->car.nres && !a->fast_due)
+                a->fast_due = now_ms() + a->conf.coalesce_ms;
             if (a->reboot_kick) {
                 /* a reboot_mmi refusal goes out promptly: HA drops the command on the ack, so
                  * this cannot loop (an accepted one is delivered by reboot_step) */
@@ -1177,6 +1332,17 @@ static int run(struct app *a)
             }
             tunnel_requests(a); /* after fast_due: a real tunnel change may schedule a push */
             continue; /* re-evaluate: ignition may have gone off meanwhile */
+        }
+
+        /* control socket: closed whenever it may not stay open (the usual causes, ignition off
+         * and disabled, close it right where they happen); opened when allowed */
+        if (control_state(a->ctl) != CTL_OFF && !control_keep(a)) {
+            control_close(a->ctl, "not allowed now", a->set.enabled ? CTL_CLOSE_IGNITION_OFF : CTL_CLOSE_DISABLED);
+            a->status_dirty = 1;
+        }
+        if (control_may_open(a, now)) {
+            control_connect(a);
+            continue; /* re-evaluate: the open took time */
         }
 
         /* idle kept-alive connection: close it (the server would after ~65 s anyway) */
@@ -1220,24 +1386,42 @@ static int run(struct app *a)
             int tt = tunnel_timeout_ms(a->tun);
             if (tt >= 0 && now + tt < wake)
                 wake = now + tt;
+            tt = control_timeout_ms(a->ctl);
+            if (tt >= 0 && now + tt < wake)
+                wake = now + tt;
+            if (control_keep(a) && control_state(a->ctl) == CTL_OFF && a->ctl_retry_at > now &&
+                a->ctl_retry_at < wake)
+                wake = a->ctl_retry_at;
         }
         timeout = (int)(wake - now);
         if (timeout < 0)
             timeout = 0;
         {
-            int np = 0, nt, rc, tun_state = tunnel_state(a->tun);
+            int np = 0, nt, nc, rc, tun_state = tunnel_state(a->tun);
             if (a->dsi_fd >= 0) {
                 pf[0].fd = a->dsi_fd;
                 pf[0].events = POLLIN;
                 pf[0].revents = 0;
                 np = 1;
             }
-            nt = tunnel_pollfds(a->tun, pf + np, (int)(sizeof pf / sizeof pf[0]) - np);
-            rc = poll(np + nt ? pf : NULL, (nfds_t)(np + nt), timeout);
+            /* the control socket's entry first: tunnel_pollfds wants up to 5 entries */
+            nc = control_pollfd(a->ctl, pf + np);
+            nt = tunnel_pollfds(a->tun, pf + np + nc, (int)(sizeof pf / sizeof pf[0]) - np - nc);
+            rc = poll(np + nc + nt ? pf : NULL, (nfds_t)(np + nc + nt), timeout);
             if (rc > 0 && np && pf[0].revents)
                 dsi_read(a);
+            if (nc && control_state(a->ctl) == CTL_UP) {
+                int ev = control_service(a->ctl, pf + np);
+                if (ev & CTL_EV_POKE) {
+                    LOGI("control: poke from Home Assistant%s", a->poke_pending ? " (one push pending)" : "");
+                    if (!a->parked && !a->final_pending)
+                        a->poke_pending = 1;
+                }
+                if (ev & CTL_EV_DOWN)
+                    control_down(a);
+            }
             if (nt && tunnel_state(a->tun) == TUN_UP)
-                tunnel_service(a->tun, pf + np, nt);
+                tunnel_service(a->tun, pf + np + nc, nt);
             if (tunnel_state(a->tun) != tun_state)
                 a->status_dirty = 1;
         }
@@ -1247,6 +1431,7 @@ static int run(struct app *a)
     net_close(a->conn);
     a->conn = NULL;
     tunnel_close(a->tun, "daemon stopping", TUN_CLOSE_SHUTDOWN);
+    control_close(a->ctl, "daemon stopping", CTL_CLOSE_SHUTDOWN);
     save_state(a);
     status_write(a, 1);
     dsi_close(a);

@@ -2,6 +2,7 @@
  * Usage: unit_tests <fixtures dir>   (run from the repo root: uses conf/ha_sensors.map) */
 #include "car.h"
 #include "conf.h"
+#include "control.h"
 #include "dns.h"
 #include "dsi.h"
 #include "extra.h"
@@ -1234,6 +1235,22 @@ static void test_conf(void)
     CHECK(conf_set(c, "bogus", "1", err, sizeof err) == -1);
     CHECK(conf_finish(c, err, sizeof err) == 0);
     CHECK_STR(c->tunnel_path, "/api/ha_mmi/tunnel");
+    CHECK_STR(c->control_path, "/api/ha_mmi/control");
+    CHECK(c->control == 1 && c->control_ping_s == 45);
+    CHECK(conf_set(c, "control_ping_s", "56", err, sizeof err) == -1); /* nginx: 60 s read timeout */
+    CHECK(conf_set(c, "control_ping_s", "1", err, sizeof err) == -1);
+    CHECK(conf_set(c, "control_ping_s", "20", err, sizeof err) == 0 && c->control_ping_s == 20);
+    CHECK(conf_set(c, "control", "2", err, sizeof err) == -1);
+    CHECK(conf_set(c, "control", "0", err, sizeof err) == 0 && c->control == 0);
+    free(c);
+    c = malloc(sizeof *c); /* explicit paths are kept */
+    conf_defaults(c);
+    CHECK(conf_set(c, "push_url", "https://h.example:8443/hooks/push", err, sizeof err) == 0);
+    CHECK(conf_set(c, "car_token", "abc", err, sizeof err) == 0);
+    CHECK(conf_set(c, "control_path", "/api/x/ctl", err, sizeof err) == 0);
+    CHECK(conf_finish(c, err, sizeof err) == 0);
+    CHECK_STR(c->tunnel_path, "/hooks/tunnel");
+    CHECK_STR(c->control_path, "/api/x/ctl");
     free(c);
 
     settings_defaults(&s);
@@ -1304,6 +1321,38 @@ static void test_ws(void)
     CHECK(ws_decode(f, (size_t)n, 3 + TUNNEL_MAX_DATA, &fin, &op, &pl, &pn) == n && pn == 16387);
     n = ws_encode(f, sizeof f, WS_BIN, hdr, 3, big, TUNNEL_MAX_DATA + 1, mask);
     CHECK(ws_decode(f, (size_t)n, 3 + TUNNEL_MAX_DATA, &fin, &op, &pl, &pn) == -1);
+}
+
+/* ------------------------------------------------------------------ control socket */
+static void test_control(void)
+{
+    static const int steps[] = {2000, 5000, 15000, 30000, 60000, 60000, 60000};
+    int i;
+    /* the poke: {"t":"poke"} in any JSON spelling; anything else is ignored */
+#define POKE(s) control_is_poke(s, strlen(s))
+    CHECK(POKE("{\"t\":\"poke\"}") == 1);
+    CHECK(POKE(" { \"t\" : \"poke\", \"x\": [1, {\"t\": 2}] } ") == 1);
+    CHECK(control_is_poke("{\"t\":\"poke\"}xyz", 12) == 1); /* only n bytes count */
+    CHECK(POKE("{\"t\":\"poke\"}garbage") == 0);
+    CHECK(POKE("{\"t\":\"pokes\"}") == 0);
+    CHECK(POKE("{\"t\":\"reboot\"}") == 0);
+    CHECK(POKE("{\"type\":\"poke\"}") == 0);
+    CHECK(POKE("{\"t\":1}") == 0);
+    CHECK(POKE("[\"poke\"]") == 0);
+    CHECK(POKE("poke") == 0);
+    CHECK(POKE("") == 0);
+    CHECK(POKE("{\"t\":\"poke\"") == 0); /* truncated */
+#undef POKE
+    /* reconnect backoff: 2, 5, 15, 30, 60 s, + 0..25 % jitter */
+    for (i = 0; i < 7; i++) {
+        int64_t lo = control_backoff_ms(i + 1, 0), hi = control_backoff_ms(i + 1, 1000);
+        CHECK(lo == steps[i] && hi == steps[i] + steps[i] / 4);
+        CHECK(control_backoff_ms(i + 1, 0xffffffffu) >= lo && control_backoff_ms(i + 1, 0xffffffffu) <= hi);
+        CHECK(control_backoff_ms(i + 1, 12345u) >= lo && control_backoff_ms(i + 1, 12345u) <= hi);
+    }
+    CHECK(control_backoff_ms(0, 0) == 2000 && control_backoff_ms(-3, 0) == 2000);
+    CHECK(control_backoff_ms(1, 500) == 2250);
+    CHECK(CTL_POKE_GAP_MS >= 500);
 }
 
 /* ------------------------------------------------------------------ dns */
@@ -1699,6 +1748,7 @@ int main(int argc, char **argv)
     test_http();
     test_conf();
     test_ws();
+    test_control();
     test_dns();
     test_events(fx);
     test_hold();

@@ -16,6 +16,8 @@ void conf_defaults(struct conf *c)
     c->tunnel_target_port = 22;
     c->tunnel_idle_s = 600;
     c->tunnel_open_timeout_s = 15;
+    c->control = 1;
+    c->control_ping_s = 45;
     scopy(c->map_path, sizeof c->map_path, HAMIB_DIR "/ha_sensors.map", (size_t)-1);
     c->interval_s = 30;
     c->heartbeat_s = 60;
@@ -100,6 +102,9 @@ int conf_set(struct conf *c, const char *key, const char *val, char *err, size_t
     INT("tunnel_target_port", tunnel_target_port, 1, 65535)
     INT("tunnel_idle_s", tunnel_idle_s, 10, 86400)
     INT("tunnel_open_timeout_s", tunnel_open_timeout_s, 3, 60)
+    INT("control", control, 0, 1)
+    STR("control_path", control_path)
+    INT("control_ping_s", control_ping_s, 2, 55)
     INT("interval_s", interval_s, 1, 3600)
     INT("heartbeat_s", heartbeat_s, 0, 3600)
     INT("final_timeout_s", final_timeout_s, 1, 10)
@@ -212,6 +217,22 @@ int parse_url(const char *url, char *host, size_t hsz, char *port, size_t psz, c
     return 0;
 }
 
+/* dst empty: the push path with its last segment replaced by name (/api/ha_mmi/<name>). */
+static int sibling_path(char *dst, size_t dsz, const char *push_path, const char *name)
+{
+    char *slash;
+    if (dst[0])
+        return 0;
+    scopy(dst, dsz, push_path, (size_t)-1);
+    slash = strrchr(dst, '/');
+    if (slash)
+        slash[1] = 0;
+    if (strlen(dst) + strlen(name) + 1 > dsz)
+        return -1;
+    strcat(dst, name);
+    return 0;
+}
+
 int conf_finish(struct conf *c, char *err, size_t errsz)
 {
     if (!c->push_url[0]) {
@@ -231,17 +252,10 @@ int conf_finish(struct conf *c, char *err, size_t errsz)
         snprintf(err, errsz, "car_id is not set");
         return -1;
     }
-    if (!c->tunnel_path[0]) {
-        char *slash;
-        scopy(c->tunnel_path, sizeof c->tunnel_path, c->path, (size_t)-1);
-        slash = strrchr(c->tunnel_path, '/');
-        if (slash)
-            slash[1] = 0;
-        if (strlen(c->tunnel_path) + 7 > sizeof c->tunnel_path) {
-            snprintf(err, errsz, "push_url path too long");
-            return -1;
-        }
-        strcat(c->tunnel_path, "tunnel");
+    if (sibling_path(c->tunnel_path, sizeof c->tunnel_path, c->path, "tunnel") ||
+        sibling_path(c->control_path, sizeof c->control_path, c->path, "control")) {
+        snprintf(err, errsz, "push_url path too long");
+        return -1;
     }
     return 0;
 }

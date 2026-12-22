@@ -22,13 +22,20 @@ last_push_ok=<uptime s of the last accepted push, 0 = never>
 last_error=<text>
 ignition=0|1   ignition_known=0|1   parked=0|1   dsi_connected=0|1
 tunnel=off|connecting|up   connection=kept|none   version=...
+control=off|down|up
 ```
 
 - `offline`: the last push failed on the network (no data connection, DNS, timeout);
 - `auth_error`: Home Assistant answered 401/403 (wrong token, entry disabled, IP banned); the
   daemon waits 10 minutes before trying again;
 - `error`: TLS/certificate or other HTTP errors (see `last_error`);
-- `dsi_connected=0`: the tracer port is not answering (tracer not enabled, or the HMI not up yet).
+- `dsi_connected=0`: the tracer port is not answering (tracer not enabled, or the HMI not up yet);
+- `control=down` with the ignition on: the control socket is not connected, so commands from
+  Home Assistant wait for the next regular push (up to a minute) instead of arriving at once.
+  The log says why: "not offered by Home Assistant (HTTP 404 ...)" means an integration older
+  than 0.2.3 or a proxy that does not pass WebSocket upgrades on `/api/` (retried every
+  10 minutes); "no pong" means the connection died on the way (reconnected with backoff).
+  `control=off` is normal with the ignition off.
 
 ## Nothing arrives in Home Assistant
 

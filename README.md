@@ -14,7 +14,8 @@ over the MMI's own LTE connection. No OBD dongle, no cloud service, no Audi acco
   tracer (DSITracer), maps the values to sensors and pushes changes to Home Assistant over HTTPS.
   It never keeps the head unit awake: one last update at ignition off, then silence.
 - **`ha_mmi`**, a Home Assistant custom integration (HACS compatible), receives the pushes,
-  creates the entities, and can send messages and open an on-demand SSH tunnel to the car.
+  creates the entities, and can send messages and open an on-demand SSH tunnel to the car. While
+  the ignition is on, commands reach the car in about 1–2 s.
 - An **SD-card installer** for the M.I.B. green menu: installs, updates, checks and removes
   everything **without an Ethernet adapter and without SSH**.
 
@@ -76,7 +77,7 @@ Uninstall: write `uninstall` in `ha_mmi/action.txt` on the card and run the scri
 | [SECURITY.md](docs/SECURITY.md) | token, TLS without a clock, tunnel listener, M.I.B. SSH, tracer ports |
 | [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | status file, logs, common problems, the battery popup |
 | [EXTRAS.md](docs/EXTRAS.md) | optional: USB Ethernet adapter, diagnosis, SSH hardening |
-| [PROTOCOL.md](docs/PROTOCOL.md) | the push / command / tunnel protocol |
+| [PROTOCOL.md](docs/PROTOCOL.md) | the push / command / control socket / tunnel protocol |
 | [DEVELOPMENT.md](docs/DEVELOPMENT.md) | building, tests, decoder tools, adding sensors, releases |
 | [research/](docs/research/README.md) | research notes on the head unit: DSI fields, power, network, security, USB Ethernet |
 | [daemon/README.md](daemon/README.md) | the daemon in detail: every option, behaviour, tests |

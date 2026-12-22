@@ -111,6 +111,20 @@ class FakeHA:
         self.ws_pause = False      # stop reading the WebSocket (HA side congested)
         self.ws_pongs = queue.Queue()
         self.ws_out = queue.Queue()
+        # control socket (/api/ha_mmi/control): accepted like a current integration unless
+        # control_mode is "404" (an integration without it)
+        self.control_mode = "ok"
+        self.ctl_attempts = 0      # upgrade requests on the control path (any answer)
+        self.ctl_headers = None
+        self.ctl_n = 0             # control connections accepted (101)
+        self.ctl_up = None         # number of the connection that is up, None = none
+        self.ctl_open_times = []   # time.time() of each accepted connection
+        self.ctl_closed_times = []  # time.time() each connection ended
+        self.ctl_close = None      # (code, reason) of the car's last close frame
+        self.ctl_pings = 0         # pings from the car (answered with a pong)
+        self.ctl_blackhole = None  # this connection stops reading/answering (still open)
+        self.ctl_out = queue.Queue()
+        self.delivered_at = {}     # command id -> time.time() of the response that carried it
         self.lock = threading.Lock()
         self.stop = False
         threading.Thread(target=self._accept, daemon=True).start()
@@ -208,6 +222,8 @@ class FakeHA:
             self.pushes.append((hdr, j, cid))
             self.push_times.append(time.time())
             cmds, self.commands = self.commands, []
+            for c in cmds:
+                self.delivered_at.setdefault(c["id"], time.time())
             if cmds and self.mode_after_cmds:
                 self.mode, self.mode_after_cmds = self.mode_after_cmds, None
             if self.tunnel_switch:
@@ -219,6 +235,8 @@ class FakeHA:
 
     # ---- WebSocket (server side: unmasked frames out, masked frames in)
     def _websocket(self, s, path, hdr, rest):
+        if path == "/api/ha_mmi/control":
+            return self._control(s, hdr, rest)
         self.ws_headers = hdr
         if path != "/api/ha_mmi/tunnel" or hdr.get("authorization") != "Bearer " + TOKEN:
             s.sendall(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
@@ -287,6 +305,110 @@ class FakeHA:
             pass
         self.ws = None
         self.ws_closed.set()
+
+    # ---- control socket: HA sends pokes (text) and answers pings; one thread per connection
+    def _control(self, s, hdr, rest):
+        with self.lock:
+            self.ctl_attempts += 1
+            self.ctl_headers = hdr
+        if hdr.get("authorization") != "Bearer " + TOKEN:
+            s.sendall(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+            return
+        if self.control_mode == "404":  # like Home Assistant without the view
+            s.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 14\r\n\r\n"
+                      b"404: Not Found")
+            return
+        acc = base64.b64encode(hashlib.sha1((hdr["sec-websocket-key"] + GUID).encode()).digest()).decode()
+        s.sendall(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                   f"Sec-WebSocket-Accept: {acc}\r\n\r\n").encode())
+        out = queue.Queue()
+        with self.lock:
+            self.ctl_n += 1
+            me = self.ctl_n
+            self.ctl_open_times.append(time.time())
+            self.ctl_out = out
+            self.ctl_up = me
+        buf = bytearray(rest)
+        try:
+            done = False
+            while not done and not self.stop:
+                if self.ctl_blackhole == me:  # "dead": neither read nor answer, keep it open
+                    time.sleep(0.05)
+                    continue
+                try:
+                    item = out.get_nowait()
+                except queue.Empty:
+                    item = None
+                if isinstance(item, tuple):  # ("close", reason): HA ends the connection
+                    pl = struct.pack(">H", 1000) + item[1].encode()
+                    s.settimeout(1)
+                    s.sendall(bytes([0x88, len(pl)]) + pl)
+                    end = time.time() + 1
+                    while time.time() < end:  # the car's reply
+                        try:
+                            if not s.recv(4096):
+                                break
+                        except (socket.timeout, ssl.SSLWantReadError):
+                            pass
+                    break
+                if item:
+                    s.settimeout(1)
+                    s.sendall(item)
+                s.settimeout(0.02)
+                try:
+                    d = s.recv(4096)
+                    if not d:
+                        break
+                    buf += d
+                except (socket.timeout, ssl.SSLWantReadError):
+                    pass
+                while True:
+                    fr = self._parse(buf)
+                    if fr is None:
+                        break
+                    fin, op, masked, payload, used = fr
+                    del buf[:used]
+                    if op == 0x8:
+                        code = struct.unpack(">H", payload[:2])[0] if len(payload) >= 2 else None
+                        with self.lock:
+                            self.ctl_close = (code, payload[2:].decode("utf-8", "replace"))
+                        try:
+                            s.settimeout(1)
+                            s.sendall(bytes([0x88, len(payload[:2])]) + payload[:2])
+                        except (OSError, ssl.SSLError):
+                            pass
+                        done = True
+                        break
+                    if op == 0x9:
+                        with self.lock:
+                            self.ctl_pings += 1
+                        s.settimeout(1)
+                        s.sendall(bytes([0x8A, len(payload)]) + payload)
+        except (OSError, ssl.SSLError):
+            pass
+        finally:
+            with self.lock:
+                if self.ctl_up == me:
+                    self.ctl_up = None
+                self.ctl_closed_times.append(time.time())
+            if self.ctl_blackhole != me:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+    def poke(self, n=1):
+        """Queue n pokes as one write (they reach the car in one read)."""
+        frame = b'{"t":"poke"}'
+        self.ctl_out.put((bytes([0x81, len(frame)]) + frame) * n)
+
+    def ctl_kick(self, reason="test"):
+        """HA closes the control connection (close frame 1000 + reason)."""
+        self.ctl_out.put(("close", reason))
+
+    def delivered(self, cid):
+        with self.lock:
+            return self.delivered_at.get(cid)
 
     @staticmethod
     def _parse(buf):
@@ -666,6 +788,7 @@ def test_daemon(hamib, tmp):
             check(False, "ping answered with pong")
         r = wait_for(lambda: ha.find_push(lambda j: "t1" in j.get("ack", [])), 5)
         check(r and r[1]["results"]["t1"]["ok"] is True, "tunnel_open acked ok")
+        check(ha.ctl_up is not None and ha.ctl_n == 1, "control socket up alongside the tunnel (one connection)")
         cids = [c for (h, j, c) in ha.pushes]
         check(len(cids) >= 4 and len(set(cids)) == 1,
               f"{len(cids)} pushes over one kept-alive HTTPS connection")
@@ -1809,6 +1932,262 @@ def test_extra(hamib, tmp):
         ha.close()
 
 
+# --------------------------------------------------------------------------- control socket
+
+def stop_proc(p):
+    p.send_signal(signal.SIGTERM)
+    try:
+        return p.wait(timeout=8)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        return None
+
+
+def push_after(ha, t, start=0):
+    """Index of the first push HA received at or after time t, else None."""
+    with ha.lock:
+        for i in range(start, len(ha.push_times)):
+            if ha.push_times[i] >= t:
+                return i
+    return None
+
+
+def test_control(hamib, tmp):
+    print("control socket: opened with the ignition on, pokes, keep-alive, reconnect, close reasons")
+    ha = FakeHA("leaf_ec_chain.pem", "leaf_ec.key")
+    dsi = FakeDSI()
+    echo = Echo()
+    conf = f"{tmp}/ctl.conf"
+    st = f"{tmp}/status"
+    write_conf(conf, **base_conf(tmp, ha, dsi.port, echo.port, control_ping_s=2))
+    coal, gap = ms(1500) / 1000, ms(2000) / 1000
+    proc = subprocess.Popen([hamib, "-c", conf])
+    try:
+        check(wait_for(lambda: dsi.client, 5), "connects")
+        dsi.send(fuel(60))
+        check(wait_for(lambda: ha.find_push(lambda j: j["event"] == "startup"), 6), "startup push, ignition unknown")
+        time.sleep(2.5)
+        check(ha.ctl_attempts == 0, "no control socket while the ignition is unknown")
+        check(status(st).get("control") == "off", f"status control=off ({status(st).get('control')})")
+
+        # ---- ignition on: opened after the ignition_on push
+        dsi.send(CLAMP_ON)
+        r = wait_for(lambda: ha.find_push(lambda j: j["event"] == "ignition_on"), 6)
+        check(r, "ignition_on push")
+        check(wait_for(lambda: ha.ctl_up, 4), "control socket opened with the ignition on")
+        check(r and ha.ctl_open_times and ha.ctl_open_times[0] >= ha.push_times[r[0]],
+              "opened after the ignition_on push went through")
+        check((ha.ctl_headers or {}).get("authorization") == "Bearer " + TOKEN, "control uses the car_token")
+        check(wait_for(lambda: status(st).get("control") == "up", 4), "status control=up")
+
+        # ---- keep-alive: a ping every control_ping_s (2 s here, 45 s by default)
+        p0 = ha.ctl_pings
+        time.sleep(4.6)
+        check(ha.ctl_pings - p0 >= 2 and ha.ctl_n == 1,
+              f"keep-alive: {ha.ctl_pings - p0} pings in 4.6 s, answered, same connection")
+
+        # ---- a command queued in HA + poke: delivered at once
+        time.sleep(gap + 0.2)
+        n0 = len(ha.pushes)
+        ha.commands = [{"id": "m1", "type": "message", "text": "poke test", "ttl_s": 600}]
+        t0 = time.time()
+        ha.poke()
+        d = wait_for(lambda: ha.delivered("m1"), 3)
+        check(d and d - t0 < 1.0, f"command delivered {d - t0 if d else -1:.2f} s after the poke (no wait "
+                                  "for the 30 s interval)")
+        r = wait_for(lambda: ha.find_push(lambda j: "m1" in j.get("ack", []), n0), 6)
+        check(r and ha.push_times[r[0]] - t0 < max(coal, gap) + 1.5,
+              f"its ack follows promptly ({ha.push_times[r[0]] - t0 if r else -1:.1f} s)")
+        check(r and r[1]["results"]["m1"]["ok"], "message executed")
+        time.sleep(coal + gap + 0.5)
+        check(len(ha.pushes) - n0 == 2, f"poke push + ack push, nothing more ({len(ha.pushes) - n0})")
+
+        # ---- a poke right after a push: CTL_POKE_GAP_MS (0.5 s), not min_gap_ms
+        n1 = len(ha.pushes)
+        dsi.send(fuel(55))
+        r = wait_for(lambda: ha.find_push(lambda j: j["sensors"].get("fuel_level") == 55, n1), 5)
+        ha.poke()
+        check(r and wait_for(lambda: len(ha.pushes) > r[0] + 1, 4), "poke push after a push")
+        if r and len(ha.pushes) > r[0] + 1:
+            dt = ha.push_times[r[0] + 1] - ha.push_times[r[0]]
+            # 0.5 s, not min_gap_ms (2 s; with HAMIB_E2E_TIME_SCALE=0.25 both are 0.5 s)
+            check(0.4 <= dt < max(1.0, min(1.5, gap)), f"... {dt:.2f} s after it (gap 0.5 s)")
+
+        # ---- several pokes within the gap: one push
+        time.sleep(gap + 0.5)
+        n2 = len(ha.pushes)
+        dsi.send(fuel(54))
+        r = wait_for(lambda: ha.find_push(lambda j: j["sensors"].get("fuel_level") == 54, n2), 5)
+        ha.poke(5)  # five in one write
+        time.sleep(0.12)
+        ha.poke()
+        time.sleep(0.12)
+        ha.poke(2)
+        time.sleep(2.5)
+        check(r and len(ha.pushes) - r[0] - 1 == 1, f"8 pokes within 0.3 s -> {len(ha.pushes) - r[0] - 1 if r else -1} push")
+
+        # ---- tunnel alongside: tunnel_open + poke opens it at once, both sockets up
+        ha.ws_closed.clear()
+        ha.commands = [{"id": "t1", "type": "tunnel_open", "ttl_s": 120}]
+        t0 = time.time()
+        ha.poke()
+        check(wait_for(lambda: ha.ws is not None, 4), "tunnel_open with a poke: tunnel up")
+        check(time.time() - t0 < 2.5, f"... {time.time() - t0:.1f} s after the poke")
+        ha.mux(0x01, 1)
+        check(ha.ws_get() == (0x04, 1, b""), "tunnel OPEN -> OPEN_OK with the control socket up")
+        ha.mux(0x02, 1, b"both")
+        check(ha.ws_get() == (0x02, 1, b"both"), "tunnel data relayed")
+        check(ha.ctl_n == 1 and ha.ctl_up == 1, "control socket unaffected by the tunnel")
+        ha.commands = [{"id": "t2", "type": "tunnel_close", "ttl_s": 120}]
+        ha.poke()
+        check(wait_for(lambda: ha.ws_closed.is_set(), 4) and ha.ws_close == (1000, "tunnel_close"),
+              f"tunnel_close with a poke: tunnel closed ({ha.ws_close})")
+
+        # ---- HA drops the connection: reconnect with backoff 2 s, then 5 s (+ 0..25 % jitter)
+        time.sleep(0.5)
+        c0 = ha.ctl_n
+        tk = time.time()
+        ha.ctl_kick("test")
+        check(wait_for(lambda: ha.ctl_n > c0, 6), "reconnected after HA closed the control socket")
+        dt = ha.ctl_open_times[-1] - tk
+        check(1.9 <= dt <= 2.5 + 1.0, f"... after {dt:.1f} s (first step 2 s)")
+        check(wait_for(lambda: status(st).get("control") == "up", 4), "status control=up again")
+        tk = time.time()
+        ha.ctl_kick("test")
+        check(wait_for(lambda: ha.ctl_n > c0 + 1, 10), "reconnected again")
+        dt = ha.ctl_open_times[-1] - tk
+        check(4.9 <= dt <= 6.25 + 1.0, f"... after {dt:.1f} s (a short-lived connection: next step 5 s)")
+        check(ha.attempts == len(ha.pushes), "pushes unaffected")
+
+        # ---- ignition off: closed with "ignition_off" before the final push, nothing while parked
+        time.sleep(0.5)
+        n3 = len(ha.pushes)
+        dsi.send(CLAMP_OFF)
+        r = wait_for(lambda: ha.find_push(lambda j: j["event"] == "ignition_off", n3), 6)
+        check(r, "ignition_off push")
+        check(wait_for(lambda: ha.ctl_close == (1000, "ignition_off"), 3),
+              f"control closed with 1000 'ignition_off' ({ha.ctl_close})")
+        check(r and ha.ctl_closed_times and ha.ctl_closed_times[-1] <= ha.push_times[r[0]] + 0.05,
+              "... before the ignition_off push")
+        check(wait_for(lambda: status(st).get("parked") == "1" and status(st).get("control") == "off", 4),
+              "parked, status control=off")
+        a1, c1, n4 = ha.ctl_attempts, ha.ctl_n, len(ha.pushes)
+        time.sleep(4.5)
+        check(ha.ctl_attempts == a1 and len(ha.pushes) == n4, "parked: no control socket, no push")
+
+        # ---- ignition on again: a new control connection after the ignition_on push
+        dsi.send(CLAMP_ON)
+        r = wait_for(lambda: ha.find_push(lambda j: j["event"] == "ignition_on", n4), 6)
+        check(r and wait_for(lambda: ha.ctl_n > c1, 4), "ignition on: control socket opened again")
+
+        # ---- disabled: closed with "disabled"; enabled: opened again
+        with open(f"{tmp}/settings.conf", "w") as f:
+            f.write("enabled=0\n")
+        check(wait_for(lambda: ha.ctl_close == (1000, "disabled"), 4),
+              f"enabled=0: control closed with 1000 'disabled' ({ha.ctl_close})")
+        check(wait_for(lambda: status(st).get("control") == "off", 5), "status control=off while disabled")
+        c2 = ha.ctl_n
+        time.sleep(2)
+        check(ha.ctl_n == c2, "not reopened while disabled")
+        with open(f"{tmp}/settings.conf", "w") as f:
+            f.write("enabled=1\n")
+        check(wait_for(lambda: ha.ctl_n > c2, 8), "enabled=1: control socket opened again")
+        check(wait_for(lambda: status(st).get("control") == "up", 5), "status control=up")
+    finally:
+        rc = stop_proc(proc)
+    check(rc == 0, "SIGTERM: clean exit")
+    check(wait_for(lambda: ha.ctl_close == (1000, "shutdown"), 2), f"SIGTERM: closed with 'shutdown' ({ha.ctl_close})")
+    log = open(f"{tmp}/hamib.log", errors="replace").read()
+    check(TOKEN not in log, "car_token never written to the log")
+    check("control: poke from Home Assistant" in log and "control: up" in log, "pokes and connections logged")
+    ha.close()
+
+
+def test_control_dead(hamib, tmp):
+    print("control socket: black-holed (no pong) -> commands still arrive with the regular push; 404")
+    ha = FakeHA("leaf_ec_chain.pem", "leaf_ec.key")
+    dsi = FakeDSI()
+    conf = f"{tmp}/dead.conf"
+    st = f"{tmp}/status"
+    # the regular cadence: heartbeat_s (60 s by default) and interval_s, here 4 s each
+    write_conf(conf, **base_conf(tmp, ha, dsi.port, 1, control_ping_s=2, heartbeat_s=4, interval_s=4))
+    proc = subprocess.Popen([hamib, "-c", conf])
+    try:
+        check(wait_for(lambda: dsi.client, 5), "connects")
+        dsi.send([CLAMP_ON, fuel(60)])
+        check(wait_for(lambda: ha.find_push(lambda j: j["event"] == "startup"), 6), "startup push")
+        check(wait_for(lambda: ha.ctl_up == 1, 4), "control socket up")
+        time.sleep(3)
+        p0 = ha.ctl_pings
+
+        # ---- black hole: HA stops reading and answering, the connection stays open
+        tb = time.time()
+        ha.ctl_blackhole = 1
+        ha.commands = [{"id": "m2", "type": "message", "text": "via the heartbeat", "ttl_s": 600}]
+        ha.poke()  # never sent: HA's side is dead
+        d = wait_for(lambda: ha.delivered("m2"), 7)
+        check(d and d - tb <= 4 + 1.5, f"command still delivered by the regular push ({d - tb if d else -1:.1f} s)")
+        s = status(st)
+        check(s.get("control") == "up", f"... while the dead socket is not detected yet (control={s.get('control')})")
+        check(wait_for(lambda: status(st).get("control") == "down", 20), "no pong: status control=down")
+        dt = time.time() - tb
+        check(10 <= dt <= 19, f"... {dt:.1f} s after the black hole (2 pings + 10 s = 14 s after the last pong)")
+        log = open(f"{tmp}/hamib.log", errors="replace").read()
+        check("no pong" in log and "control: closed (no pong" in log, "dead control socket logged")
+        nb = push_after(ha, tb)
+        pushes = len(ha.pushes) - nb if nb is not None else 0
+        check(pushes >= int(dt / 4) - 1, f"regular pushes went on meanwhile ({pushes} in {dt:.0f} s, every 4 s)")
+        check(wait_for(lambda: ha.ctl_n == 2, 5), "reconnected after the backoff")
+        check(wait_for(lambda: status(st).get("control") == "up", 4), "status control=up again")
+        ha.commands = [{"id": "m3", "type": "message", "text": "poke again", "ttl_s": 600}]
+        t0 = time.time()
+        ha.poke()
+        d = wait_for(lambda: ha.delivered("m3"), 3)
+        check(d and d - t0 < 1.0, f"pokes work again ({d - t0 if d else -1:.2f} s)")
+    finally:
+        rc = stop_proc(proc)
+    check(rc == 0, "SIGTERM: clean exit")
+
+    # ---- a new daemon with an old integration: 404 -> today's behaviour, retried rarely
+    ha.control_mode = "404"
+    a0, n0, k0 = ha.ctl_attempts, len(ha.pushes), dsi.connects
+    proc = subprocess.Popen([hamib, "-c", conf])
+    try:
+        check(wait_for(lambda: dsi.connects > k0 and dsi.client, 5), "404: connects")
+        dsi.send([CLAMP_ON, fuel(61)])
+        r = wait_for(lambda: ha.find_push(lambda j: j["event"] == "startup", n0), 8)
+        check(r, "404: startup push")
+        check(wait_for(lambda: ha.ctl_attempts == a0 + 1, 4), "404: one upgrade attempt")
+        check(wait_for(lambda: status(st).get("control") == "down", 4), "404: status control=down")
+        ha.commands = [{"id": "m4", "type": "message", "text": "no control socket", "ttl_s": 600}]
+        t0 = time.time()
+        d = wait_for(lambda: ha.delivered("m4"), 7)
+        check(d and d - t0 <= 4 + 1.5, f"404: command delivered by the regular push ({d - t0 if d else -1:.1f} s)")
+        time.sleep(4)
+        check(ha.ctl_attempts == a0 + 1, "404: no retry within minutes (next try after 10 min)")
+        check(status(st).get("state") == "ok", "404: pushes ok, no error state")
+        log = open(f"{tmp}/hamib.log", errors="replace").read()
+        check("not offered by Home Assistant (HTTP 404" in log, "404 logged once as 'not offered'")
+    finally:
+        rc = stop_proc(proc)
+    check(rc == 0, "404: clean exit")
+
+    # ---- control=0 in the config: never opened
+    ha.control_mode = "ok"
+    write_conf(conf, **base_conf(tmp, ha, dsi.port, 1, control=0, heartbeat_s=4))
+    a0, n0, k0 = ha.ctl_attempts, len(ha.pushes), dsi.connects
+    proc = subprocess.Popen([hamib, "-c", conf])
+    try:
+        check(wait_for(lambda: dsi.connects > k0 and dsi.client, 5), "control=0: connects")
+        dsi.send([CLAMP_ON, fuel(62)])
+        check(wait_for(lambda: ha.find_push(lambda j: j["event"] == "startup", n0), 8), "control=0: startup push")
+        time.sleep(3)
+        check(ha.ctl_attempts == a0 and status(st).get("control") == "off", "control=0: no control socket, control=off")
+    finally:
+        stop_proc(proc)
+    ha.close()
+
+
 def _map_ids():
     ids = set()
     with open(os.path.join(ROOT, "conf", "ha_sensors.map"), encoding="utf-8") as f:
@@ -1837,6 +2216,8 @@ SCENARIOS = {
     "reboot": test_reboot,
     "location": test_location,
     "extra": test_extra,
+    "control": test_control,
+    "control_dead": test_control_dead,
 }
 QUICK = ["fixtures", "tls", "events", "flap"]  # smoke set for `make test-quick`
 

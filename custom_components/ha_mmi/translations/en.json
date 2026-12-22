@@ -66,6 +66,17 @@
       },
       "tunnel": {
         "name": "Tunnel"
+      },
+      "control_link": {
+        "name": "Control link",
+        "state_attributes": {
+          "connected_since": {
+            "name": "Connected since"
+          },
+          "pokes_sent": {
+            "name": "Pokes sent"
+          }
+        }
       }
     },
     "switch": {

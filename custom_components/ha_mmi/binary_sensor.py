@@ -14,6 +14,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .car import KEY_IGNITION, AudiCar, AudiMmiConfigEntry
+from .control import KEY_CONTROL
 from .entity import AudiMmiDataEntity, AudiMmiEntity, async_setup_dynamic
 from .protocol import KIND_BINARY_SENSOR
 from .sensor import default_name
@@ -51,7 +52,13 @@ async def async_setup_entry(
 ) -> None:
     """Set up the binary sensors of a car."""
     car = entry.runtime_data
-    async_add_entities([AudiMmiIgnitionSensor(car), AudiMmiTunnelSensor(car)])
+    async_add_entities(
+        [
+            AudiMmiIgnitionSensor(car),
+            AudiMmiTunnelSensor(car),
+            AudiMmiControlLinkSensor(car),
+        ]
+    )
     async_setup_dynamic(
         hass, entry, KIND_BINARY_SENSOR, AudiMmiDataBinarySensor, async_add_entities
     )
@@ -95,6 +102,29 @@ class AudiMmiTunnelSensor(AudiMmiEntity, BinarySensorEntity):
             "listen": tunnel.listen,
             "channels": tunnel.channel_count,
             "connected_since": tunnel.connected_since,
+        }
+
+
+class AudiMmiControlLinkSensor(AudiMmiEntity, BinarySensorEntity):
+    """On while the car's control socket is connected (commands reach it at once)."""
+
+    _attr_translation_key = "control_link"
+    _attr_device_class = BinarySensorDeviceClass.CONNECTIVITY
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, car: AudiCar) -> None:
+        """Initialise."""
+        super().__init__(car, KEY_CONTROL)
+        self._attr_unique_id = f"{car.unique_prefix}_control_link"
+        self._refresh()
+
+    @callback
+    def _refresh(self) -> None:
+        control = self._car.control
+        self._attr_is_on = control.is_up
+        self._attr_extra_state_attributes = {
+            "connected_since": control.connected_since,
+            "pokes_sent": control.pokes_sent,
         }
 
 

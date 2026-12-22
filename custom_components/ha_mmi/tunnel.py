@@ -225,6 +225,8 @@ class CarTunnel:
         if on:
             _LOGGER.info("%s: SSH tunnel requested (%s)", self.car.name, reason)
             self._fire("requested", reason=reason)
+            # tunnel_open rides on the next push response: ask for it now.
+            self.car.control.poke("tunnel_open")
         else:
             _LOGGER.info("%s: SSH tunnel cancelled (%s)", self.car.name, reason)
             self._fire("cancelled", reason=reason)

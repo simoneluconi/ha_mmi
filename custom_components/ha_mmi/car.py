@@ -46,6 +46,7 @@ from .protocol import (
     SchemaItem,
     is_stale,
 )
+from .control import CarControl
 from .tunnel import CarTunnel
 
 _LOGGER = logging.getLogger(__name__)
@@ -117,6 +118,7 @@ class AudiCar:
         self.reboot: dict[str, Any] = {}
         self._reboot_timer: CALLBACK_TYPE | None = None
         self.tunnel = CarTunnel(hass, self)
+        self.control = CarControl(hass, self)
         # Set by async_setup_entry from device_registry.async_get_or_create;
         # avoids identifier lookups (async_get_device is deprecated in 2026).
         self.device_id: str | None = None
@@ -278,6 +280,10 @@ class AudiCar:
             )
         # Commands are rare and must survive a restart: save soon.
         self.schedule_save(1)
+        # Every queued command (services, button, tunnel_close, any future
+        # one) pokes the car, which then pushes at once and gets it in the
+        # response; without a control socket it waits for the next push.
+        self.control.poke(cmd_type)
         return cmd
 
     @callback
@@ -597,4 +603,5 @@ class AudiCar:
             "stats": dict(self.stats),
             "reboot": dict(self.reboot),
             "tunnel": self.tunnel.diagnostics(),
+            "control": self.control.diagnostics(),
         }

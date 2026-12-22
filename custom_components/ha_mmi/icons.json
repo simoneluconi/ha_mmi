@@ -18,6 +18,12 @@
         "state": {
           "on": "mdi:lan-connect"
         }
+      },
+      "control_link": {
+        "default": "mdi:link-variant-off",
+        "state": {
+          "on": "mdi:link-variant"
+        }
       }
     },
     "switch": {

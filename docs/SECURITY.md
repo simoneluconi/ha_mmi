@@ -7,8 +7,9 @@ and the evidence behind each point: [research/security.md](research/security.md)
 
 - The integration generates a random token per car (256 bits, `secrets.token_urlsafe(32)`).
   It is **not** a Home Assistant access token: it only lets its holder push data for that car,
-  read that car's queued commands (e.g. message texts) and, while the tunnel switch is on, act
-  as the car on the tunnel endpoint. It gives no other access to Home Assistant.
+  read that car's queued commands (e.g. message texts), hold that car's control socket (see
+  below) and, while the tunnel switch is on, act as the car on the tunnel endpoint. It gives no
+  other access to Home Assistant.
 - On the car it lives only in `/mnt/ota/app/hamib/hamib.conf` (mode 600). It is sent only in the
   `Authorization` header over verified TLS and never written to the log or to the SD installer's
   `status.txt`.
@@ -31,6 +32,33 @@ and the evidence behind each point: [research/security.md](research/security.md)
   your intermediate's public key with `pin_sha256` (see [daemon/README.md](../daemon/README.md),
   "Security notes", for how to compute it; pin several of Let's Encrypt's intermediates or the
   pin will break at the next rotation); you can use your own CA with `ca_file`.
+
+## Control socket
+
+While the ignition is on, the daemon keeps a WebSocket to `/api/ha_mmi/control` open so that
+Home Assistant can ask for a push at once when it queues a command
+([PROTOCOL.md](PROTOCOL.md#control-socket-v12)).
+
+- **Authentication**: the same as the push: the car token in the `Authorization` header over the
+  same verified TLS (hostname, roots, optional pin). A wrong token is a failed login for Home
+  Assistant's ip_ban, and the daemon does not retry for 10 minutes after a 401/403. Home
+  Assistant checks the token before the upgrade.
+- **What a poke can do**: make the car send one normal push now (at most one every 0.5 s,
+  however many pokes arrive). That push goes to the configured `push_url` with the usual
+  checks; any command still arrives only in its response, and is handled exactly as before
+  (the reboot guards, `tunnel_allowed`, ...). A poke carries no data, no command and no
+  address; anything else on the socket is ignored. So the socket adds no way to run anything
+  on the car, and someone who could answer the car's pushes as your Home Assistant gains
+  nothing from it.
+- **What it cannot do**: keep the head unit awake (the daemon closes it at ignition off and
+  never opens it while parked or with the ignition off or unknown), open a connection to the
+  car (the car always connects out), or change the push interval: the regular pushes go on
+  as before.
+- **A stolen car token** lets someone hold the car's control socket (Home Assistant keeps one
+  connection per car, the newest). They learn when a command is queued for the car (not its
+  content), and the real car gets its commands with its next regular push instead of at once.
+- Home Assistant sends nothing on the socket but pokes and pongs; the daemon sends nothing but
+  pings, pongs and a close reason.
 
 ## Reboot MMI
 
@@ -98,7 +126,8 @@ so **check your own unit** (all read-only):
 
 ## What the daemon does to stay safe
 
-- Outbound connections only (to your Home Assistant and its DNS); it listens on no port.
+- Outbound connections only (to your Home Assistant and its DNS); it listens on no port. The
+  control socket is outbound too and only ever leads to a push.
 - The tunnel only ever connects to `127.0.0.1:22` on the unit, only when Home Assistant asks with
   the car's token, only while the ignition is on, and never while parked; `tunnel_allowed=0` in
   `settings.conf` disables it on the car side.
