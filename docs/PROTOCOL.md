@@ -82,7 +82,8 @@ In the examples, `https://ha.example.com` stands for your Home Assistant's publi
   queued it, by Home Assistant's clock: the unit's clock reads 1970, so the daemon cannot
   compare timestamps). v1 command types:
   - `message` {text}: a message for the car. The daemon writes it to `messages.log`
-    and its log; it is not shown on the MMI screen.
+    and its log; the HMI module, when installed, shows it as a pop-up and on its page
+    ([HMI_MODULE.md](HMI_MODULE.md)).
   - `noop`: for testing the round trip.
   - `reboot_mmi`: reboot the head unit, see [below](#reboot_mmi).
   - `tunnel_open`, `tunnel_close`: see the tunnel section (v1.1).

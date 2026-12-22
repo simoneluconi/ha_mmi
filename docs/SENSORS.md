@@ -80,15 +80,17 @@ Plus the entities the integration adds itself: `binary_sensor.<car>_ignition` (f
 `switch.<car>_ssh_tunnel`, `binary_sensor.<car>_tunnel`, and a `device_tracker` when a push
 carries a location. Details: [HOME_ASSISTANT.md](HOME_ASSISTANT.md).
 
-The GPS position does not come from this map (no line feeds the `_gps_*` ids): an HMI module
-reads it from `DSINavigation` and writes it to a file that the daemon sends as `location`, see
+The GPS position does not come from this map (no line feeds the `_gps_*` ids): the HMI module
+([HMI_MODULE.md](HMI_MODULE.md), installed with the bridge on K3346) reads it from
+`DSINavigation` and writes it to a file that the daemon sends as `location`, see
 [daemon/README.md](../daemon/README.md#location).
 
 ## AdBlue (from the HMI module's extra file)
 
 The stock HMI on the test car does not subscribe `DynamicVehicleInfoSCR` (its AdBlue
-component needs MMI coding channel 53), so the tracer never shows it. The HMI module (jar
-0.8) subscribes it itself and writes `/tmp/hamib_extra`; hamib declares these sensors when
+component needs MMI coding channel 53), so the tracer never shows it. The HMI module
+([HMI_MODULE.md](HMI_MODULE.md), 0.8 or later) subscribes it itself and writes
+`/tmp/hamib_extra`; hamib declares these sensors when
 `extra_path` is set (default) and publishes them only while the car reports the AdBlue view
 option as normal (`scr_view=2`) and the data as valid (`scr_valid=1`). With the ignition off
 (`extra_state=paused`) or without the file they keep their last values. All `@slow`. Details:

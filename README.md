@@ -16,6 +16,10 @@ over the MMI's own LTE connection. No OBD dongle, no cloud service, no Audi acco
 - **`ha_mmi`**, a Home Assistant custom integration (HACS compatible), receives the pushes,
   creates the entities, and can send messages and open an on-demand SSH tunnel to the car. While
   the ignition is on, commands reach the car in about 1–2 s.
+- An **HMI module** for the MMI's own screens (firmware K3346): a **"Home Assistant" page** in
+  the Car menu (*Servicing & checks*) with the live connection status and switches, **pop-ups**
+  for messages from Home Assistant, and the car's **GPS position** and **AdBlue** data for
+  Home Assistant ([docs/HMI_MODULE.md](docs/HMI_MODULE.md)).
 - An **SD-card installer** for the M.I.B. green menu: installs, updates, checks and removes
   everything **without an Ethernet adapter and without SSH**.
 
@@ -45,6 +49,10 @@ counting up, and the ignition, lights and climate timeline.
 
 ![Home Assistant device page](docs/images/device_page.png)
 
+**In the car:** the HMI module's "Home Assistant" page and its pop-ups are described in
+[docs/HMI_MODULE.md](docs/HMI_MODULE.md#what-you-see-in-the-car). No photo of the in-car screens
+is in the repository yet.
+
 ## Quick start
 
 You need: an MHI2 head unit with **M.I.B.** and its green menu, a data SIM in the MMI, and a Home
@@ -60,7 +68,8 @@ Assistant reachable from the internet over **HTTPS with a Let's Encrypt certific
    script* (older M.I.B.) or *M.I.B. → Run Custom Script* (newer M.I.B.). Wait for **ALL OK**.
 4. **Restart the MMI** (push both rocker switches up and press the rotary knob, holding them until
    the screen goes black). After about a minute the sensors appear in
-   Home Assistant.
+   Home Assistant, and (on K3346) *MENU → Car → Servicing & checks* ends with a **Home
+   Assistant** row.
 
 Uninstall: write `uninstall` in `ha_mmi/action.txt` on the card and run the script again.
 
@@ -71,6 +80,7 @@ Uninstall: write `uninstall` in `ha_mmi/action.txt` on the card and run the scri
 | | |
 |---|---|
 | [INSTALL.md](docs/INSTALL.md) | prerequisites, Home Assistant setup, SD card, running the installer, verifying, updating, uninstalling |
+| [HMI_MODULE.md](docs/HMI_MODULE.md) | the in-car "Home Assistant" page, pop-ups, switches, rollback |
 | [SENSORS.md](docs/SENSORS.md) | every sensor with its source and confidence, and what is not available |
 | [HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md) | tracer, daemon, protocol, power rules, data use |
 | [HOME_ASSISTANT.md](docs/HOME_ASSISTANT.md) | the integration: entities, services, events, SSH tunnel, automations |
@@ -87,14 +97,15 @@ Uninstall: write `uninstall` in `ha_mmi/action.txt` on the card and run the scri
 ```
 custom_components/ha_mmi/   Home Assistant integration (HACS)
 daemon/                     hamib: C sources, vendored mbedTLS, tests, build scripts
+hmi_module/                 the HMI module (Java): sources, stub-based check, build, linkage audit
 sd_installer/               M.I.B. SD card: launchers, installer scripts, make_sd.sh/.ps1, sandbox tests
 tools/                      DSITracer decoder tools, SENSORS.md generator
 docs/                       documentation and research notes
 tests/, tests_standalone/   integration tests
 ```
 
-Release artifacts (`hamib` binary, `sd_installer.zip`) are built into `dist/` and attached to
-GitHub releases; they are not committed.
+Release artifacts (`hamib` binary, `HamibMenu.jar`, `sd_installer.zip`) are built into `dist/`
+and attached to GitHub releases; they are not committed.
 
 ## Licence
 

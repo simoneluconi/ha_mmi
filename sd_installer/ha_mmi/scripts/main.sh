@@ -4,13 +4,18 @@
 # Started by <card>/mod/command.sh or <card>/mod/custom.sh (M.I.B. green menu), with the card
 # root as $1. The action is the first word in <card>/ha_mmi/action.txt (default: install):
 #
-#   install     copy hamib to /mnt/ota/app/hamib, enable the DSITracer, add the lsd.sh autostart
-#   uninstall   remove all of it and restore the backups
+#   install     copy hamib to /mnt/ota/app/hamib, enable the DSITracer, add the lsd.sh autostart,
+#               and (firmware K3346 only) put the HMI module HamibMenu.jar into the HMI's jars/
+#   uninstall   remove all of it and restore the backups (the module jar goes to jars_off/)
 #   status      read-only diagnosis -> <card>/ha_mmi/status.txt
 #   disable     create /mnt/ota/app/hamib/off and stop hamib
 #   enable      remove /mnt/ota/app/hamib/off
+#   hmi_off     create /mnt/ota/app/hamib/hmi_off: stock Car menu from the next MMI start
+#   hmi_on      remove /mnt/ota/app/hamib/hmi_off
 #   check       one test push to Home Assistant (needs the car's data connection)
 #   extras (see docs/EXTRAS.md): usb_eth_install, usb_eth_restore, diag, ssh_harden, ssh_unharden
+#
+# Options are "key=value" lines in action.txt: hmi_module=no makes install skip the module.
 #
 # Everything is logged to <card>/ha_mmi/log.txt; the last console line is "ALL OK" or
 # "FAILED: ...". Every step checks its result and can be repeated safely.
@@ -82,11 +87,19 @@ RUN=$(awk '{ print $1 + 1; exit }' "$OUT/.runs" 2>/dev/null)
 [ -n "$RUN" ] || RUN=1
 echo "$RUN" > "$OUT/.runs"
 
+# The action is the first word of the first line that is not a comment and not an option.
 ACTION=
 if [ -f "$OUT/action.txt" ]; then
-    ACTION=$(awk '{ sub(/\r$/, ""); sub(/#.*/, "") } NF { print $1; exit }' "$OUT/action.txt")
+    ACTION=$(awk '{ sub(/\r$/, ""); sub(/#.*/, "") } NF && !/=/ { print $1; exit }' "$OUT/action.txt")
 fi
 [ -n "$ACTION" ] || ACTION=install
+
+# action_opt KEY: value of a "KEY=value" option line in action.txt (blanks removed), or empty.
+action_opt() {
+    [ -f "$OUT/action.txt" ] || return 0
+    awk -v k="$1" '{ sub(/\r$/, ""); sub(/#.*/, ""); gsub(/[ \t]/, "") }
+         index($0, k "=") == 1 { print substr($0, length(k) + 2); exit }' "$OUT/action.txt"
+}
 
 log ""
 log "================ run $RUN: action=$ACTION, installer $HA_MMI_VERSION, card=$CARD"
@@ -123,7 +136,7 @@ check_conf() {
 }
 
 preflight_install() {
-    say "1/4 checking unit and card"
+    say "1/5 checking unit and card"
     for f in "$LSD" "$TRC"; do
         [ -f "$f" ] || { fail "$f not found: is this an Audi MHI2 unit?"; return 1; }
     done
@@ -183,7 +196,7 @@ put_file() {
 }
 
 install_daemon() {
-    say "2/4 daemon files -> /mnt/ota/app/hamib"
+    say "2/5 daemon files -> /mnt/ota/app/hamib"
     if ! mkdir -p "$DST" 2>> "$LOG" || ! : > "$DST/.write_test" 2>> "$LOG"; then
         mount_rw /mnt/ota
         mkdir -p "$DST" && : > "$DST/.write_test" || { fail "cannot write to $DST"; return 1; }
@@ -250,7 +263,7 @@ trace_ok() {
 }
 
 install_tracer() {
-    say "3/4 DSITracer (traceConfig.properties, patched in place)"
+    say "3/5 DSITracer (traceConfig.properties, patched in place)"
     patch_trace "$TRC" "$WORK/trace.new" "$WORK/trace.rep" || { fail "awk failed on $TRC"; return 1; }
     cat "$WORK/trace.rep" >> "$LOG"
     apps=$(conf_get "$WORK/trace.rep" appender_lines)
@@ -295,7 +308,7 @@ install_tracer() {
 }
 
 install_autostart() {
-    say "4/4 autostart line in lsd.sh"
+    say "4/5 autostart line in lsd.sh"
     n=$(grep -c "$HAMIB_START" "$LSD")
     if [ "$n" = 1 ]; then
         say "   already present (line $(grep -n "$HAMIB_START" "$LSD" | awk -F: '{ print $1 }'))"
@@ -357,6 +370,73 @@ lsd_backup_if_missing() {
     return 0
 }
 
+# ---------------------------------------------------------------- HMI module
+
+HMI_CARD_JAR=$CARD/hamib/HamibMenu.jar
+
+# hmi_settings: the active lines of hmi.conf on one line ("mode=on row_style=submenu").
+hmi_settings() {
+    awk '{ sub(/\r$/, ""); sub(/#.*/, ""); gsub(/[ \t]/, "") } $0 != "" { printf "%s%s", s, $0; s = " " }' "$HMI_CONF" 2>/dev/null
+}
+
+# hmi_left_note: after a skip, say what stays on the unit from an earlier install.
+hmi_left_note() {
+    [ -f "$HMI_JAR" ] || return 0
+    say "   note: HamibMenu.jar from an earlier install stays in jars/ ($(cksum_of "$HMI_JAR"));"
+    say "   the uninstall action removes it, hmi_off switches it off"
+}
+
+install_hmi() {
+    say "5/5 HMI module (Home Assistant menu in the car)"
+    ih_opt=$(action_opt hmi_module)
+    case $ih_opt in
+        no|off|0|false)
+            say "   skipped: hmi_module=$ih_opt in ha_mmi/action.txt"
+            hmi_left_note
+            return 0 ;;
+    esac
+    if [ ! -s "$HMI_CARD_JAR" ]; then
+        say "   skipped: hamib/HamibMenu.jar is not on the card (the bridge works without it)"
+        hmi_left_note
+        return 0
+    fi
+    ih_jxe=$(size_of "$HMI_JXE")
+    log "firmware guard: /ifs/lsd.jxe ${ih_jxe:-missing}, module built for $HMI_JXE_SIZE"
+    if [ "$ih_jxe" != "$HMI_JXE_SIZE" ]; then
+        say "   skipped: this firmware is not K3346, the only one the module is built for"
+        say "   (/ifs/lsd.jxe: ${ih_jxe:-missing}${ih_jxe:+ bytes}, expected $HMI_JXE_SIZE); the bridge works without it"
+        hmi_left_note
+        return 0
+    fi
+    [ -d "$JARS_DIR" ] || { fail "$JARS_DIR not found: unexpected HMI layout, module not installed"; return 1; }
+    if [ -f "$HMI_JAR" ] && same_file "$HMI_CARD_JAR" "$HMI_JAR"; then
+        say "   HamibMenu.jar already installed ($(cksum_of "$HMI_JAR"))"
+    else
+        mount_rw /mnt/app || { fail "cannot remount /mnt/app read-write"; return 1; }
+        if [ -f "$HMI_JAR" ]; then
+            cp "$HMI_JAR" "$OUT/backup/HamibMenu.jar.before_run$RUN" 2>/dev/null
+            if ! mkdir -p "$JARS_OFF" || ! cp "$HMI_JAR" "$JARS_OFF/HamibMenu.jar.prev" ||
+               ! same_file "$HMI_JAR" "$JARS_OFF/HamibMenu.jar.prev"; then
+                fail "cannot keep a copy of the previous HamibMenu.jar in $JARS_OFF; not replaced"
+                return 1
+            fi
+            say "   previous jar kept: jars_off/HamibMenu.jar.prev ($(cksum_of "$JARS_OFF/HamibMenu.jar.prev"))"
+        fi
+        put_file "$HMI_CARD_JAR" "$HMI_JAR" 644 bin || { fail "copying HamibMenu.jar to $JARS_DIR"; return 1; }
+        same_file "$HMI_CARD_JAR" "$HMI_JAR" || { fail "HamibMenu.jar in $JARS_DIR differs from the card's copy"; return 1; }
+        say "   installed: jars/HamibMenu.jar ($(cksum_of "$HMI_JAR"))"
+    fi
+    if [ -f "$HMI_CONF" ]; then
+        say "   hmi.conf kept (your settings): $(hmi_settings)"
+    else
+        printf 'mode=on\nrow_style=submenu\n' > "$HMI_CONF" 2>> "$LOG" &&
+            [ "$(conf_get "$HMI_CONF" mode)" = on ] || { fail "cannot write $HMI_CONF"; return 1; }
+        say "   hmi.conf written: mode=on row_style=submenu"
+    fi
+    [ -f "$HMI_OFF" ] && say "   note: the module is switched off (hmi_off file); the hmi_on action turns it on"
+    return 0
+}
+
 do_install() {
     preflight_install || return 1
     install_daemon || return 1
@@ -374,6 +454,7 @@ do_install() {
     fi
     install_tracer || return 1
     install_autostart || return 1
+    install_hmi || return 1
     sync
     return 0
 }
@@ -384,12 +465,12 @@ do_uninstall() {
     for f in "$LSD" "$TRC"; do
         [ -f "$f" ] || { fail "$f not found: is this an Audi MHI2 unit?"; return 1; }
     done
-    say "1/4 stopping hamib"
+    say "1/5 stopping hamib"
     hamib_stop || fail "cannot stop hamib (continuing)"
     created=
     [ -f "$STATE" ] && created=$(conf_get "$STATE" tracer_marker_created)
 
-    say "2/4 removing the lsd.sh line"
+    say "2/5 removing the lsd.sh line"
     n=$(grep -c "$HAMIB_START" "$LSD")
     if [ "$n" = 0 ]; then
         say "   not present"
@@ -417,7 +498,7 @@ do_uninstall() {
         fi
     fi
 
-    say "3/4 DSITracer back to the original"
+    say "3/5 DSITracer back to the original"
     if [ -f "$TRC_BAK" ]; then
         if same_text "$TRC" "$TRC_BAK"; then
             mount_rw /mnt/app && rm -f "$TRC_BAK"
@@ -455,7 +536,22 @@ do_uninstall() {
         fi
     fi
 
-    say "4/4 removing /mnt/ota/app/hamib"
+    say "4/5 HMI module out of the HMI's jars/ folder"
+    if [ -f "$HMI_JAR" ]; then
+        # moved, not deleted: jars_off/ is not on the class path, the stock Car menu is back
+        # from the next MMI start, and the jar can be put back by hand
+        if mount_rw /mnt/app && mkdir -p "$JARS_OFF" && mv -f "$HMI_JAR" "$JARS_OFF/HamibMenu.jar" &&
+           [ ! -f "$HMI_JAR" ]; then
+            say "   HamibMenu.jar moved to jars_off/ (stock Car menu from the next MMI start)"
+        else
+            fail "moving $HMI_JAR out of jars/"
+        fi
+    else
+        say "   not installed"
+    fi
+    [ -f "$HMI_CONF" ] && log "hmi.conf ($(hmi_settings)) goes with $DST"
+
+    say "5/5 removing /mnt/ota/app/hamib (with hmi.conf)"
     if [ -d "$DST" ]; then
         rm -rf "$DST" 2>> "$LOG" || { mount_rw /mnt/ota && rm -rf "$DST"; }
         if [ -d "$DST" ]; then fail "cannot remove $DST"; else say "   removed"; fi
@@ -497,6 +593,36 @@ do_status() {
     for c in /fs/sda0 /fs/sda1 /fs/sdb0 /fs/sdb1 /fs/usb0; do
         [ -f "$R$c/hamib_off" ] && echo "$c/hamib_off present: hamib DISABLED while this medium is inserted" >> "$S"
     done
+    sec "HMI module"
+    st_jxe=$(size_of "$HMI_JXE")
+    st_fw=no
+    [ "$st_jxe" = "$HMI_JXE_SIZE" ] && st_fw=yes
+    echo "/ifs/lsd.jxe: ${st_jxe:-missing}${st_jxe:+ bytes}; module built for $HMI_JXE_SIZE (K3346): match $st_fw" >> "$S"
+    srun ls -l "$HMI_JAR" "$JARS_OFF"
+    st_hmi=no
+    if [ -f "$HMI_JAR" ]; then
+        st_hmi="yes ($(cksum_of "$HMI_JAR"))"
+        echo "HamibMenu.jar: $(cksum_of "$HMI_JAR")" >> "$S"
+    fi
+    if [ -f "$HMI_CONF" ]; then
+        echo "hmi.conf:" >> "$S"
+        awk '{ sub(/\r$/, ""); print "    " $0 }' "$HMI_CONF" >> "$S"
+    else
+        echo "no hmi.conf (the module then only logs: mode probe)" >> "$S"
+    fi
+    st_off=
+    [ -f "$HMI_OFF" ] && { echo "$HMI_OFF present: module OFF (stock Car menu)" >> "$S"; st_off=" (hmi_off)"; }
+    for c in $HMI_OFF_MEDIA; do
+        [ -f "$R$c/hamib_hmi_off" ] && echo "$c/hamib_hmi_off present: module OFF when this medium is in at the MMI start" >> "$S"
+    done
+    # the first line of the log says what the module decided at the MMI start
+    st_start=$(awk '/ start, hmi / { sub(/\r$/, ""); print; exit }' "$HMI_LOG" 2>/dev/null)
+    [ -n "$st_start" ] || st_start=$(awk '/ start, hmi / { sub(/\r$/, ""); print; exit }' "$HMI_LOG.1" 2>/dev/null)
+    echo "start line: ${st_start:-none in $HMI_LOG (module not loaded since the MMI start, or log rotated)}" >> "$S"
+    sec "$HMI_LOG (last 40 lines, positions hidden)"
+    # the module logs the position it writes; the card gets no coordinates
+    awk '{ sub(/\r$/, ""); sub(/ lat=.*/, " lat=<hidden>"); a[NR % 40] = $0 }
+         END { s = NR > 40 ? NR - 39 : 1; for (i = s; i <= NR; i++) print a[i % 40] }' "$HMI_LOG" >> "$S" 2>&1
     sec "process"
     pidin ar 2>/dev/null | grep "[h]amib" >> "$S" 2>&1 || echo "hamib not running" >> "$S"
     sec "/tmp/hamib_status"
@@ -517,6 +643,9 @@ do_status() {
     [ -f "$R/tmp/hamib_status" ] && st=$(conf_get "$R/tmp/hamib_status" state)
     say "installed: $inst, running: $run, state: ${st:-unknown}"
     [ -f "$DST/off" ] && say "hamib is DISABLED (off switch)"
+    st_conf=$(hmi_settings)
+    say "hmi module: $st_hmi$st_off, firmware K3346: $st_fw, hmi.conf: ${st_conf:-none}"
+    [ -n "$st_start" ] && say "hmi log: ${st_start#* }"
     say "details: ha_mmi/status.txt"
     return 0
 }
@@ -544,6 +673,37 @@ do_enable() {
     return 0
 }
 
+do_hmi_off() {
+    [ -d "$DST" ] || { fail "hamib is not installed ($DST missing)"; return 1; }
+    if [ ! -f "$HMI_OFF" ]; then
+        : > "$HMI_OFF" 2>> "$LOG" || { mount_rw /mnt/ota && : > "$HMI_OFF"; }
+    fi
+    [ -f "$HMI_OFF" ] || { fail "cannot create $HMI_OFF"; return 1; }
+    say "HMI module off switch set: stock Car menu from the next MMI start (the jar stays installed)"
+    [ -f "$HMI_JAR" ] || say "note: HamibMenu.jar is not installed anyway"
+    return 0
+}
+
+do_hmi_on() {
+    [ -d "$DST" ] || { fail "hamib is not installed ($DST missing)"; return 1; }
+    if [ -f "$HMI_OFF" ]; then
+        rm -f "$HMI_OFF" 2>> "$LOG" || { mount_rw /mnt/ota && rm -f "$HMI_OFF"; }
+    fi
+    [ -f "$HMI_OFF" ] && { fail "cannot remove $HMI_OFF"; return 1; }
+    say "HMI module off switch removed: the module runs from the next MMI start"
+    if [ ! -f "$HMI_CONF" ]; then
+        printf 'mode=on\nrow_style=submenu\n' > "$HMI_CONF" 2>> "$LOG" || { fail "cannot write $HMI_CONF"; return 1; }
+        say "hmi.conf written: mode=on row_style=submenu"
+    elif [ "$(conf_get "$HMI_CONF" mode)" != on ]; then
+        say "note: hmi.conf has no mode=on ($(hmi_settings)): the module adds no menu"
+    fi
+    [ -f "$HMI_JAR" ] || say "note: HamibMenu.jar is not installed: run the install action"
+    for c in $HMI_OFF_MEDIA; do
+        [ -f "$R$c/hamib_hmi_off" ] && say "note: $c/hamib_hmi_off also keeps the module off while that medium is in"
+    done
+    return 0
+}
+
 do_check() {
     [ -x "$DST/hamib" ] || { fail "hamib is not installed"; return 1; }
     say "one test push to Home Assistant (up to ~30 s)..."
@@ -563,6 +723,8 @@ case $ACTION in
     status)          do_status ;;
     disable)         do_disable ;;
     enable)          do_enable ;;
+    hmi_off)         do_hmi_off ;;
+    hmi_on)          do_hmi_on ;;
     check)           do_check ;;
     usb_eth_install) do_usb_eth_install ;;
     usb_eth_restore) do_usb_eth_restore ;;
@@ -579,7 +741,7 @@ if [ "$FAILS" = 0 ]; then
     case $ACTION in
         install|uninstall|usb_eth_install|usb_eth_restore)
             say "ALL OK. Now restart the MMI: both rocker switches up + press the rotary knob." ;;
-        enable|disable)
+        enable|disable|hmi_on|hmi_off)
             say "ALL OK. The change applies from the next MMI start (or restart it now: both rocker switches up + press the rotary knob)." ;;
         *)
             say "ALL OK." ;;

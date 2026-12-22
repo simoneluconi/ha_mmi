@@ -2,12 +2,18 @@ install
 # ^ The first word in this file is the action the green-menu script runs. Lines starting
 #   with "#" are ignored. Change "install" above to one of:
 #
-#   install          install or update hamib (default)
-#   uninstall        remove hamib and undo every change (restores the backups)
+#   install          install or update hamib (default), with the HMI module (the "Home
+#                    Assistant" menu in the car) when the firmware is K3346
+#   uninstall        remove hamib and the HMI module, undo every change (restores the backups)
 #   status           read-only check, written to ha_mmi/status.txt
 #   disable          stop hamib and keep it off (creates /mnt/ota/app/hamib/off)
 #   enable           allow hamib to start again (removes the off file)
+#   hmi_off          stock Car menu from the next MMI start, module stays installed (hmi_off file)
+#   hmi_on           the HMI module runs again from the next MMI start
 #   check            one test push to Home Assistant (the car needs its data connection)
+#
+#   Option, on a line of its own anywhere in this file (docs/HMI_MODULE.md):
+#   hmi_module=no    install: leave the HMI module out (the bridge installs without it)
 #
 #   Optional extras (docs/EXTRAS.md):
 #   usb_eth_install  enable an ASIX AX88772B USB Ethernet adapter (IDs in usb_eth_ids.txt)

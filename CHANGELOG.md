@@ -8,9 +8,46 @@ versions of its three parts: the daemon `hamib`, the Home Assistant integration 
 
 "Reboot MMI" button (hamib 0.3.4, ha_mmi 0.2.2), GPS position from the HMI module (hamib
 0.3.5), AdBlue sensors from the HMI module (hamib 0.3.6), near-instant command delivery over a
-control socket (hamib 0.3.7, ha_mmi 0.2.3), plus sensor map and documentation changes from an
+control socket (hamib 0.3.7, ha_mmi 0.2.3), the **HMI module 0.8** in this repository and in
+the SD installer (installer 0.2.0), plus sensor map and documentation changes from an
 offline study of the K3346 HMI image and the saved captures; the new map reaches the car with
 the next SD installer run.
+
+- **HMI module 0.8** (`hmi_module/`, new in the repository; `HamibMenu.jar`, firmware K3346
+  only): a "Home Assistant" sub-menu at the end of *Car → Servicing & checks* (status, *Active*
+  and option checkboxes, newest messages, position row, focus cursor), stock pop-ups
+  `HA: <text>` for new messages, the `DSINavigation` position for `/tmp/hamib_location` and
+  extra DSI subscriptions for `/tmp/hamib_extra`. It replaces the stock Car Activator with an
+  identical one; firmware guard (`/ifs/lsd.jxe` of 58131096 bytes), off switches (`hmi_off`,
+  `hamib_hmi_off` on SD/USB, `hmi.conf`). The public sources build the same bytes as the jar
+  tested in the car (`cksum` `2300984580 145028`).
+  - `check.sh` runs on the public `eclipse-temurin:21-jdk` image (`JDK_IMAGE` overrides it)
+    against interoperability stubs; `build.sh` builds against the user's own jxe2jar
+    conversion of `lsd.jxe`, which is never in the repository; linkage audit and its
+    self-test in `tools/`. SPDX GPL-3.0-or-later headers.
+  - English documentation: `hmi_module/README.md`, `docs/HMI_MODULE.md`.
+- **SD installer 0.2.0**:
+  - `install` has a step 5/5: on K3346 it copies `hamib/HamibMenu.jar` to
+    `/mnt/app/eso/hmi/lsd/jars/` (remount read-write, verified copy, read-only again), keeps a
+    replaced jar as `jars_off/HamibMenu.jar.prev` and on the card, and writes `hmi.conf`
+    (`mode=on`, `row_style=submenu`) only if there is none. Another firmware, no jar on the
+    card, or the new `action.txt` option `hmi_module=no`: the step is skipped with a message,
+    the bridge installs as before.
+  - `action.txt` takes options as `key=value` lines; the action is the first word of the first
+    other line.
+  - `uninstall` moves the jar to `jars_off/` (stock Car menu after the restart); `hmi.conf`
+    goes with `/mnt/ota/app/hamib`.
+  - New actions `hmi_off` / `hmi_on` (the module's off file, the jar stays).
+  - `status` reports the module (installed, `cksum`, firmware match, `hmi.conf`, the first
+    line and the last 40 lines of `/tmp/hamib_hmi.log` with positions hidden).
+  - `make_sd.sh` / `make_sd.ps1` put the jar on the card and in `dist/` (from
+    `hmi_module/build/`, `--hmi-jar` / `-HmiJar`, or `--no-hmi` / `-NoHmi`) and check its
+    content.
+  - Sandbox tests for all of it, with mksh and with dash + busybox.
+- **CI**: new job running `hmi_module/check.sh`.
+- **Docs**: HMI_MODULE.md (new); INSTALL.md, HOW_IT_WORKS.md, SECURITY.md (what the module can
+  and cannot do), TROUBLESHOOTING.md, README.md, THIRD_PARTY.md, DEVELOPMENT.md; SENSORS.md
+  regenerated.
 
 - **hamib 0.3.7** (daemon): control socket (protocol v1.2), so a command queued in Home
   Assistant reaches the car in about 1–2 s while the ignition is on (before: with the next

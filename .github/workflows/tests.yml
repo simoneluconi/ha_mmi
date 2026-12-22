@@ -54,3 +54,19 @@ jobs:
         run: sh sd_installer/tests/sandbox_test.sh mksh
       - name: Sandbox test (dash + busybox awk/sed/grep)
         run: SANDBOX_TOOLS=busybox sh sd_installer/tests/sandbox_test.sh dash
+
+  hmi_module:
+    name: HMI module offline check (stubs)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Syntax check (sh -n, python)
+        run: |
+          for f in hmi_module/check.sh hmi_module/build.sh hmi_module/tools/selftest/run.sh; do
+            sh -n "$f" || exit 1
+          done
+          python3 -m py_compile hmi_module/stubs_k3346.py hmi_module/tools/*.py
+      # javac/java run in a public JDK image (eclipse-temurin) against the stubs only; build.sh
+      # is not run here: it needs a conversion of the unit's own lsd.jxe, which is never shipped
+      - name: check.sh (compile against the stubs, bytecode scans, all module tests)
+        run: sh hmi_module/check.sh

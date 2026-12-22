@@ -14,6 +14,11 @@ daemon/                     hamib, the C daemon for the head unit
   deploy/start.sh           boot starter installed on the unit
   tests/                    unit tests (C), end-to-end tests (Python), VIN-masked fixtures, test PKI
   scripts/                  docker builds, test-certificate generator, capture masking
+hmi_module/                 the HMI module HamibMenu.jar (Java, K3346; see hmi_module/README.md)
+  src/, tests/              sources; offline tests run by check.sh
+  check.sh, stubs_k3346.py  offline check against interoperability stubs (Docker JDK; CI)
+  build.sh, tools/          real build against your own converted lsd.jar, linkage audit, jar writer
+  build/                    build output (git-ignored): HamibMenu.jar, .sha256, linkage_audit.txt
 sd_installer/               the SD card for the M.I.B. green menu
   mod/command.sh, mod/custom.sh   launchers
   ha_mmi/scripts/           main.sh (dispatcher, install/uninstall/status/...), lib.sh, extras.sh
@@ -23,7 +28,7 @@ sd_installer/               the SD card for the M.I.B. green menu
 tools/decoder/              DSITracer parser, reference map implementation, firmware class dumper
 tools/gen_sensors_md.py     generates docs/SENSORS.md from the map
 docs/                       user and developer documentation; docs/research/ = research notes
-dist/                       build output (git-ignored): hamib, sd_installer/, sd_installer.zip
+dist/                       build output (git-ignored): hamib, HamibMenu.jar, sd_installer/, sd_installer.zip
 ```
 
 ## The daemon
@@ -100,11 +105,16 @@ SANDBOX_TOOLS=busybox sh sd_installer/tests/sandbox_test.sh dash   # busybox awk
 ```
 
 The sandbox test builds a fake unit (`lsd.sh`, `traceConfig.properties`, usblauncher configs,
-M.I.B. `sshd_config` with a fake `sshd -t`) from synthetic stand-ins and runs: install, re-install
+M.I.B. `sshd_config` with a fake `sshd -t`, the HMI's `jars/` folder and a sparse
+`/ifs/lsd.jxe` of the K3346 size) from synthetic stand-ins and runs: install, re-install
 (idempotency), both launchers, sourcing the launcher, status/disable/enable/check, uninstall
 (back to the originals), uninstall twice, install after uninstall, a unit set up by hand, a
 pre-existing tracer marker, duplicate lines, refusals that must leave the unit untouched, and
-the extras. To test against copies of **your own** unit's files (never commit them), set
+the extras. For the HMI module (a stand-in jar on the card): install with `/mnt/app` remounted
+and restored, an update that keeps the user's `hmi.conf` and the previous jar, `hmi_off` /
+`hmi_on`, `status` (cksum, firmware match, start line of the module log, coordinates hidden),
+uninstall (jar moved to `jars_off/`), and the skips: another `lsd.jxe` size, no `lsd.jxe`,
+`hmi_module=no` in `action.txt` (also before the action, with CRLF), no jar on the card. To test against copies of **your own** unit's files (never commit them), set
 `UNIT_LSD_SH`, `UNIT_TRACE_ORIG`, `UNIT_USBL_MAIN`, `UNIT_USBL_OTG` and optionally the
 hand-patched references `UNIT_LSD_SH_REF`, `UNIT_TRACE_REF`, `UNIT_USBL_REF` (see the script header).
 
@@ -112,10 +122,15 @@ hand-patched references `UNIT_LSD_SH_REF`, `UNIT_TRACE_REF`, `UNIT_USBL_REF` (se
 
 ```sh
 cd daemon && make qnx-dynamic && cd ..  # or: sh daemon/scripts/build_qnx.sh dynamic
+STOCK_JAR=/path/to/lsd.jar sh hmi_module/build.sh   # the HMI module (hmi_module/README.md)
 sh sd_installer/make_sd.sh              # or: powershell -File sd_installer\make_sd.ps1
 ```
 
-Result: `dist/hamib`, `dist/sd_installer/` (ready to copy to a card) and `dist/sd_installer.zip`.
+Result: `dist/hamib`, `dist/HamibMenu.jar`, `dist/sd_installer/` (ready to copy to a card) and
+`dist/sd_installer.zip`. The module jar comes from `hmi_module/build/HamibMenu.jar`, or from
+`--hmi-jar <path>` / `-HmiJar <path>` (for example a release's `HamibMenu.jar`, if you do not
+have a converted `lsd.jar`); `--no-hmi` / `-NoHmi` makes a card without it. `make_sd` checks that
+the jar holds only `de/audi/tghu/car/hmi/Activator.class` and `local/hamib/hmi/` classes.
 By default `make_sd` takes the dynamic `daemon/out/hamib-dyn` (installed as `hamib` on the card);
 `make_sd.sh --static` / `make_sd.ps1 -Static` takes the static `daemon/out/hamib` instead (for
 your own unit only: it contains QNX libc code).
@@ -175,22 +190,29 @@ wrong one: enable a field only after a capture proves its meaning.
 
 ## Releases
 
-Build outputs are never committed (`dist/`, `daemon/out/`, `daemon/build/` are git-ignored). For
-a release:
+Build outputs are never committed (`dist/`, `daemon/out/`, `daemon/build/`, `hmi_module/build/`
+and every `*.jar` are git-ignored). For a release:
 
 1. Update `CHANGELOG.md`, the versions (`daemon/src/util.h` `HAMIB_VERSION`,
    `custom_components/ha_mmi/manifest.json` `version`, `HA_MMI_VERSION` in
-   `sd_installer/ha_mmi/scripts/lib.sh`), run all tests.
-2. Build: `sh daemon/scripts/build_qnx.sh dynamic`, then `sh sd_installer/make_sd.sh` (never
-   `--static` for a release: the static binary contains QNX libc code). The build prints
-   NEEDED: only `libsocket.so.3` and `libc.so.3`, interpreter `/usr/lib/ldqnx.so.2`.
-3. Tag (`git tag v0.x.y`) and create a GitHub release for the tag; **attach `dist/sd_installer.zip`
-   and `dist/hamib`** (users download the zip; HACS installs the integration from the tag).
-   Add the SHA-256 of both files to the release notes.
+   `sd_installer/ha_mmi/scripts/lib.sh`, `MENU_VERSION` in
+   `hmi_module/src/local/hamib/hmi/HaCarUi.java` when the module changes), run all tests.
+2. Build: `sh daemon/scripts/build_qnx.sh dynamic`, `STOCK_JAR=... sh hmi_module/build.sh`
+   (linkage audit: 0 errors), then `sh sd_installer/make_sd.sh` (never `--static` for a
+   release: the static binary contains QNX libc code). The build prints NEEDED: only
+   `libsocket.so.3` and `libc.so.3`, interpreter `/usr/lib/ldqnx.so.2`. A module that changed
+   is tested in a car before the release ([HMI_MODULE.md](HMI_MODULE.md)).
+3. Tag (`git tag v0.x.y`) and create a GitHub release for the tag; **attach
+   `dist/sd_installer.zip`, `dist/hamib` and `dist/HamibMenu.jar`** (users download the zip;
+   HACS installs the integration from the tag). Add the SHA-256 of the three files, and the
+   jar's `cksum` (what the `status` action shows), to the release notes.
 
 ## Continuous integration
 
 `.github/workflows/tests.yml` runs, on every push and pull request: the integration tests, the
 decoder tests, a check that `docs/SENSORS.md` matches the output of `tools/gen_sensors_md.py`,
-the daemon host build with unit and e2e tests, and the installer lint + sandbox tests (mksh, and
-dash with busybox awk/sed/grep). It needs no secrets and builds no QNX binary.
+the daemon host build with unit and e2e tests, the installer lint + sandbox tests (mksh, and
+dash with busybox awk/sed/grep), and the HMI module's `check.sh` (compiled against the stubs in
+the public `eclipse-temurin:21-jdk` image; all module tests). It needs no secrets, builds no
+QNX binary and no `HamibMenu.jar` (`build.sh` needs a firmware conversion, which is never in
+the repository).

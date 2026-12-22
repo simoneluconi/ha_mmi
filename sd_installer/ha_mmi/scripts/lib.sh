@@ -6,7 +6,7 @@
 # tar, which, curl, wget, nc, openssl, reboot. Never pipe data into a backgrounded command,
 # never rename() across /tmp (= /dev/shmem): work files live on the SD card.
 
-HA_MMI_VERSION=0.1.1
+HA_MMI_VERSION=0.2.0
 
 # Every unit path goes through $R so the scripts can run against a sandbox copy of the unit
 # (tests/sandbox_test.sh sets HA_MMI_ROOT). On the unit R is empty.
@@ -20,6 +20,20 @@ TRC_BAK=$TRC.orig
 TRACER_ON=$LSD_DIR/dsitracer_activated
 DST=$R/mnt/ota/app/hamib
 STATE=$DST/install.state
+
+# HMI module (hmi_module/ in the repository, docs/HMI_MODULE.md): HamibMenu.jar in the HMI's
+# jar folder, which lsd.sh puts on the boot class path ahead of /ifs/lsd.jxe ("find jars/
+# -name '*.jar'": HamibMenu.jar.new and the sibling folder jars_off/ are not on it).
+JARS_DIR=$LSD_DIR/jars
+JARS_OFF=$LSD_DIR/jars_off
+HMI_JAR=$JARS_DIR/HamibMenu.jar
+HMI_JXE=$R/ifs/lsd.jxe
+HMI_JXE_SIZE=58131096    # K3346: the only firmware the module is built and audited for
+HMI_CONF=$DST/hmi.conf
+HMI_OFF=$DST/hmi_off
+HMI_LOG=$R/tmp/hamib_hmi.log
+# media checked by the module at the MMI start for a hamib_hmi_off file
+HMI_OFF_MEDIA="/fs/sda0 /fs/sda1 /fs/sdb0 /fs/sdb1 /fs/usb0 /fs/usb1"
 
 # The autostart line added to lsd.sh. It names the real unit path, never $R.
 HAMIB_START=/mnt/ota/app/hamib/start.sh
@@ -89,6 +103,15 @@ find_cksum() {
 
 # size_of FILE: byte size from ls -l (no wc on the unit).
 size_of() { ls -l "$1" 2>/dev/null | awk '{ print $5; exit }'; }
+
+# cksum_of FILE: "cksum <crc> <size>" (POSIX cksum), or "<size> bytes" without cksum.
+cksum_of() {
+    if [ -n "$CKSUM" ]; then
+        co=$("$CKSUM" < "$1" 2>/dev/null | awk '{ print $1, $2 }')
+        [ -n "$co" ] && { echo "cksum $co"; return 0; }
+    fi
+    echo "$(size_of "$1") bytes"
+}
 
 # same_file A B: 0 if both files have the same content (cksum + size; size only without cksum).
 same_file() {

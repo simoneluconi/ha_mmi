@@ -151,6 +151,9 @@ Behaviour:
 
 `ha_mmi.send_message`
 
+With the [HMI module](HMI_MODULE.md) installed, the car shows the text as a pop-up `HA: <text>`
+(ignition on, *Show pop-ups* on) and lists the newest three on its "Home Assistant" page.
+
 | field | | |
 |---|---|---|
 | `text` | required | up to 500 chars |

@@ -286,7 +286,7 @@ HMI subscribes avoids the gap altogether.
 
 ## Location
 
-The GPS position comes from an HMI module (a separate project) that subscribes to the
+The GPS position comes from the HMI module (`hmi_module/`, [docs/HMI_MODULE.md](../docs/HMI_MODULE.md)) that subscribes to the
 navigation position (`DSINavigation`) and writes `location_path` (`/tmp/hamib_location`): at
 most every 5 s, only when the position changed and has a fix, atomically (temp file + rename,
 or an in-place rewrite on `/dev/shmem`). It deletes the file when `send_location=0` and keeps
@@ -792,9 +792,9 @@ except the `HAMIB_REBOOT_ROOT` path prefix for `reboot_mmi`, which exists in hos
 
 - No TLS session resumption: a new connection (after 60 s idle, or a server-side close) pays a
   full handshake.
-- GPS only with the HMI module installed (its location file); the default map has no GPS
-  source. No `acc_m`: the file has no accuracy in metres.
-- AdBlue only with the HMI module 0.8 installed (its extra file). `adblue_level` as a percent is
+- GPS only with the HMI module installed (its location file; firmware K3346 only); the default
+  map has no GPS source. No `acc_m`: the file has no accuracy in metres.
+- AdBlue only with the HMI module 0.8 or later installed (its extra file). `adblue_level` as a percent is
   inferred (consistent with the 12 l tank and the 6 l refill, and with the stock HMI's segment
   thresholds), not compared with a stock display; ranges in miles and volumes in gallons are
   not converted (unavailable).

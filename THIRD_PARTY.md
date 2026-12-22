@@ -26,6 +26,38 @@ masked (`daemon/scripts/mask_capture.sh`, re-checked by the tests).
 | QNX 6.5 C library and `libsocket`, static | linked into the **static** build `daemon/out/hamib` (`make qnx`) only; that build is for your own use and is not published | QNX (BlackBerry) licence terms of the toolchain's QNX SDP files |
 | M.I.B. (More Incredible Bash) | the user's green-menu toolkit that runs the SD installer; not part of this project | see the M.I.B. project |
 
+## The HMI module
+
+`hmi_module/` ([hmi_module/README.md](hmi_module/README.md)) is this project's own code,
+GPL-3.0-or-later (SPDX headers in every file). Its technique follows two GPL-3.0 projects for
+the same head units, whose authors made it public first:
+
+| project | what the module follows | how |
+|---|---|---|
+| LuKa's **mib2q-carplay-rgi** (GPL-3.0) | a rewritten stock HMI Activator that falls back to the stock classes on any error; subclassed model bank and screen factory; a reused stock screen refilled with new rows; checkbox rows bound to new models; the idea of a linkage audit of a patch jar against the stock classes | pattern only; `hmi_module/tools/linkage_audit.py` is an independent Python implementation, no code copied |
+| **mib-cluster-map** (GPL-3.0) | posting work to the HMI thread with `RunnableEvent`; jars of class version 46 for the unit's J9 | pattern only |
+
+Not included, used to build the module:
+
+| component | role | licence |
+|---|---|---|
+| [jxe2jar](https://github.com/luka-dev/jxe2jar) (luka-dev) | converts the user's own `/ifs/lsd.jxe` into a jar that `hmi_module/build.sh` compiles against | see that project |
+| Eclipse Temurin JDK images (`eclipse-temurin:8-jdk` for `build.sh`, `eclipse-temurin:21-jdk` for `check.sh`) | the Java compiler and runtime, in Docker | GPL-2.0 with the Classpath Exception |
+
+**No Audi/Harman code is in the module or in this repository.** The jar that `build.sh`
+compiles against, a conversion of the head unit's firmware, is the user's own and is never
+committed or published. `HamibMenu.jar` contains only classes compiled from `hmi_module/src/`:
+the module's own, plus one class with a stock name, `de.audi.tghu.car.hmi.Activator`, written
+here with the same members as the firmware's so that the HMI loads it in its place.
+`hmi_module/stubs_k3346.py` and `hmi_module/tools/selftest/stubs/` contain **interoperability
+stubs**: the names, signatures and modifiers of the stock classes and members the module calls,
+with empty or trivial bodies written for this project, and no stock code or bytecode. They exist
+so that the module can be type-checked and tested without the firmware; naming the stock
+interfaces a program must call is what interoperability requires, the same approach LuKa's
+GPL-3.0 projects for these head units take. The generated DSI listeners
+(`hmi_module/src/local/hamib/hmi/Ha*Listener.java`) likewise copy only method names and
+parameter types of the stock interfaces they must implement.
+
 ## What the release binary contains
 
 The published binary (`dist/hamib` in a release, built by `make qnx-dynamic` as
@@ -59,8 +91,9 @@ QNX code; anyone can build either binary themselves with the toolchain.
 
 No Audi/VW firmware files are included. The SD installer patches the head unit's own
 `lsd.sh`, `traceConfig.properties`, `usblauncher*.lua` and M.I.B.'s `sshd_config` **in place**,
-with backups, and never ships replacement copies. Field names quoted in the documentation were
-read from the head unit's Java class layouts for interoperability.
+with backups, and never ships replacement copies; it adds `HamibMenu.jar` (built from
+`hmi_module/src/` only, see above) to the HMI's jar folder. Field names quoted in the
+documentation were read from the head unit's Java class layouts for interoperability.
 
 "Audi", "MMI" and "Virtual Cockpit" are trademarks of AUDI AG. This project is not affiliated
 with or endorsed by AUDI AG, Volkswagen AG, Harman or BlackBerry/QNX.

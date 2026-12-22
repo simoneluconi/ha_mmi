@@ -3,6 +3,7 @@
 dist/
 daemon/build/
 daemon/out/
+hmi_module/build/
 __pycache__/
 *.pyc
 .venv/
@@ -45,3 +46,9 @@ traceConfig.properties*
 lsd.sh*
 usblauncher*.lua*
 lsd.jxe
+# no jar is ever committed: the stock lsd.jar conversion is Audi/Harman code, and the built
+# HamibMenu.jar is attached to releases
+*.jar
+*.class
+javap*.txt
+hamib_hmi.log*

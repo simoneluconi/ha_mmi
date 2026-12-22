@@ -12,6 +12,7 @@ Start with the SD card's **`status`** action ([INSTALL.md](INSTALL.md#5-verify))
 | daemon status | `/tmp/hamib_status` on the unit (copied into `status.txt`) | see below |
 | daemon log | `/tmp/hamib.log` (+ `.1`), 256 KB cap; last 80 lines in `status.txt` | RAM only: gone after an MMI restart |
 | test push | `check` action → `<card>/ha_mmi/check.txt` | the HTTP status and body Home Assistant returned |
+| HMI module log | `/tmp/hamib_hmi.log`, 64 KB cap; first line and last 40 lines in `status.txt` (positions hidden) | RAM only; its first line says what the module decided at the MMI start |
 | Home Assistant | *Settings → System → Logs* (logger `custom_components.ha_mmi`), *MMI Bridge → ⋮ → Download diagnostics* | the diagnostics redact the token and the location |
 
 `/tmp/hamib_status` keys:
@@ -97,10 +98,52 @@ half-written. Common ones:
 | `cannot remount /mnt/app read-write` | another tool holds `/mnt/app`; restart the MMI and try again |
 | `the installed binary does not run` | wrong binary (not the QNX ARM build) or a damaged card |
 | `the SD card ... is not writable` | write-protect switch, or a card M.I.B. cannot write to |
+| `.../jars not found: unexpected HMI layout, module not installed` | the HMI folder differs from K3346's; the bridge itself is installed (steps 1-4 done) |
+| `copying HamibMenu.jar ...` / `... differs from the card's copy` | a damaged card or a full `/mnt/app`; the old jar (if any) is untouched; check `ha_mmi/log.txt`, re-copy the zip, run `install` again |
+
+## The HMI module
+
+Run the `status` action first: the console prints `hmi module: ...` (installed, `cksum`,
+firmware match, `hmi.conf`) and `hmi log: start, ...`, the module's own decision at the last MMI
+start. Then:
+
+| symptom | cause and fix |
+|---|---|
+| step 5 says `skipped: this firmware is not K3346` | the module is built for K3346 only (`/ifs/lsd.jxe` of 58131096 bytes); the bridge works without it, with no in-car page, GPS position or AdBlue sensors |
+| step 5 says `skipped: hamib/HamibMenu.jar is not on the card` | unzip the whole `sd_installer.zip` of a release (or `hmi_module=no` is in `action.txt`: `skipped: hmi_module=no`) |
+| no "Home Assistant" row, `hmi log:` missing | the MMI was not restarted since the install, or the jar is not in `jars/` (`hmi module: no`); restart the MMI (both rocker switches up + the rotary knob) |
+| no row, `hmi log: start, ... mode off (off file ...)` | `hmi_off` is set (run `hmi_on`), or an SD card / USB stick with `hamib_hmi_off` was inserted at the MMI start |
+| no row, `mode off (firmware guard: ...)` | the firmware is not K3346 (after a firmware update): run `uninstall`, or `install`, which says the same |
+| no row, `mode probe (default, hmi.conf mode=none)` | no `hmi.conf`, or one without `mode=on`: run `hmi_on` (it writes the default `hmi.conf` if there is none) or set `mode=on` by SSH |
+| no row, `mode off (hmi.conf)` | `mode=off` in `hmi.conf` |
+| a checkbox row instead of the page | `row_style=checkbox` in `hmi.conf`, or `target_screen` is not 600003 |
+| the page shows `State: daemon not running` | there is no `/tmp/hamib_status`: the daemon has not run since the MMI start (`disable`, `hamib_off`, or it failed to start); see [Nothing arrives](#nothing-arrives-in-home-assistant) |
+| no pop-ups | *Show pop-ups* is off on the page, the ignition is off, `popups=off` in `hmi.conf`, or a more important pop-up or screen held it back (the log says `popup skipped (...)` with the reason) |
+| no position in Home Assistant | *Send location* is off, the daemon is disabled, the ignition is off, or `gps=off`; the page's *Location* row and the log (`gps subscribed ...`, `gps released (...)`) say which |
+| the stock *Clean Diesel (AdBlue)* row opens the Home Assistant page | your car's coding shows that row; set `row_style=checkbox` in `hmi.conf` ([HMI_MODULE.md](HMI_MODULE.md#switches)) |
+
+**The MMI screen stays black or the HMI restarts in a loop after installing the module.**
+The green menu belongs to the HMI, so the SD card cannot run. Restart the MMI once more (both
+rocker switches up + the rotary knob). If it persists, connect by SSH (the M.I.B. SSH server
+does not depend on the HMI; [EXTRAS.md](EXTRAS.md) for a USB Ethernet adapter) and move the
+jar out of the class path:
+
+```sh
+mount -uw /mnt/app
+mkdir -p /mnt/app/eso/hmi/lsd/jars_off
+mv /mnt/app/eso/hmi/lsd/jars/HamibMenu.jar /mnt/app/eso/hmi/lsd/jars_off/
+mount -ur /mnt/app
+```
+
+then restart the MMI. `sloginfo | grep -i -E "hamib|LinkageError|NoClassDef|VerifyError"`
+shows a class-loading error, if any. Without SSH, a firmware update from SD rewrites
+`/mnt/app` and removes the jar. Please open an issue with the log.
 
 ## Switching it off quickly
 
 - `disable` action (stops it and keeps it off; `enable` reverses it);
 - an empty file named `hamib_off` on an SD card or USB stick inserted at MMI start;
 - in Home Assistant: disable the MMI Bridge entry (the car gets 403 and backs off for 10 min);
+- the HMI module alone: `hmi_off` action (`hmi_on` reverses it), or an empty file named
+  `hamib_hmi_off` on an SD card or USB stick inserted at MMI start;
 - `uninstall` removes everything.

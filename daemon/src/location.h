@@ -1,7 +1,7 @@
 /*
  * hamib: GPS position from the location file of the HMI module (/tmp/hamib_location).
  *
- * The module (a separate project) writes one line, at most every 5 s, only when the position
+ * The module (hmi_module/) writes one line, at most every 5 s, only when the position
  * changed and has a fix, atomically (temp file + rename, or an in-place rewrite on /dev/shmem):
  *   lat=<deg> lon=<deg> alt=<m> speed=<km/h> heading=<deg> state=<n> ts=<module ms> fix=1 ...\n
  * heading 65535 = invalid. Unknown keys are ignored. Pure logic plus one stat/read: unit-tested

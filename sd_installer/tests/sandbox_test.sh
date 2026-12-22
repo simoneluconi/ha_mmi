@@ -128,7 +128,11 @@ EOF
 }
 
 L=$U/mnt/app/eso/hmi/lsd
-mkdir -p "$L" "$U/mnt/ota/app" "$U/mnt/system/etc" "$U/tmp" \
+J=$L/jars
+JXE_K3346=58131096
+# mkjxe SIZE: a sparse stand-in for /ifs/lsd.jxe of SIZE bytes (only its size matters)
+mkjxe() { rm -f "$U/ifs/lsd.jxe"; dd if=/dev/zero of="$U/ifs/lsd.jxe" bs=1 count=0 seek="$1" 2>/dev/null; }
+mkdir -p "$L" "$J" "$U/ifs" "$U/fs/sda0" "$U/mnt/ota/app" "$U/mnt/system/etc" "$U/tmp" \
          "$U/mnt/app/eso/hmi/engdefs/scripts/ssh/etc" "$U/mnt/app/eso/hmi/engdefs/scripts/ssh/usr/sbin" \
          "$U/mnt/app/root/.ssh"
 if [ -n "${UNIT_LSD_SH:-}" ]; then cp "$UNIT_LSD_SH" "$SB/lsd.orig"; else mk_lsd > "$SB/lsd.orig"; fi
@@ -159,6 +163,11 @@ reset_unit() {
     rm -f "$U/mnt/system/etc/"*.stock
     cp "$SB/sshd.orig" "$U/mnt/app/eso/hmi/engdefs/scripts/ssh/etc/sshd_config"
     rm -f "$U/mnt/app/eso/hmi/engdefs/scripts/ssh/etc/sshd_config.orig" "$U/mnt/app/root/.ssh/authorized_keys"
+    # the HMI: a stock jar that must never be touched, no module, the K3346 firmware size
+    rm -rf "$J" "$L/jars_off"; mkdir -p "$J"
+    printf 'stand-in for a stock jar\n' > "$J/StockStandIn.jar"
+    rm -f "$U/tmp/hamib_hmi.log" "$U/fs/sda0/hamib_hmi_off" "$SB/shim.log"
+    mkjxe $JXE_K3346
 }
 
 # ------------------------------------------------------------------ the card
@@ -170,10 +179,17 @@ cp "$REPO/daemon/deploy/start.sh" "$REPO/daemon/conf/ha_sensors.map" "$REPO/sd_i
 printf '#!/bin/sh\n[ "$1" = --version ] && { echo "hamib 0.0-sandbox"; exit 0; }\n[ "$3" = check ] && { echo "HTTP 200"; exit 0; }\nexit 0\n' > "$C/hamib/hamib"
 # a filled-in config, with Windows line endings on purpose
 printf 'push_url=https://ha.test.invalid/api/ha_mmi/push\r\ncar_token=sandbox-token-0123456789abcdefghij\r\ncar_id=a4b9\r\n' > "$C/hamib/hamib.conf"
+# stand-ins for two builds of the HMI module jar (only the bytes matter to the installer)
+printf 'PK\003\004 sandbox stand-in for HamibMenu.jar, build 1\n' > "$SB/jar1"
+printf 'PK\003\004 sandbox stand-in for HamibMenu.jar, build 2 (longer)\n' > "$SB/jar2"
+cp "$SB/jar1" "$C/hamib/HamibMenu.jar"
 
 run() {    # run ACTION [launcher]: run the installer, output in $SB/out.txt
     printf '%s\n# test\n' "$1" > "$C/ha_mmi/action.txt"
-    launcher=${2:-command.sh}
+    run_as_is "${2:-}"
+}
+run_as_is() {    # run_as_is [launcher]: run with the action.txt already on the card
+    launcher=${1:-command.sh}
     ( cd "$SB" && HA_MMI_ROOT=$U HA_MMI_PATH_PREFIX=$SHIMS HA_MMI_KSH=$SH VOLUME=$C \
         "$SH" "$C/mod/$launcher" ) > "$SB/out.txt" 2>&1
     last=$(awk 'NF { l = $0 } END { print l }' "$SB/out.txt")
@@ -213,6 +229,13 @@ if [ -n "${UNIT_LSD_SH_REF:-}" ]; then
         '[ "$(sed "s/ *#.*hamib.*//" $L/lsd.sh)" = "$(sed "s/ *#.*hamib.*//" "$UNIT_LSD_SH_REF")" ]'
 fi
 check "log written to the card" '[ -s $C/ha_mmi/log.txt ]'
+check "module: jar in jars/ equals the card's" 'same $J/HamibMenu.jar $SB/jar1'
+check "module: reported with its cksum" 'grep -q "installed: jars/HamibMenu.jar (cksum " $SB/out.txt'
+check "module: no temporary file left, stock jar untouched" '[ ! -f $J/HamibMenu.jar.new ] && [ "$(cat $J/StockStandIn.jar)" = "stand-in for a stock jar" ] && [ $(ls $J | grep -c .) = 2 ]'
+check "module: hmi.conf = mode=on + row_style=submenu" '[ "$(cat $D/hmi.conf)" = "$(printf "mode=on\nrow_style=submenu")" ]'
+check "module: /mnt/app remounted read-write, then read-only" 'grep -q "mount -uw /mnt/app" $SB/shim.log && [ "$(grep "/mnt/app" $SB/shim.log | tail -1)" = "[shim] mount -ur /mnt/app" ]'
+check "module: no previous jar, so no copy kept" '[ ! -d $L/jars_off ]'
+check "module: step 5/5 in the output" 'grep -q "^5/5 HMI module" $SB/out.txt'
 cp "$L/lsd.sh" "$SB/lsd.after"; cp "$L/traceConfig.properties" "$SB/trace.after"
 
 echo "== install again (idempotent)"
@@ -222,6 +245,21 @@ check "re-install: lsd.sh unchanged" 'same $L/lsd.sh $SB/lsd.after'
 check "re-install: traceConfig unchanged" 'same $L/traceConfig.properties $SB/trace.after'
 check "re-install: backups still the originals" 'same $L/lsd.sh.pre_hamib $SB/lsd.orig && same $L/traceConfig.properties.orig $SB/trace.orig'
 check "re-install: reports already present" 'grep -q "already present" $SB/out.txt && grep -q "already set up" $SB/out.txt'
+check "re-install: module already installed, jar unchanged, no copy" 'grep -q "HamibMenu.jar already installed" $SB/out.txt && same $J/HamibMenu.jar $SB/jar1 && [ ! -d $L/jars_off ]'
+
+echo "== module update: your hmi.conf is kept, the previous jar is kept"
+printf 'mode=on\nrow_style=checkbox\npopups=off\n' > "$D/hmi.conf"; cp "$D/hmi.conf" "$SB/hmi.mine"
+cp "$SB/jar2" "$C/hamib/HamibMenu.jar"
+run install
+check "update: ALL OK" '[ $RESULT = ok ]'
+check "update: the new jar is installed" 'same $J/HamibMenu.jar $SB/jar2'
+check "update: previous jar in jars_off/HamibMenu.jar.prev and on the card" 'same $L/jars_off/HamibMenu.jar.prev $SB/jar1 && same "$(ls $C/ha_mmi/backup/HamibMenu.jar.before_run* | tail -1)" $SB/jar1'
+check "update: hmi.conf not changed, reported" 'same $D/hmi.conf $SB/hmi.mine && grep -q "hmi.conf kept (your settings): mode=on row_style=checkbox popups=off" $SB/out.txt'
+check "update: only HamibMenu.jar and the stock jar in jars/" '[ "$(ls $J | sort | tr "\n" " ")" = "HamibMenu.jar StockStandIn.jar " ]'
+cp "$SB/jar1" "$C/hamib/HamibMenu.jar"
+run install
+check "back to build 1: installed, build 2 kept as .prev" '[ $RESULT = ok ] && same $J/HamibMenu.jar $SB/jar1 && same $L/jars_off/HamibMenu.jar.prev $SB/jar2'
+printf 'mode=on\nrow_style=submenu\n' > "$D/hmi.conf"
 
 echo "== install through mod/custom.sh"
 run install custom.sh
@@ -248,6 +286,45 @@ run check
 check "check: ALL OK with the fake binary" '[ $RESULT = ok ]'
 run frobnicate
 check "unknown action fails" '[ $RESULT = failed ] && grep -q "unknown action" $SB/out.txt'
+
+echo "== HMI module: status / hmi_off / hmi_on"
+# a log as the module writes it at the MMI start (uptime in ms, then the decision)
+printf '49648 start, hmi 0.8 (K3346), mode on (hmi.conf), target_screen 600003, target_drawer -1, row_style submenu\n51000 submenu row added\n' > "$U/tmp/hamib_hmi.log"
+# a position line, with made-up coordinates: they must not reach the card
+printf '52000 gps: location written (1): lat=12.345678 lon=-98.765432 alt=1 speed=0.0\n' >> "$U/tmp/hamib_hmi.log"
+run status
+check "status: module installed with cksum, firmware match, hmi.conf" \
+    'grep -q "^hmi module: yes (cksum [0-9]* [0-9]*), firmware K3346: yes, hmi.conf: mode=on row_style=submenu" $SB/out.txt'
+check "status: start line of the module log on the console" 'grep -q "^hmi log: start, hmi 0.8 (K3346), mode on (hmi.conf)" $SB/out.txt'
+check "status.txt: HMI module section, cksum, lsd.jxe size, start line" \
+    'grep -q "===== HMI module" $C/ha_mmi/status.txt && grep -q "^HamibMenu.jar: cksum " $C/ha_mmi/status.txt && grep -q "lsd.jxe: $JXE_K3346 bytes.*match yes" $C/ha_mmi/status.txt && grep -q "^start line: 49648 start, hmi 0.8" $C/ha_mmi/status.txt'
+check "status.txt: module log copied, coordinates hidden" \
+    'grep -q "^51000 submenu row added" $C/ha_mmi/status.txt && grep -q "^52000 gps: location written (1): lat=<hidden>$" $C/ha_mmi/status.txt && ! grep -q "12.345678\|98.765432" $C/ha_mmi/status.txt'
+run hmi_off
+check "hmi_off: ALL OK, hmi_off file, jar still installed" '[ $RESULT = ok ] && [ -f $D/hmi_off ] && same $J/HamibMenu.jar $SB/jar1'
+check "hmi_off: tells when it applies" 'grep -q "next MMI start" $SB/out.txt'
+run hmi_off
+check "hmi_off again: ALL OK" '[ $RESULT = ok ] && [ -f $D/hmi_off ]'
+run status
+check "status: module switched off" 'grep -q "^hmi module: yes (cksum .*) (hmi_off)" $SB/out.txt && grep -q "module OFF (stock Car menu)" $C/ha_mmi/status.txt'
+run install
+check "install keeps the user's hmi_off and says so" '[ $RESULT = ok ] && [ -f $D/hmi_off ] && grep -q "switched off (hmi_off file)" $SB/out.txt'
+: > "$U/fs/sda0/hamib_hmi_off"
+run hmi_on
+check "hmi_on: ALL OK, hmi_off file removed, jar untouched" '[ $RESULT = ok ] && [ ! -f $D/hmi_off ] && same $J/HamibMenu.jar $SB/jar1'
+check "hmi_on: warns about hamib_hmi_off on a medium" 'grep -q "/fs/sda0/hamib_hmi_off also keeps the module off" $SB/out.txt'
+run status
+check "status.txt lists hamib_hmi_off on a medium" 'grep -q "/fs/sda0/hamib_hmi_off present" $C/ha_mmi/status.txt'
+rm -f "$U/fs/sda0/hamib_hmi_off"
+printf 'mode=off\n' > "$D/hmi.conf"
+run hmi_on
+check "hmi_on with mode=off: note, hmi.conf not changed" '[ $RESULT = ok ] && grep -q "hmi.conf has no mode=on (mode=off)" $SB/out.txt && [ "$(cat $D/hmi.conf)" = "mode=off" ]'
+rm -f "$D/hmi.conf"
+run hmi_on
+check "hmi_on without hmi.conf: writes mode=on + row_style=submenu" '[ $RESULT = ok ] && [ "$(cat $D/hmi.conf)" = "$(printf "mode=on\nrow_style=submenu")" ]'
+rm -f "$U/tmp/hamib_hmi.log"
+run status
+check "status without a module log: says so" 'grep -q "^start line: none in" $C/ha_mmi/status.txt && ! grep -q "^hmi log:" $SB/out.txt'
 
 # ================================================================== RCC -> MMX hand-over
 echo "== forwarding to the MMX (on -f mmx)"
@@ -290,14 +367,62 @@ check "traceConfig == original" 'same $L/traceConfig.properties $SB/trace.orig'
 check "tracer marker removed" '[ ! -f $L/dsitracer_activated ]'
 check "no backups left" '[ ! -f $L/lsd.sh.pre_hamib ] && [ ! -f $L/traceConfig.properties.orig ]'
 check "/mnt/ota/app/hamib removed" '[ ! -d $D ]'
+check "module: jar moved out of jars/ to jars_off/" '[ ! -f $J/HamibMenu.jar ] && same $L/jars_off/HamibMenu.jar $SB/jar1 && grep -q "HamibMenu.jar moved to jars_off/" $SB/out.txt'
+check "module: hmi.conf gone, stock jar untouched" '[ ! -f $D/hmi.conf ] && [ "$(ls $J)" = StockStandIn.jar ]'
 run uninstall
 check "uninstall again: ALL OK (nothing to do)" '[ $RESULT = ok ]'
 check "uninstall again: unit unchanged" 'same $L/lsd.sh $SB/lsd.orig && same $L/traceConfig.properties $SB/trace.orig'
+check "uninstall again: module not installed" 'grep -A1 "^4/5 HMI module" $SB/out.txt | grep -q "not installed"'
 run install
 check "install after uninstall: ALL OK" '[ $RESULT = ok ]'
 check "install after uninstall: same result as the first install" 'same $L/lsd.sh $SB/lsd.after && same $L/traceConfig.properties $SB/trace.after'
+check "install after uninstall: module back, fresh hmi.conf" 'same $J/HamibMenu.jar $SB/jar1 && [ "$(cat $D/hmi.conf)" = "$(printf "mode=on\nrow_style=submenu")" ]'
 run uninstall
-check "second uninstall: back to original" '[ $RESULT = ok ] && same $L/lsd.sh $SB/lsd.orig && same $L/traceConfig.properties $SB/trace.orig'
+check "second uninstall: back to original" '[ $RESULT = ok ] && same $L/lsd.sh $SB/lsd.orig && same $L/traceConfig.properties $SB/trace.orig && [ ! -f $J/HamibMenu.jar ]'
+
+# ================================================================== HMI module: when it is skipped
+echo "== module skipped: firmware is not K3346"
+reset_unit
+mkjxe $((JXE_K3346 - 1))
+run install; show
+check "other firmware: ALL OK" '[ $RESULT = ok ]'
+check "other firmware: says why, with the size" 'grep -q "skipped: this firmware is not K3346" $SB/out.txt && grep -q "lsd.jxe: $((JXE_K3346 - 1)) bytes, expected $JXE_K3346" $SB/out.txt'
+check "other firmware: no jar, no hmi.conf, no /mnt/app jar change" '[ ! -f $J/HamibMenu.jar ] && [ ! -f $D/hmi.conf ] && [ "$(ls $J)" = StockStandIn.jar ]'
+check "other firmware: the bridge is installed" 'same $L/lsd.sh $SB/lsd.after && same $L/traceConfig.properties $SB/trace.after && [ -x $D/hamib ]'
+run status
+check "other firmware: status says no match" 'grep -q "^hmi module: no, firmware K3346: no, hmi.conf: none" $SB/out.txt'
+rm -f "$U/ifs/lsd.jxe"
+run install
+check "no /ifs/lsd.jxe: skipped (missing), ALL OK" '[ $RESULT = ok ] && grep -q "lsd.jxe: missing, expected" $SB/out.txt && [ ! -f $J/HamibMenu.jar ]'
+# a module from an earlier install stays (it keeps the stock menu on another firmware by itself)
+cp "$SB/jar1" "$J/HamibMenu.jar"
+mkjxe 1000
+run install
+check "other firmware with an earlier jar: jar left as is, with a note" '[ $RESULT = ok ] && same $J/HamibMenu.jar $SB/jar1 && grep -q "from an earlier install stays in jars/" $SB/out.txt'
+run uninstall
+check "other firmware: uninstall still moves the jar out" '[ $RESULT = ok ] && [ ! -f $J/HamibMenu.jar ] && same $L/jars_off/HamibMenu.jar $SB/jar1'
+
+echo "== module skipped: hmi_module=no in action.txt"
+reset_unit
+printf 'install\nhmi_module=no\n' > "$C/ha_mmi/action.txt"
+run_as_is
+check "hmi_module=no: ALL OK, skipped, no jar, no hmi.conf" '[ $RESULT = ok ] && grep -q "skipped: hmi_module=no" $SB/out.txt && [ ! -f $J/HamibMenu.jar ] && [ ! -f $D/hmi.conf ]'
+check "hmi_module=no: the bridge is installed" 'same $L/lsd.sh $SB/lsd.after && [ -x $D/hamib ]'
+# the option may come first, with blanks and CR line endings; the action is still found
+printf '# my card\r\nhmi_module = no\r\ninstall  # comment\r\n' > "$C/ha_mmi/action.txt"
+run_as_is
+check "option before the action, CRLF: action install, module skipped" '[ $RESULT = ok ] && grep -q ": install (log" $SB/out.txt && grep -q "skipped: hmi_module=no" $SB/out.txt'
+printf 'install\nhmi_module=yes\n' > "$C/ha_mmi/action.txt"
+run_as_is
+check "hmi_module=yes: installed" '[ $RESULT = ok ] && same $J/HamibMenu.jar $SB/jar1'
+
+echo "== module skipped: no jar on the card"
+reset_unit
+mv "$C/hamib/HamibMenu.jar" "$SB/jar.keep"
+run install
+check "no jar on the card: ALL OK, skipped with a message" '[ $RESULT = ok ] && grep -q "skipped: hamib/HamibMenu.jar is not on the card" $SB/out.txt && [ ! -f $J/HamibMenu.jar ]'
+mv "$SB/jar.keep" "$C/hamib/HamibMenu.jar"
+run uninstall
 
 # ================================================================== unit set up by hand
 echo "== unit set up by hand (line + tracer present, no backups)"
@@ -336,7 +461,7 @@ reset_unit
 mv "$C/hamib/hamib.conf" "$SB/conf.keep"
 run install
 check "no hamib.conf: FAILED" '[ $RESULT = failed ] && grep -q "hamib.conf missing" $SB/out.txt'
-check "no hamib.conf: unit untouched" 'same $L/lsd.sh $SB/lsd.orig && same $L/traceConfig.properties $SB/trace.orig && [ ! -d $D ]'
+check "no hamib.conf: unit untouched" 'same $L/lsd.sh $SB/lsd.orig && same $L/traceConfig.properties $SB/trace.orig && [ ! -d $D ] && [ ! -f $J/HamibMenu.jar ]'
 cp "$C/hamib/hamib.conf.example" "$C/hamib/hamib.conf"
 run install
 check "example config: FAILED" '[ $RESULT = failed ] && [ ! -d $D ]'
@@ -354,6 +479,7 @@ run install
 check "traceConfig without a needed line: FAILED" '[ $RESULT = failed ] && grep -q "lacks lines" $SB/out.txt'
 check "traceConfig without a needed line: not changed" 'same $L/traceConfig.properties $SB/trace.short && [ ! -f $L/traceConfig.properties.orig ]'
 check "... and lsd.sh not changed" 'same $L/lsd.sh $SB/lsd.orig'
+check "... and no module installed" '[ ! -f $J/HamibMenu.jar ]'
 
 # ================================================================== extras
 echo "== extras: usb_eth"

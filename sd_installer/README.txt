@@ -17,4 +17,10 @@ Full instructions: docs/INSTALL.md in the ha_mmi repository. Short version:
 6. Restart the MMI: push both rocker switches up and press the rotary knob at the
    same time, until the screen goes black.
 
+On firmware K3346 the install also adds the HMI module (hamib/HamibMenu.jar): a
+"Home Assistant" page at the end of MENU -> Car -> Servicing & checks, pop-ups for
+messages from Home Assistant, GPS position and AdBlue data. On other firmware it is
+skipped. To leave it out, add a line "hmi_module=no" to ha_mmi/action.txt. The
+actions hmi_off / hmi_on switch it off and on again (docs/HMI_MODULE.md).
+
 Undo everything: put "uninstall" in ha_mmi/action.txt and run the script again.

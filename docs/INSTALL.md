@@ -25,6 +25,8 @@ What gets changed on the head unit (all of it is undone by `uninstall`):
 | `/mnt/app/eso/hmi/lsd/dsitracer_activated` | new empty file: switches Audi's built-in DSITracer on | (new file) |
 | `/mnt/app/eso/hmi/lsd/traceConfig.properties` | patched in place: `use.appender=telnet` (stock value: `client`) and 13 `...=full` lines uncommented | `traceConfig.properties.orig` |
 | `/mnt/app/eso/hmi/lsd/lsd.sh` | one line added near the top: starts `/mnt/ota/app/hamib/start.sh` in the background at every HMI start | `lsd.sh.pre_hamib` |
+| `/mnt/app/eso/hmi/lsd/jars/HamibMenu.jar` | firmware K3346 only: the [HMI module](HMI_MODULE.md) (the "Home Assistant" page in the Car menu, pop-ups, GPS position, AdBlue data); `uninstall` moves it to `jars_off/` | a replaced older jar: `jars_off/HamibMenu.jar.prev` |
+| `/mnt/ota/app/hamib/hmi.conf` | the module's switches, `mode=on` and `row_style=submenu`; written only if it does not exist | (new file) |
 
 How it all works: [HOW_IT_WORKS.md](HOW_IT_WORKS.md). Security notes: [SECURITY.md](SECURITY.md).
 
@@ -35,6 +37,9 @@ How it all works: [HOW_IT_WORKS.md](HOW_IT_WORKS.md). Security notes: [SECURITY.
 **Car / head unit**
 - An Audi with an **MHI2** head unit (Harman, Nvidia Tegra, QNX 6.5), as in the A4/A5 B9,
   Q5 FY, Q7 4M and others of that generation. Only firmware K3346 in an A4 B9 has been tested.
+  The [HMI module](HMI_MODULE.md) is built for K3346 only: on other firmware the installer
+  leaves it out, and the bridge works without the in-car page, the GPS position and the AdBlue
+  sensors.
 - **M.I.B. (More Incredible Bash)** installed on the head unit, with its **green engineering
   menu (GEM)** entries working, and the M.I.B. **SD card** that goes with it. If you have never
   used M.I.B., set it up first by following its own documentation; this guide assumes you can
@@ -111,6 +116,7 @@ Everything the integration offers (entities, services, events, tunnel options):
    ha_mmi/usb_eth_ids.txt    only for the optional USB Ethernet extra
    ha_mmi/scripts/           main.sh, lib.sh, extras.sh
    hamib/hamib               the daemon (QNX ARM binary)
+   hamib/HamibMenu.jar       the HMI module (installed on firmware K3346 only)
    hamib/ha_sensors.map      which car values become which sensors
    hamib/start.sh            boot starter
    hamib/hamib.conf.example  configuration template
@@ -126,7 +132,9 @@ Everything the integration offers (entities, services, events, tunnel options):
    ```
 
    The installer refuses to run with the example values.
-5. Check that `ha_mmi/action.txt` starts with the word `install`.
+5. Check that `ha_mmi/action.txt` starts with the word `install`. To install the bridge
+   without the HMI module, add a line `hmi_module=no` to that file
+   ([HMI_MODULE.md](HMI_MODULE.md#installing)).
 6. Eject the card safely.
 
 `hamib.conf` contains your car token. After a successful install you can delete it from the
@@ -149,19 +157,25 @@ card (the unit keeps its own copy); keep it if you want to re-run `install` late
 4. Watch the console. A normal first install prints:
 
    ```
-   ha_mmi 0.1.1: install (log: ha_mmi/log.txt)
-   1/4 checking unit and card
-   2/4 daemon files -> /mnt/ota/app/hamib
+   ha_mmi 0.2.0: install (log: ha_mmi/log.txt)
+   1/5 checking unit and card
+   2/5 daemon files -> /mnt/ota/app/hamib
       hamib 0.3.7
-   3/4 DSITracer (traceConfig.properties, patched in place)
+   3/5 DSITracer (traceConfig.properties, patched in place)
       created dsitracer_activated
       backup: traceConfig.properties.orig
       14 line(s) changed: use.appender=telnet, =full interfaces on
-   4/4 autostart line in lsd.sh
+   4/5 autostart line in lsd.sh
       backup: lsd.sh.pre_hamib
       added at line 7
+   5/5 HMI module (Home Assistant menu in the car)
+      installed: jars/HamibMenu.jar (cksum 2300984580 145028)
+      hmi.conf written: mode=on row_style=submenu
    ALL OK. Now restart the MMI: both rocker switches up + press the rotary knob.
    ```
+
+   On a firmware other than K3346, step 5 says `skipped: this firmware is not K3346 ...` and
+   the rest is the same.
 
    The last line is always either **`ALL OK...`** or **`FAILED: <reason>`**. On a failure
    nothing is left half-written: every file is either changed and verified, or untouched. Fix
@@ -185,6 +199,9 @@ were before each change in `ha_mmi/backup/`).
    (see [SENSORS.md](SENSORS.md)).
 3. Switch the ignition off: within 10 s the car sends one last update (ignition off), then
    stays silent until the next drive.
+4. In the car (K3346): *MENU → Car → Servicing & checks* (Italian: *Auto → Servizio e
+   controllo*) ends with a **Home Assistant** row that opens the module's page with the live
+   status ([HMI_MODULE.md](HMI_MODULE.md#what-you-see-in-the-car)).
 
 If nothing arrives, run the **status** action:
 
@@ -192,8 +209,11 @@ If nothing arrives, run the **status** action:
 2. Run the script from the green menu again (ignition on, MMI running for a minute).
 3. The console shows `installed: yes, running: yes, state: ok` when all is well. The file
    `ha_mmi/status.txt` on the card has the details: installed files, the autostart line, the
-   tracer settings, the daemon's status file `/tmp/hamib_status`, the last 80 log lines of
-   `/tmp/hamib.log` and the network state. The car token is never written there.
+   tracer settings, the HMI module (installed, `cksum`, `hmi.conf`, the first line of its log
+   and its last 40 lines, positions hidden), the daemon's status file `/tmp/hamib_status`, the
+   last 80 log lines of `/tmp/hamib.log` and the network state. The car token is never written
+   there. The console also prints a `hmi module: ...` line and, when the module has run since
+   the MMI start, `hmi log: start, hmi 0.8 (K3346), mode on ...`.
 
 The **check** action sends one test push to Home Assistant from the car and writes the answer
 to `ha_mmi/check.txt`. Then see [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
@@ -216,9 +236,13 @@ to `ha_mmi/check.txt`. Then see [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
     inserted at MMI start, the daemon does not start (handy for a quick test);
   - in Home Assistant you can also disable the integration entry: the car then gets 403 and
     backs off.
+- **Switch the HMI module off without uninstalling:** `hmi_off` action (the stock Car menu
+  from the next MMI start, the jar stays); `hmi_on` turns it on again. More switches:
+  [HMI_MODULE.md](HMI_MODULE.md#switches).
 - **After an MMI firmware update** (or an M.I.B. operation that rewrites `/mnt/app`), the
-  `lsd.sh` line and the tracer settings may be gone: run `install` again (it repairs exactly
-  what is missing). Before a firmware update it is cleanest to run `uninstall` first.
+  `lsd.sh` line, the tracer settings and the HMI module may be gone: run `install` again (it
+  repairs exactly what is missing, and installs the module only on K3346). Before a firmware
+  update it is cleanest to run `uninstall` first.
 
 ### Optional extras
 
@@ -235,13 +259,15 @@ bridge.
 3. The console shows:
 
    ```
-   1/4 stopping hamib
-   2/4 removing the lsd.sh line
+   1/5 stopping hamib
+   2/5 removing the lsd.sh line
       removed (1 line)
-   3/4 DSITracer back to the original
+   3/5 DSITracer back to the original
       traceConfig.properties restored from .orig
       dsitracer_activated removed
-   4/4 removing /mnt/ota/app/hamib
+   4/5 HMI module out of the HMI's jars/ folder
+      HamibMenu.jar moved to jars_off/ (stock Car menu from the next MMI start)
+   5/5 removing /mnt/ota/app/hamib (with hmi.conf)
       removed
    ALL OK. Now restart the MMI: both rocker switches up + press the rotary knob.
    ```
@@ -256,6 +282,8 @@ What `uninstall` does exactly:
 - puts `traceConfig.properties.orig` back (or, on a unit set up by hand without a backup,
   re-comments the 13 lines and sets `use.appender=client` again);
 - deletes `dsitracer_activated`, unless it already existed before the first install;
-- deletes `/mnt/ota/app/hamib` with its configuration and state.
+- moves `jars/HamibMenu.jar` to `/mnt/app/eso/hmi/lsd/jars_off/`, outside the HMI's class
+  path (the stock Car menu is back after the restart; the folder can be deleted by hand);
+- deletes `/mnt/ota/app/hamib` with its configuration and state, `hmi.conf` included.
 
 Running `uninstall` on a unit where nothing is installed changes nothing and ends with `ALL OK`.

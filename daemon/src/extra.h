@@ -1,7 +1,7 @@
 /*
  * hamib: AdBlue (SCR) data from the extra file of the HMI module (/tmp/hamib_extra).
  *
- * The module (a separate project, jar 0.8) subscribes to DSI attributes that the stock HMI does
+ * The module (hmi_module/, jar 0.8) subscribes to DSI attributes that the stock HMI does
  * not ask for on this car and writes what arrives: plain ASCII, one key=value per line, a final
  * newline, atomically (temp file + rename, or an in-place rewrite on /dev/shmem), at most every
  * 5 s and only when something changed. With the ignition off it writes extra_state=paused once

@@ -70,6 +70,35 @@ It only ever runs the fixed `on -f rcc /usr/apps/mib2_ioc_flash reboot`: no part
 reaches the program or its arguments, so a command cannot make it flash the IO controller.
 Details: [PROTOCOL.md](PROTOCOL.md#reboot_mmi).
 
+## The HMI module
+
+The HMI module ([HMI_MODULE.md](HMI_MODULE.md), K3346 only) runs inside the MMI's Java HMI. It
+replaces one firmware class, the Car menu's Activator, with an identical one plus the module's
+screen factory and model bank.
+
+- **What it can do**: show its page and pop-ups in the MMI (stock screens and widgets);
+  receive DSI notifications it subscribes to (the navigation position and a few vehicle-state,
+  eco, auxiliary-heater and cluster attributes); write the daemon's `settings.conf` (only
+  `enabled`, `send_location`, `show_popups`, `tunnel_allowed`, the keys behind its checkboxes,
+  when you press one), `/tmp/hamib_location`, `/tmp/hamib_extra` and its log
+  `/tmp/hamib_hmi.log`.
+- **What it cannot do**: send commands to the car (no DSI setter or request is ever called:
+  the subscriptions are read-only `setNotification` / `clearNotification`); talk to the
+  network (no socket, no listener); start processes; change any HMI configuration file or the
+  HMI's state machine; keep the MMI awake (no power-management call, no `startDSIService`;
+  subscriptions only with the ignition on, released at ignition off).
+- **Input**: it reads `/tmp/hamib_status` and the last 8 KB of `messages.log`, both written by
+  the daemon; message texts from Home Assistant are shown as plain text (control characters
+  replaced, at most 160 characters on the page and 200 in a pop-up). Whoever can queue messages
+  for the car in Home Assistant can put text on the MMI screen; pop-ups never appear with the
+  ignition off, close by themselves after 10 s and have no button. The *Show pop-ups* checkbox
+  (`show_popups=0`) or `popups=off` in `hmi.conf` turns them off.
+- **Its log** contains the positions it writes (RAM only, gone after a restart). The SD
+  installer's `status` action hides the coordinates when it copies the log to the card.
+- **Failure**: every hook falls back to the stock object on any error; on another firmware the
+  module behaves as stock (firmware guard), and the installer does not install it there.
+  Switches and rollback: [HMI_MODULE.md](HMI_MODULE.md#rollback).
+
 ## The SSH tunnel listener must stay LAN-only
 
 The optional on-demand tunnel lets you SSH into the head unit from home while the car is on LTE.
@@ -133,7 +162,8 @@ so **check your own unit** (all read-only):
   `settings.conf` disables it on the car side.
 - Input from the tracer and from Home Assistant is parsed with fixed-size buffers; lines over
   16 KB are dropped; the VIN is never mapped or sent.
-- No power-management requests (see [HOW_IT_WORKS.md](HOW_IT_WORKS.md#power-rules)).
+- No power-management requests (see [HOW_IT_WORKS.md](HOW_IT_WORKS.md#power-rules)), and none
+  from the HMI module either.
 
 ## Reporting a vulnerability
 
