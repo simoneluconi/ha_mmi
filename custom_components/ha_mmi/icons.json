@@ -13,12 +13,6 @@
           "off": "mdi:engine-off"
         }
       },
-      "mmi_awake": {
-        "default": "mdi:sleep",
-        "state": {
-          "on": "mdi:monitor-dashboard"
-        }
-      },
       "tunnel": {
         "default": "mdi:lan-disconnect",
         "state": {

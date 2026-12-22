@@ -30,7 +30,6 @@ In the examples, `https://ha.example.com` stands for your Home Assistant's publi
   "uptime_s": 532,
   "event": "startup | update | ignition_off | ignition_on",
   "ignition": true,
-  "awake": true,
   "schema": [ {"id": "odometer", "name": "Odometer", "unit": "km",
                "device_class": "distance", "state_class": "total_increasing",
                "icon": "mdi:counter", "kind": "sensor"} ],
@@ -53,16 +52,6 @@ In the examples, `https://ha.example.com` stands for your Home Assistant's publi
   entity; an id that changes `kind` gets a new entity of the new kind (the old one is removed).
 - `ignition`: `true`, `false`, or `null` while the daemon has not seen the ignition signal yet
   (it is only sent by the car on change).
-- `awake` (optional, hamib 0.3.9): only with the ignition off and awake reporting on
-  (`awake_reporting=1` in the car's settings.conf). `true`: the MMI runs with the ignition off
-  and more reports follow (on change, a heartbeat at most every 120 s): sent in the
-  `ignition_off` push when awake reporting follows, and in every push while it runs (also the
-  `startup` push of a daemon that starts with the ignition off). `false`: no more reports follow
-  (the MMI power state says the unit goes down, the awake time limit, or `awake_reporting=0`);
-  one push, the last before the ignition is on again. Left out in every other push: with the
-  ignition on or unknown, and always with `awake_reporting=0` (the bodies of 0.3.8). Without
-  it, a receiver treats every push but `ignition_off` as "more reports follow". Not a boolean:
-  ignored (a warning, the push still counts).
 - `sensors`: only changed values (full set on `startup` and `ignition_off`). Values: number,
   string, bool or `null` (= not available → entity state `unknown`).
 - `location`: optional. `lat` and `lon` are required (degrees, |lat| ≤ 90, |lon| ≤ 180); `acc_m`,
@@ -109,15 +98,9 @@ In the examples, `https://ha.example.com` stands for your Home Assistant's publi
   0.5 s after the previous push start (pokes before it starts are one push); if its response
   brings new commands, their acks/results follow with one more push after ~2 s. The interval
   and the heartbeat do not depend on the control socket.
-- Ignition off: one `ignition_off` push (full sensor set) within ≤ 10 s. Then, with
-  `awake_reporting=0`, silence until the ignition is on again. With awake reporting, while the
-  MMI runs: pushes on change (coalesced, at least 10 s apart), a heartbeat every 120 s, each on
-  its own connection (`Connection: close`), `"ignition": false`, `"awake": true`; no control
-  socket, no tunnel; silence again when the DSI stream closes, when the MMI power state says
-  the unit goes down (one `"awake": false` push if no push was cut short), after 30 minutes
-  (one `"awake": false` push) and when the unit powers down (nothing: it gives no warning).
-  A daemon that starts with the ignition off reports from its `startup` push on. Network
-  failures: keep the latest state in RAM, send at the next opportunity.
+- Ignition off: one `ignition_off` push (full sensor set) within ≤ 10 s, then silence until
+  the ignition is on again. Network failures while the ignition is on: keep the latest state in
+  RAM, send at the next opportunity.
 - 401/403: stop pushing for 10 min (avoid the ip_ban), log it.
 
 ## `reboot_mmi`
@@ -279,8 +262,7 @@ on, instead of with the next regular push (up to the 60 s heartbeat). The socket
   (`requires_auth = False`, own token check).
 - One device per car with entities from `schema`; `device_tracker` from `location`;
   `binary_sensor.<car>_ignition`; `sensor.<car>_last_seen`; `button.<car>_reboot_mmi`;
-  `binary_sensor.<car>_control_link`; `binary_sensor.<car>_mmi_awake` (on while the last push
-  says more reports follow, from `awake` or the event, and is at most 3 minutes old).
+  `binary_sensor.<car>_control_link`.
 - Services: `ha_mmi.send_message` {text, ttl_s}, `ha_mmi.send_command` {type, data};
   queued in memory and on disk (Store), delivered in the next push response (a poke on the
   control socket asks for it at once), removed on ack or expiry. Event

@@ -24,7 +24,6 @@ last_error=<text>
 ignition=0|1   ignition_known=0|1   parked=0|1   dsi_connected=0|1
 tunnel=off|connecting|up   connection=kept|none   version=...
 control=off|down|up
-awake_reporting=0|1   awake=off|on|stopped
 ```
 
 - `offline`: the last push failed on the network (no data connection, DNS, timeout);
@@ -38,11 +37,6 @@ awake_reporting=0|1   awake=off|on|stopped
   than 0.2.3 or a proxy that does not pass WebSocket upgrades on `/api/` (retried every
   10 minutes); "no pong" means the connection died on the way (reconnected with backoff).
   `control=off` is normal with the ignition off.
-- `awake=on`: the ignition is off, the MMI runs and the daemon reports at a reduced level
-  (`parked=1` at the same time); `awake=stopped`: it stopped because the tracer stream closed,
-  the MMI power state said the unit goes down, or after 30 minutes (the log says which:
-  `awake reporting stopped: ...`); `awake=off`: the ignition is on or unknown, or
-  `awake_reporting=0` in settings.conf.
 
 ## Nothing arrives in Home Assistant
 

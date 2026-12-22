@@ -255,31 +255,6 @@ def test_schema_precision() -> None:
     assert protocol.SchemaItem.from_dict({"id": "x"}).precision is None
 
 
-def test_awake_field() -> None:
-    """hamib 0.3.9 "awake": optional bool; without it only ignition_off ends the reports."""
-    base = {"v": 1, "seq": 1, "boot": 1, "ignition": False}
-    cases = [
-        ({"event": "update", "awake": True}, True, True),
-        ({"event": "ignition_off", "awake": True}, True, True),   # awake reporting follows
-        ({"event": "update", "awake": False}, False, False),      # no more reports
-        ({"event": "startup", "awake": True}, True, True),        # a boot with the ignition off
-        ({"event": "ignition_off"}, None, False),                 # 0.3.8, awake_reporting=0
-        ({"event": "update"}, None, True),
-        ({"event": "ignition_on", "ignition": True}, None, True),
-    ]
-    for extra, field, says in cases:
-        push = protocol.parse_push({**base, **extra})
-        assert push.awake is field, extra
-        assert protocol.push_says_awake(push) is says, extra
-        assert not push.warnings, extra
-    # a bad value is dropped with a warning, the push still counts
-    for bad in (1, "true", None, [], {}):
-        push = protocol.parse_push({**base, "event": "update", "awake": bad})
-        assert push.awake is None
-        assert bool(push.warnings) == (bad is not None)
-        assert protocol.push_says_awake(push) is True
-
-
 def test_tunnel_frame_contract() -> None:
     # 16 KB of DATA per frame, 3 header bytes on top (daemon: TUNNEL_MAX_FRAME).
     assert protocol.TUNNEL_MAX_PAYLOAD == 16384

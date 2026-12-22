@@ -30,9 +30,6 @@ void conf_defaults(struct conf *c)
     c->keepalive = 1;
     c->keepalive_idle_s = 60;
     c->ignition_grace_ms = 3000;
-    c->awake_min_gap_s = 10;
-    c->awake_heartbeat_s = 120;
-    c->awake_max_s = 1800;
     scopy(c->state_path, sizeof c->state_path, HAMIB_DIR "/state.dat", (size_t)-1);
     c->state_save_s = 300;
     scopy(c->settings_path, sizeof c->settings_path, HAMIB_DIR "/settings.conf", (size_t)-1);
@@ -120,9 +117,6 @@ int conf_set(struct conf *c, const char *key, const char *val, char *err, size_t
     INT("keepalive", keepalive, 0, 1)
     INT("keepalive_idle_s", keepalive_idle_s, 1, 3600)
     INT("ignition_grace_ms", ignition_grace_ms, 0, 30000)
-    INT("awake_min_gap_s", awake_min_gap_s, 1, 300)
-    INT("awake_heartbeat_s", awake_heartbeat_s, 2, 3600)
-    INT("awake_max_s", awake_max_s, 10, 86400)
     if (strcmp(key, "ignition_unknown") == 0) {
         if (strcmp(val, "null") == 0)
             c->ignition_infer = 0;
@@ -275,7 +269,6 @@ void settings_defaults(struct settings *s)
     s->send_location = 1;
     s->show_popups = 1;
     s->tunnel_allowed = 1;
-    s->awake_reporting = 1;
 }
 
 void settings_parse(struct settings *s, const char *text)
@@ -306,8 +299,6 @@ void settings_parse(struct settings *s, const char *text)
             s->show_popups = atoi(v) != 0;
         else if (strcmp(k, "tunnel_allowed") == 0)
             s->tunnel_allowed = atoi(v) != 0;
-        else if (strcmp(k, "awake_reporting") == 0)
-            s->awake_reporting = atoi(v) != 0;
         else if (strcmp(k, "interval_s") == 0) {
             int iv = atoi(v);
             s->interval_s = iv <= 0 ? 0 : iv < 10 ? 10 : iv > 300 ? 300 : iv;

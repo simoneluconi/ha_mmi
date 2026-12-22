@@ -23,7 +23,7 @@ instead of at once.
 |---|---|---|---|---|---|---|
 | `ignition` | Ignition |  | binary_sensor | verified | `DSIPowerManagement.updateClampSignal` [1] | Terminal 15 from ClampSignal (off 0:0:0:0, on 1:1:0:0). The daemon's power trigger. Shown as the built-in `binary_sensor.<car>_ignition`, no entity of its own. |
 | `clamp_s` | Key inserted (terminal S) |  | binary_sensor | likely | `DSIPowerManagement.updateClampSignal` [0] | Terminal S (key present / comfort access), first ClampSignal field. |
-| `mmi_power_state` | MMI power state |  | sensor | verified | `DSIPowerManagement.updatePowerManagementState` [-] | POWERSTATE_*: `on` with the ignition, `standby` after ignition off. hamib stops awake reporting on `off`, `critical_temperature` and `standby_power_save`. |
+| `mmi_power_state` | MMI power state |  | sensor | verified | `DSIPowerManagement.updatePowerManagementState` [-] | POWERSTATE_*: `on` with the ignition, `standby` after ignition off. |
 | `battery_energy_state` | Battery energy management level |  | sensor | likely | `DSIPowerManagement.updateBEMState` [-] | Battery energy management level, `BEMSTATE_*` enum (`bem_0`..`bem_4`, `bem_7`, `bem_21`). Rises before the "battery low, system off" popup; `bem_21` seen with the engine off. |
 | `ignition_reason` | Ignition state reason |  | sensor | verified | `DSICarKombi.updateBCViewOptions` [4.1] | Why the trip-computer view is unavailable: `kl15_off` = ignition off. |
 | `active_key` | Active key |  | sensor | likely | `DSICarVehicleStates.updateKeyData` [2] | Number of the recognised key (personalisation), 0 = none. |
@@ -76,8 +76,7 @@ instead of at once.
 | `tyre_state_rr` | Tyre state rear right (@slow) |  | sensor | likely | `DSICarComfort.updateRDKTireDisplay` [0.3] | Subscribed at HMI start; values seen with the tyre menu open (other times unknown). Keeps the last reading. RDKWHEELSTATE enum. |
 
 Plus the entities the integration adds itself: `binary_sensor.<car>_ignition` (from the push's
-`ignition` field, the same signal as the map's `ignition`), `binary_sensor.<car>_mmi_awake`
-(the MMI is up and the car keeps reporting, also with the ignition off), `sensor.<car>_last_seen`,
+`ignition` field, the same signal as the map's `ignition`), `sensor.<car>_last_seen`,
 `switch.<car>_ssh_tunnel`, `binary_sensor.<car>_tunnel`, and a `device_tracker` when a push
 carries a location. Details: [HOME_ASSISTANT.md](HOME_ASSISTANT.md).
 

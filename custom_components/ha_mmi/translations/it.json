@@ -64,21 +64,6 @@
       "ignition": {
         "name": "Quadro acceso"
       },
-      "mmi_awake": {
-        "name": "MMI sveglia",
-        "state": {
-          "on": "Sveglia",
-          "off": "Spenta"
-        },
-        "state_attributes": {
-          "ignition_off_reports": {
-            "name": "Invia dati a quadro spento"
-          },
-          "until": {
-            "name": "Fino a"
-          }
-        }
-      },
       "tunnel": {
         "name": "Tunnel"
       },

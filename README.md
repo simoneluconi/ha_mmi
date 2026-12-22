@@ -12,9 +12,7 @@ over the MMI's own LTE connection. No OBD dongle, no cloud service, no Audi acco
 
 - **`hamib`**, a small native daemon on the head unit (QNX), reads Audi's built-in diagnostic
   tracer (DSITracer), maps the values to sensors and pushes changes to Home Assistant over HTTPS.
-  It never keeps the head unit awake: one last update at ignition off, then only small, rarer
-  reports while the MMI happens to run with the ignition off (e.g. after an unlock), and
-  silence once it is off (or right away, with `awake_reporting=0`).
+  It never keeps the head unit awake: one last update at ignition off, then silence.
 - **`ha_mmi`**, a Home Assistant custom integration (HACS compatible), receives the pushes,
   creates the entities, and can send messages and open an on-demand SSH tunnel to the car. While
   the ignition is on, commands reach the car in about 1–2 s.

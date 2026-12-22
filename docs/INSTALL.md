@@ -160,7 +160,7 @@ card (the unit keeps its own copy); keep it if you want to re-run `install` late
    ha_mmi 0.2.0: install (log: ha_mmi/log.txt)
    1/5 checking unit and card
    2/5 daemon files -> /mnt/ota/app/hamib
-      hamib 0.3.9
+      hamib 0.3.8
    3/5 DSITracer (traceConfig.properties, patched in place)
       created dsitracer_activated
       backup: traceConfig.properties.orig

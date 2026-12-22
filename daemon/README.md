@@ -18,10 +18,6 @@ the ignition is on, HA asks for that push at once over a small control WebSocket
 - own DNS client (the unit's nameserver lives in `confstr(_CS_RESOLVE)`, which a resolver that
   only reads `/etc/resolv.conf` does not see)
 - never keeps the unit awake (see [Power rules](#power-rules))
-- awake reporting: while the MMI runs with the ignition off (after an unlock, a door, the power
-  button, or the minutes after a drive), reduced pushes (on change at least 10 s apart, a
-  heartbeat every 120 s), no control socket, no tunnel; stops as the MMI goes down (see
-  [Awake reporting](#awake-reporting))
 - settings / status / messages files for the green menu and other local tools
 - on-demand SSH tunnel over the same HTTPS endpoint (WebSocket)
 - raw recorder mode for test drives
@@ -115,9 +111,6 @@ are git-ignored (`*.conf`).
 | `ignition_sensor` | empty | sensor id used as the power trigger; empty = `_ignition`, else `ignition` |
 | `ignition_unknown` | `null` | what the `ignition` field says before the trigger sensor was seen: `null`, or `infer` = `true` while the stream delivered a line in the last 60 s |
 | `ignition_grace_ms` | 3000 | an ignition-off that is the first value seen, or arrives within this time after (re)connecting to the stream, only counts if it is still off after this long (0 = off) |
-| `awake_min_gap_s` | 10 | awake reporting: minimum time between two push starts (1..300) |
-| `awake_heartbeat_s` | 120 | awake reporting: push without changes this often (2..3600) |
-| `awake_max_s` | 1800 | awake reporting: at most this long per ignition-off period, then silence until the ignition is on (10..86400) |
 | `coalesce_ms` | 1500 | push this long after the first change of a non-`@slow` sensor (bursts ride along) |
 | `min_gap_ms` | 2000 | minimum time between two push starts |
 | `interval_s` | 30 | regular interval while the ignition is on: `@slow` changes and location (1..3600) |
@@ -258,8 +251,7 @@ HMI subscribes avoids the gap altogether.
     the same with and without the control socket;
   - `startup`: first push after the daemon starts (after `first_push_delay_s`), with `schema`
     and the full sensor set; `ignition_on`: first push after the ignition comes back;
-    `ignition_off`: full sensor set, see power rules;
-  - with the ignition off and the MMI running: see [Awake reporting](#awake-reporting).
+    `ignition_off`: full sensor set, see power rules.
 - **Connection**: while the ignition is on the HTTPS connection is kept (HTTP/1.1 keep-alive),
   so a push costs one request/response instead of a TLS handshake (~1 s and several KB on LTE).
   Before reuse the connection is checked (a server-side close is detected and a new one
@@ -450,8 +442,7 @@ The hard requirement: **the daemon must never keep the head unit awake.**
   once, then **one**
   `ignition_off` push with the full sensor set is sent within `final_timeout_s` (≤ 10 s, hard
   cap). A push already running when the ignition goes off has its deadline pulled in to the
-  same window. With `awake_reporting=1` it carries `"awake": true` (reports follow), with
-  `awake_reporting=0` the body is the one of 0.3.8 (no `awake` key).
+  same window. There are no retries.
 - Only a **definite** off counts (clamp15 = 0); an unknown ignition (daemon restarted mid-drive:
   ClampSignal is only sent on change) never parks. An off that is the first value seen, or that
   arrives within `ignition_grace_ms` (3 s) of connecting to the stream, must persist for 3 s
@@ -464,81 +455,18 @@ The hard requirement: **the daemon must never keep the head unit awake.**
   LTE only comes up at ~45 s). Then the daemon parks.
 - If the ignition was never on in this boot and no push ever succeeded, a switch-off sends no
   final push at all: nothing changed since the last one.
-- After that the daemon is **parked**: no tunnel, no control socket, no kept connection (the
-  ignition-off push closes it) until the ignition is on again. With `awake_reporting=0` there
-  is no network activity at all (no pushes, heartbeats, DNS): values changed while parked are
-  sent at the next ignition on. With `awake_reporting=1` (the default) the only traffic is
-  [awake reporting](#awake-reporting) while the MMI runs. Either way it keeps reading the local
-  stream (no wakeups of its own: it sleeps in `poll`).
+- After that the daemon is **parked**: no network activity at all (no pushes, heartbeats,
+  DNS, tunnel, control socket, no kept connection: the ignition-off push closes it) until the
+  ignition is on
+  again. It keeps reading the local stream (no wakeups
+  of its own: it sleeps in `poll`) so values changed while parked are sent at the next
+  ignition on.
 - If the unit powers down in the middle of a send, nothing breaks: the next start re-sends what
   was not acknowledged (from `state.dat`).
 - `SIGTERM`/`SIGINT`: aborts any network wait immediately, saves `state.dat`, exits.
 - CPU: everything is event driven (`poll` with timeouts, at most one wakeup per second for the
   settings check); measured 0 CPU ticks over 10 s idle on the host. Memory: fixed tables, no
   growth; ~3.6 MB RSS on the host with the tunnel up.
-
-### Awake reporting
-
-The MMI also runs with the ignition off: for 1–3 minutes after a drive, after an unlock or a
-door opening (it boots or wakes), and when the driver switches it on with its power button.
-The IO controller (IOC) alone decides how long, from the ignition, the doors, the keys and the
-power button. While it runs, hamib keeps reporting at a reduced level.
-
-- **When**: parked after a definite ignition off (the final push is done or was not needed),
-  `enabled=1`, `awake_reporting=1` (settings.conf, default 1), the DSI stream connected (the HMI
-  runs), the last `mmi_power_state` seen in this run not saying that the MMI goes down (see
-  below), and for at most `awake_max_s` (30 min) per ignition-off period. A daemon that starts
-  with the ignition off (the MMI booted after an unlock) parks after the 3 s grace of the first
-  off and reports from there: its first push is the `startup` push (schema, full set,
-  `"ignition": false`), after `first_push_delay_s`.
-- **What**: pushes on change, coalesced (`coalesce_ms`), at least `awake_min_gap_s` (10 s)
-  apart; `@slow` values and the location at `interval_s` or riding along; a heartbeat every
-  `awake_heartbeat_s` (120 s). `event` is `update` (or `startup`), `"ignition": false`,
-  `"awake": true`. Each push opens its own connection and closes it (`Connection: close`, no
-  kept connection), with a deadline of `min(net_timeout_s, 10)` s; network failures back off
-  15 s → 300 s as usual, the 401 pause applies. The values are whatever the stream and the
-  module's files still deliver: the DSITracer lines the HMI still receives, the AdBlue values
-  kept from the extra file (the module pauses with the ignition off), `engine_running` off, the
-  position only if the module writes a new one (it pauses too, so in practice none).
-- **Never**: no control socket (no pokes; commands wait for the next push, at most the
-  heartbeat), no tunnel (`tunnel_open` is refused with `ignition off`), no `reboot_mmi`
-  (refused with `ignition off`), no kept connection.
-- **Stop signals** (the shutdown is never announced to hamib; it uses what it already sees):
-  - the DSI stream closes (the HMI is gone: the unit is shutting down): reporting stops at
-    once, an awake push in flight is aborted, nothing more is sent; it resumes only if the
-    stream connects again;
-  - `mmi_power_state` (the map's `updatePowerManagementState`, POWERSTATE_*) becomes `off`,
-    `critical_temperature` or `standby_power_save`: reporting stops, an awake push in flight
-    is aborted. If no push was cut short, one last push with `"awake": false` goes out (one
-    attempt, 3 s at most, only while pushes work), so Home Assistant knows at once. Another
-    power state value lets reporting run again (the IOC kept the MMI up, e.g. a door opened);
-    `null` changes nothing; a value restored from `state.dat` never counts. Every power state
-    change is logged (`MMI power state <value> (ignition <n>)`): the car test reads the
-    sequence before a shutdown from it. Which of these values the HMI receives before the
-    power goes is not known yet (**inferred**; the car test shows it); the observed values so
-    far are `on` with the ignition and `standby` after ignition off;
-  - `awake_max_s` reached: one `"awake": false` push, then silence until the ignition is on;
-  - `awake_reporting=0` while reporting: one `"awake": false` push, then silence;
-  - `enabled=0`: silence (no push);
-  - ignition on: normal mode (`ignition_on` push, control socket); the next ignition-off
-    period has its own `awake_max_s`.
-- **What it does not use**: no power API, no DSI request, nothing under `/dev/ooc` (not even
-  `pwrstate`), no `sloginfo` (its `IOC shutdown request` lines would need a process every few
-  seconds and the whole log parsed each time; the power state on the stream comes first anyway).
-- **Why it cannot keep the unit awake** (design; the proof is the car test in
-  [docs/HOW_IT_WORKS.md](../docs/HOW_IT_WORKS.md#power-rules)): pushes are plain HTTPS requests
-  of a user process, like the final push that every version sends after ignition off; hamib
-  makes no request that the IOC or the power manager sees, holds no connection between pushes,
-  and a push in flight never delays anything (QNX kills the process when the unit goes down; an
-  unacknowledged value is re-sent after the next start). `awake_max_s` bounds the traffic even
-  if the IOC kept the MMI up for an unexpected reason.
-- **Status file**: `awake_reporting=0|1` (the setting) and `awake=on|off|stopped` (`on`
-  reporting; `stopped` parked with `awake_reporting=1` but stopped by the stream, the power
-  state or `awake_max_s`; `off` otherwise: ignition on or unknown, `awake_reporting=0`,
-  disabled). `parked=1` stays as before. The log has every start and stop with its reason
-  (`awake reporting: the MMI runs with the ignition off ...`, `awake reporting stopped: ...`).
-- **Data**: one TLS handshake per push (4–7 KB) plus the push: with nothing changing, a
-  heartbeat every 2 minutes, about 150–250 KB per hour of awake MMI.
 
 ## Settings, status, messages
 
@@ -555,7 +483,6 @@ re-read within ~1 s when its mtime/size/inode changes; missing file = defaults:
 | `interval_s` | unset | 10..300, overrides the server-suggested interval |
 | `show_popups` | 1 | stored and exposed in the status file only (no effect in the daemon) |
 | `tunnel_allowed` | 1 | 0 = refuse `tunnel_open` and close an open tunnel |
-| `awake_reporting` | 1 | 1 = [awake reporting](#awake-reporting) while the MMI runs with the ignition off; 0 = silence after the ignition-off push (the behaviour of 0.3.8) |
 
 Write it atomically (temp file + rename), as `hamib enable|disable` does.
 
@@ -569,14 +496,13 @@ last_push_ok=<uptime s of the last accepted push, 0 = never>
 last_error=<text>
 pending_cmds=<command results waiting for the next push>
 ignition=0|1
-version=0.3.9
+version=0.3.8
 enabled=1  send_location=1  show_popups=1  interval_s=30  tunnel_allowed=1
 parked=0|1  dsi_connected=0|1  boot=<n>  seq=<n>  uptime=<s>
 tunnel=off|connecting|up  ignition_known=0|1  connection=kept|none
 location=off|map|none|ok|stale
 extra=off|none|ok|paused
 control=off|down|up
-awake_reporting=0|1  awake=off|on|stopped
 ```
 
 (one `key=value` per line; the second block lists extra keys). `offline` = last push failed on
@@ -589,10 +515,7 @@ usable extra file: missing, malformed or without `extra_state`; the AdBlue value
 `control`: `off` (not wanted now: ignition off or unknown, parked, `enabled=0`, `control=0`),
 `up` (connected), `down` (wanted but not connected: connecting, waiting for the next attempt
 after a drop or a dead socket, or refused by HA, e.g. 404 from an integration older than
-0.2.3); see [Control socket](#control-socket-protocol-v12). `awake_reporting`: the setting;
-`awake`: `on` (awake reporting), `stopped` (ignition off and `awake_reporting=1`, but stopped by
-a closed stream, the power state or `awake_max_s`), `off` (otherwise); see
-[Awake reporting](#awake-reporting).
+0.2.3); see [Control socket](#control-socket-protocol-v12).
 
 On the unit `/tmp` is a link to `/dev/shmem`, which does not support `rename()`. All
 "atomic" writes (status, messages, settings, state, pid file) therefore fall back to writing the
@@ -794,7 +717,7 @@ in whole seconds (DNS 2 s per try, final-push retry 5 s, settings poll 1 s, stat
 `first_push_delay_s`, `keepalive_idle_s`) are not scaled: the daemon has no test-only code,
 except the `HAMIB_REBOOT_ROOT` path prefix for `reboot_mmi`, which exists in host builds only.
 
-- `tests/unit_tests.c` (832 checks): DSI parser, field paths, map grammar and every transform
+- `tests/unit_tests.c` (806 checks): DSI parser, field paths, map grammar and every transform
   (incl. `na_le`, `@slow`, `@diag`, `hold`, `round` without libm), the nine masked captures through `conf/ha_sensors.map`
   (odometer 170295, gearbox -58 → null in `capture3_lights`, lights/selector/brake in
   `capture5_lights`, ClampSignal ignition off → on in `capture6_lightswitch`, blinker as one
@@ -832,12 +755,8 @@ except the `HAMIB_REBOOT_ROOT` path prefix for `reboot_mmi`, which exists in hos
   Control socket: the config keys (`control`, `control_path` derived from the push path or
   kept, `control_ping_s` limits), the poke parser (spacing and extra keys accepted; other
   types, other keys, non-objects, trailing bytes, truncated JSON rejected), the backoff steps
-  and their 0–25 % jitter bounds. Awake reporting: the `awake_*` keys and their limits,
-  `awake_reporting` in settings.conf (default 1, parse, `settings_write_key`, defaults when the
-  file vanishes), the exact bodies with `"awake": true` / `false` and without the key (the
-  0.3.8 `ignition_off` body), the power states that stop it (and those that do not), the
-  per-sensor `seen` counter (bumps on an unchanged value, `ver` does not).
-- `tests/e2e.py` (435 checks): a fake `ha_mmi` server (HTTPS keep-alive + WebSocket; like the
+  and their 0–25 % jitter bounds.
+- `tests/e2e.py` (357 checks): a fake `ha_mmi` server (HTTPS keep-alive + WebSocket; like the
   real integration it keeps reading while it sends), a fake DNS
   server, a fake DSITracer and an echo "sshd". TLS: expired and not-yet-valid certificates
   accepted, ECDSA and RSA, TLS 1.2 and 1.3, wrong hostname / unknown CA / built-in bundle vs
@@ -904,27 +823,6 @@ except the `HAMIB_REBOOT_ROOT` path prefix for `reboot_mmi`, which exists in hos
   ~14 s later (2 pings + 10 s), logged, `control=down`, reconnected, pokes work again; HA
   answers 404 → one attempt, `control=down`, logged once, commands by the regular push, no
   retry, state `ok`; `control=0` → never opened.
-  Every scenario above runs with `awake_reporting=0` in settings.conf, so the whole suite also
-  checks that this setting is the behaviour of 0.3.8 (silence while parked, the old bodies).
-  Awake reporting (`awake`, gap 2 s, heartbeat 4 s): a boot with the ignition off → no
-  `ignition_off` push, a `startup` push with `"ignition": false`, `"awake": true`, the schema
-  and the full set, `Connection: close`, `awake=on`, `parked=1`, `control=off`, no control
-  socket attempt; a change pushed as `update` with `"awake": true`; 3 changes within the gap →
-  1 push, every gap ≥ 2 s; a heartbeat 4 s after the last push; `tunnel_open` refused with
-  `ignition off`, no WebSocket; power state `off` → one `"awake": false` push at once,
-  `awake=stopped`, silence (also for a change); power state `standby` → reports again with the
-  change made meanwhile; the HMI gone (stream closed, port closed) → `awake=stopped`, silence,
-  no `"awake": false` push; transitions logged. A drive: `startup` without the key, control up,
-  ignition off → control closed with `ignition_off`, `ignition_off` push with `"awake": true`
-  and the full set, a change pushed with `"awake": true` and `Connection: close`, `awake=on`,
-  `control=off`, the control socket not reopened; ignition on → `ignition_on` without the key,
-  control reopened, `awake=off`, `parked=0`. The same drive with `awake_reporting=0`: no
-  `awake` key in the `ignition_off` push, silence while parked (beyond two heartbeats),
-  `awake=off`, the change delivered at ignition on. `awake_stop`: an awake push in flight (HA
-  answers after 8 s) when the power state says `off` → aborted within 2 s, `awake=stopped`,
-  nothing after it (no `"awake": false` push); `awake_max_s=10` → one `"awake": false` push
-  after about 10 s of awake reporting, silence, pushes again at ignition on, and the next
-  ignition off reports again (its own `awake_max_s`).
 - Not covered on the host: the `/dev/shmem` rename fallback (Linux `/tmp` supports rename),
   whether `/dev/shmem` updates the mtime of the location file on an in-place rewrite (the
   20 s re-read covers it if not), and `confstr(_CS_RESOLVE)` (QNX only; the parser is
@@ -964,11 +862,5 @@ except the `HAMIB_REBOOT_ROOT` path prefix for `reboot_mmi`, which exists in hos
 - A poke push after more than `keepalive_idle_s` (60 s) without pushes pays a new TLS
   handshake (no session resumption), about 0.5–1 s on LTE.
 - DNS: IPv4 (A records) only, no TCP fallback for truncated answers.
-- Awake reporting: which power states the HMI receives before the unit powers down, and how
-  early, is not known yet (to be read from the log in the car test); without one, the stream
-  closing is the stop signal, and if the unit powers down before even that, the push in flight
-  is simply lost (re-sent after the next start). Home Assistant notices the silence after its
-  3-minute window. That network traffic does not delay the shutdown is a design property that
-  only the car test can prove (procedure in [docs/HOW_IT_WORKS.md](../docs/HOW_IT_WORKS.md#power-rules)).
 - Lights are only the night-design approximation; ACC has no verified source (see Sensor map).
 - Messages from Home Assistant are stored and logged, not shown on the MMI screen.
