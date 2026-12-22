@@ -103,8 +103,9 @@ over HTTPS on the test car this way. **verified on car**
 - **A backgrounded command gets its stdin from `/dev/null`.** In particular
   `ssh unit 'cat > file' &` (or any remote `cat > file` that ends up in the background) truncates
   the target file to zero bytes instead of copying. Copy files in the foreground.
-- There is no `reboot` command for the user; reboot the MMI by holding the power/volume knob for
-  about 10 seconds.
+- There is no `reboot` command in the shell's PATH. By hand, the MMI restarts when both rocker
+  switches are pushed up and the rotary knob is pressed at the same time; from software, see
+  [power.md](power.md) (`mib2_ioc_flash reboot`).
 
 ## Wi-Fi hotspot (uap0)
 

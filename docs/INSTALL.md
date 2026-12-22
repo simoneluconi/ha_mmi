@@ -160,15 +160,16 @@ card (the unit keeps its own copy); keep it if you want to re-run `install` late
    4/4 autostart line in lsd.sh
       backup: lsd.sh.pre_hamib
       added at line 7
-   ALL OK. Now restart the MMI: hold the volume knob for about 10 seconds.
+   ALL OK. Now restart the MMI: both rocker switches up + press the rotary knob.
    ```
 
    The last line is always either **`ALL OK...`** or **`FAILED: <reason>`**. On a failure
    nothing is left half-written: every file is either changed and verified, or untouched. Fix
    the reason (it is usually the config on the card) and run the script again: every step can
    be repeated safely.
-5. **Restart the MMI: hold the volume knob for about 10 seconds** until the screen goes black
-   and the MMI reboots.
+5. **Restart the MMI: push both rocker switches (left and right of the control panel) up and
+   press the rotary knob at the same time**, holding them until the screen goes black and the
+   MMI reboots.
 
 The full log of every run is on the card in `ha_mmi/log.txt` (with copies of the files as they
 were before each change in `ha_mmi/backup/`).
@@ -242,10 +243,11 @@ bridge.
       dsitracer_activated removed
    4/4 removing /mnt/ota/app/hamib
       removed
-   ALL OK. Now restart the MMI: hold the volume knob for about 10 seconds.
+   ALL OK. Now restart the MMI: both rocker switches up + press the rotary knob.
    ```
 
-4. Restart the MMI (hold the volume knob ~10 s).
+4. Restart the MMI (both rocker switches up and the rotary knob pressed, until the screen goes
+   black).
 5. In Home Assistant, delete the *MMI Bridge* entry (and the integration, if you like).
 
 What `uninstall` does exactly:

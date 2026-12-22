@@ -57,7 +57,8 @@ Assistant reachable from the internet over **HTTPS with a Let's Encrypt certific
    `car_id`.
 3. **Car:** ignition on, card in, green menu → *M.I.B. → Advanced Settings → Run individual
    script* (older M.I.B.) or *M.I.B. → Run Custom Script* (newer M.I.B.). Wait for **ALL OK**.
-4. **Restart the MMI** (hold the volume knob ~10 s). After about a minute the sensors appear in
+4. **Restart the MMI** (push both rocker switches up and press the rotary knob, holding them until
+   the screen goes black). After about a minute the sensors appear in
    Home Assistant.
 
 Uninstall: write `uninstall` in `ha_mmi/action.txt` on the card and run the script again.

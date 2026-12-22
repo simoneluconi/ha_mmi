@@ -39,8 +39,9 @@ What the action does:
   `<file>.stock` on the unit (and a copy on the card), writes the file in place on a temporarily
   read-write `/mnt/system`, verifies it, and puts the stock copy back if anything fails.
 
-`/etc` on the unit is the same directory as `/mnt/system/etc`. Restart the MMI afterwards (hold
-the volume knob ~10 s), then plug in the adapter.
+`/etc` on the unit is the same directory as `/mnt/system/etc`. Restart the MMI afterwards (push
+both rocker switches up and press the rotary knob until the screen goes black), then plug in the
+adapter.
 
 **Supported IDs.** Only adapters that the stock driver lists as AX88772 family are accepted,
 because the copied rule's driver options (`phy_88772=0, ...`) are for that family:

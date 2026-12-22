@@ -14,6 +14,7 @@ Full instructions: docs/INSTALL.md in the ha_mmi repository. Short version:
    or
      M.I.B. -> Run Custom Script                               (newer M.I.B.)
 5. Wait for "ALL OK" (or "FAILED: ...") on the console. Log: ha_mmi/log.txt.
-6. Restart the MMI: hold the volume knob for about 10 seconds.
+6. Restart the MMI: push both rocker switches up and press the rotary knob at the
+   same time, until the screen goes black.
 
 Undo everything: put "uninstall" in ha_mmi/action.txt and run the script again.

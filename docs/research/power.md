@@ -91,8 +91,8 @@ on -f rcc /usr/apps/mib2_ioc_flash reboot
 results in [PROTOCOL.md](../PROTOCOL.md#reboot_mmi)). It runs exactly the argument list above,
 a constant in the binary, from a detached process without a shell, after the markers and the
 tool are checked and Home Assistant has the result. It reboots at most once per 10 minutes, and
-never with the ignition off. Holding the volume knob for about 10 seconds restarts the unit
-by hand.
+never with the ignition off. By hand, pushing both rocker switches up and pressing
+the rotary knob at the same time restarts the unit.
 
 ## Battery: energy management popup and chargers
 

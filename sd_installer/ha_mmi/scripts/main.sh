@@ -578,9 +578,9 @@ sync
 if [ "$FAILS" = 0 ]; then
     case $ACTION in
         install|uninstall|usb_eth_install|usb_eth_restore)
-            say "ALL OK. Now restart the MMI: hold the volume knob for about 10 seconds." ;;
+            say "ALL OK. Now restart the MMI: both rocker switches up + press the rotary knob." ;;
         enable|disable)
-            say "ALL OK. The change applies from the next MMI start (or restart it now: hold the volume knob ~10 s)." ;;
+            say "ALL OK. The change applies from the next MMI start (or restart it now: both rocker switches up + press the rotary knob)." ;;
         *)
             say "ALL OK." ;;
     esac
