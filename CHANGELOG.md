@@ -4,7 +4,9 @@ All notable changes to this repository. Versions: the repository/release version
 versions of its three parts: the daemon `hamib`, the Home Assistant integration `ha_mmi`
 (`manifest.json`) and the SD installer.
 
-## Unreleased
+## v0.4.0 (2026-12-22)
+
+Release assets: `hamib` (0.3.7, dynamic), `HamibMenu.jar` (0.8) and `sd_installer.zip` (0.2.0).
 
 "Reboot MMI" button (hamib 0.3.4, ha_mmi 0.2.2), GPS position from the HMI module (hamib
 0.3.5), AdBlue sensors from the HMI module (hamib 0.3.6), near-instant command delivery over a
@@ -44,6 +46,13 @@ the next SD installer run.
     `hmi_module/build/`, `--hmi-jar` / `-HmiJar`, or `--no-hmi` / `-NoHmi`) and check its
     content.
   - Sandbox tests for all of it, with mksh and with dash + busybox.
+  - No awk call on a missing file: the unit's awk dumps core ("Malloc Check Failed") when an
+    input file does not exist (found on a real K3346 unit). The sandbox's awk shim fails the
+    run on such a call.
+  - `install` starts hamib again when it stopped a running one, so the bridge keeps working
+    until the MMI restarts.
+  - Tested on a K3346 unit from a shell (`status`, `install` over an existing installation);
+    the run from the green menu with an SD card is not tested on a unit yet.
 - **CI**: new job running `hmi_module/check.sh`.
 - **Docs**: HMI_MODULE.md (new); INSTALL.md, HOW_IT_WORKS.md, SECURITY.md (what the module can
   and cannot do), TROUBLESHOOTING.md, README.md, THIRD_PARTY.md, DEVELOPMENT.md; SENSORS.md
