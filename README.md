@@ -34,14 +34,15 @@ A Home Assistant dashboard built only from the entities this integration creates
 in [docs/HOME_ASSISTANT.md](docs/HOME_ASSISTANT.md#example-dashboard)). Real data from the test
 car, with an evening drive between about 22:00 and 22:30.
 
-**Overview:** ignition, last push, odometer, range, fuel level, drive select, gear, lights,
-climate, service intervals (this car is overdue for its oil change), gearbox oil temperature,
-trip computer and the SSH tunnel switch.
+**Overview:** ignition, engine running, last push, odometer, range, fuel level, drive select,
+gear, lights, climate, service intervals (this car is overdue for its oil change), gearbox oil
+temperature, AdBlue level, range and refill amount, the trip computer, and the diagnostics: SSH
+tunnel switch, control link and the Reboot MMI button.
 
 ![Dashboard overview](docs/images/dashboard_overview.png)
 
 **History:** fuel level and range, gearbox oil warming up during the drive, the trip distance
-counting up, and the ignition, lights and climate timeline.
+counting up, and the ignition, engine, control link, lights and climate timeline.
 
 ![Dashboard history graphs](docs/images/dashboard_history.png)
 
