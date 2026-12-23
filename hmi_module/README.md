@@ -2,7 +2,7 @@
 
 A small Java module for the MHI2 head unit's HMI, **for firmware K3346 only**, that brings the
 bridge into the car's own screens and gives the daemon two data sources the stock HMI does not
-provide. It is version **0.9**. The SD installer installs it together with the daemon
+provide. It is version **1.0**. The SD installer installs it together with the daemon
 ([docs/INSTALL.md](../docs/INSTALL.md)); the user guide is
 [docs/HMI_MODULE.md](../docs/HMI_MODULE.md). This file explains how it works, its switches and
 files, and how to build and check it.
@@ -51,23 +51,21 @@ screen. See [What it never does](#what-it-never-does).
   the stock `CarModelBank` / `CarScreenFactory` on any `Throwable`.
 - The module's factory subclasses the stock `CarScreenFactory`:
   - screen **600003** (*Servicing & checks*): one submenu row "Home Assistant" is added after
-    the last stock row. It fires the stock state-machine event **600019**, the event of the
-    stock *Clean Diesel (AdBlue)* row of that list, which the car's coding hides on cars
-    without the AdBlue display;
-  - screen **600068** (the AdBlue page that event opens): the stock screen is built as usual,
-    then its AdBlue rows and widgets are replaced by the module's rows, its title becomes "Home
-    Assistant", and a stock focus cursor is added to its list. BACK works as on every
-    sub-page (the stock state machine);
+    the last stock row. It fires a stock state-machine event of a function the car does not
+    have, so that the state machine opens that function's page: the **host** of the module's
+    page (`host` in `hmi.conf`, see [Host page](#host-page));
+  - the host's screen, by default **600140** (the timer 2 page of the parking heater): the
+    stock screen is built as usual, then its own row and widgets are replaced by the module's
+    rows, its title becomes "Home Assistant" and its breadcrumb the one of the *Servicing &
+    checks* pages. BACK works as on every sub-page (the stock state machine);
   - partial pop-up **600298** (a stock hint of the auxiliary A/C of hybrid cars, never shown on
     other cars): its label shows the module's text, it hides after 10 s instead of 3 s, BACK,
     OK and the knob hide it, it never brings up a fallback screen;
-  - **every other screen and pop-up id**: the stock object, unchanged.
+  - **every other screen and pop-up id**: the stock object, unchanged (with the default host
+    also the AdBlue page 600068).
 
   New are only rows, models (ids 602900–602932) and texts (ids 609500–609540), none of which
   the K3346 firmware uses. No state, transition or event is added to the HMI's state machine.
-- **Limit**: on a car whose coding shows the stock AdBlue row in *Servicing & checks*, that
-  row opens the module's page too (while `row_style=submenu`). On such a car use
-  `row_style=checkbox` (see [Switches](#switches)).
 - **Threads**: on the HMI thread the module only builds its rows and pages when the HMI asks
   for a screen, and runs short jobs (set a text or a checkbox, show a pop-up) when something
   changed. All file reads and writes, the log included, happen on its own thread `HamibHmi`.
@@ -76,6 +74,54 @@ screen. See [What it never does](#what-it-never-does).
   allocation, no other call).
 - **Failure**: every hook catches every `Throwable` and leaves the stock screen, pop-up or
   bank in place, with a line in the log.
+
+## Host page
+
+A screen appears only when a state of the Car state machine (`de.audi.tghu.car.sm.CarSMM`, a
+separate bundle with generated tables) shows it, so the module's page needs a stock state and
+screen it can borrow. The host must be a page that this car can never show by itself: else that
+function's stock entry would open the module's page. `host` in `hmi.conf` chooses it:
+
+| `host` | event (fired in state 600004) | state | screen | stock page |
+|---|---|---|---|---|
+| `auto` (default), `auxheat` | 600153 `RD_CAR_AUXHEAT_PROGRAM_TIMER2` | 600166 | 600140 | timer 2 of the parking heater (`CarScreenBag2.cAROPTAUXHEATTIMER2MAIN`) |
+| `adblue` (0.4 to 0.9) | 600019 `CAR_SERVICE_MAIN_ADBLUE` | 600044 | 600068 | AdBlue (`CarScreenBag4.cARSERVICECLEANDIESEL`) |
+
+Why the parking heater (read with `javap -c` from the K3346 classes; the details are in the
+project notes):
+
+- **The function is absent**: the car (a diesel A4 B9) has no fuel-fired parking heater, only
+  an electric auxiliary heater. The car has AdBlue, so with `adblue` a coding change (the AdBlue
+  display) would make the stock AdBlue row open the module's page; with `auxheat` no coding of
+  this car makes the parking-heater timer reachable without the heater.
+- **Only one stock way in**: event 600153 is set only on one row of the Car options drawer
+  (600042, timer 2 of the parking heater). That row shows only in the parking-heater contexts and
+  only when the parking-heater menu entry is available (the visibility condition reads the same
+  model as the parking-heater row of the Car menu). Screen 600140 is shown only by state 600166;
+  state 600166 is entered only by the root transition 600334 (event 600153), not by the search.
+- **No guard**: transition 600334 has no guard; its action only sets the screen animation.
+  State 600166 has no actions; its parent 600153 (the options layer of the Car menu) pushes an
+  empty options drawer and the options screen mode on entry and restores them on exit.
+- **BACK as today**: BACK in 600153 (and the BACK key at the root) leads to 600084, which
+  returns with its deep history to state 600004, i.e. *Servicing & checks*, as the stock options
+  pages return to the page under them.
+- **A plain page**: the screen is a `ScreenWidgetEVO` with a title bar, a list (glass plate, a
+  stock focus cursor, scrollbar, one `AuxHeaterProgrammingWidgetController` row bound to model
+  600729) and a `DisclaimerController` (600731); no condition, no text replacement, no component
+  that listens to the screen. The module removes the timer row and the disclaimer with their
+  views, keeps the stock cursor, gives the title text 609500, the breadcrumb (602339) the text
+  601836 (*Serv. & contr.*) and the scrollbar and glass plate the bounds of the AdBlue list
+  (933/12/5/302 and 0/0/100/100: the stock list is laid out for the narrower timer widget). The
+  text rows get the stock text-row insets (7/6, as on the oil page).
+- **Not chosen**: the hybrid and e-tron pages (charging, statistics, range monitor, auxiliary
+  A/C) are first-level Car menus entered with guarded transitions, and their BACK goes to the Car
+  menu, not to *Servicing & checks*; the charging and A/C timers are screens of another bundle
+  (EarlyApps), which the Car factory cannot refill; the statistics reset prompt returns to the
+  hybrid statistics. There are no natural-gas pages in K3346. The other *Servicing & checks*
+  pages are functions the car has or may have.
+
+`host=adblue` keeps the 0.9 behaviour (with it, a car whose coding shows the stock AdBlue row
+would open the module's page from that row too). `row_style=checkbox` uses no host at all.
 
 ## Engine sampler
 
@@ -131,7 +177,8 @@ this order; the first that applies wins:
 | key | values | default | effect |
 |---|---|---|---|
 | `mode` | `on`, `probe`, `off` | `probe` (no file, no key, anything else) | `on`: the module works; `off`: stock behaviour; `probe`: nothing is added, the Car screens are only logged (diagnostics) |
-| `row_style` | `submenu`, `checkbox` | `submenu` | `checkbox`: no page, one "Home Assistant" checkbox row (= *Active*) in 600003, with the daemon state in its info line; screen 600068 and the AdBlue row stay stock |
+| `row_style` | `submenu`, `checkbox` | `submenu` | `checkbox`: no page, one "Home Assistant" checkbox row (= *Active*) in 600003, with the daemon state in its info line; every host screen stays stock |
+| `host` | `auto`, `auxheat`, `adblue` | `auto` (no key, anything else) = `auxheat` | the stock page that hosts the module's page ([Host page](#host-page)): `auxheat` the parking-heater timer 2 (screen 600140), `adblue` the AdBlue page (screen 600068, the host of 0.4 to 0.9) |
 | `target_screen` | screen id, `-1` | `600003` | list that gets the row (`-1`: none); the submenu works only with 600003 (another id = checkbox row) |
 | `target_drawer` | drawer id | none | a checkbox row in this options drawer (e.g. `600042`, the Car menu's *Options*); `target_drawer` without `target_screen` = no row in a list |
 | `popups` | `off` | on | no pop-ups; `messages.log` is not read while the page is closed |
@@ -139,12 +186,13 @@ this order; the first that applies wins:
 | `extra` | `off` | on | no extra subscriptions, `/tmp/hamib_extra` not touched (and no engine sampler) |
 | `engine` | `off` | on (with `extra` on) | no engine sampler: `DSICarVehicleStates` attribute 14 never subscribed, no `engine_*` keys in `/tmp/hamib_extra` |
 | `engine_period` | seconds, 2 to 60 | `4` (no key, not a whole number, out of range) | time between two engine windows |
-| `cursor` | `off` | on | no focus cursor on the page |
+| `cursor` | `off` | on | no focus cursor added to the page (with `host=auxheat` the stock page has its own cursor, which stays) |
 
 4. Any error while deciding → stock behaviour.
 
 The installer writes `mode=on` and `row_style=submenu` when there is no `hmi.conf`, and never
-changes an existing one. Changes to `hmi.conf` and to the off files apply at the next MMI start.
+changes an existing one (an `hmi.conf` of 0.9 has no `host` key: 1.0 uses `auxheat` there too).
+Changes to `hmi.conf` and to the off files apply at the next MMI start.
 
 While the MMI runs, the page's checkboxes are live switches: *Active* (`enabled`: with 0 the
 daemon pauses and the module releases its subscriptions), *Send location* (`send_location`: with
@@ -182,15 +230,19 @@ per character, ISO-8859-1). Each line starts with the HMI's clock in ms. The fir
 what the module decided:
 
 ```
-49648 start, hmi 0.9 (K3346), mode on (hmi.conf), target_screen 600003, target_drawer -1, row_style submenu, popups on, gps on, extra on, engine on, cursor on
+49648 start, hmi 1.0 (K3346), mode on (hmi.conf), target_screen 600003, target_drawer -1, row_style submenu, popups on, gps on, extra on, engine on, cursor on, host auxheat (auto): event 600153 -> state 600166 -> screen 600140
 ```
 
 (`engine on (every 10 s)` with `engine_period=10`; `engine off (hmi.conf)` with `engine=off`,
-`engine off (extra off)` with `extra=off`), or, for example,
-`start, hmi 0.9 (K3346), mode off (off file /mnt/ota/app/hamib/hmi_off)` or
+`engine off (extra off)` with `extra=off`; `host adblue (hmi.conf): event 600019 -> state 600044
+-> screen 600068` with `host=adblue`), or, for example,
+`start, hmi 1.0 (K3346), mode off (off file /mnt/ota/app/hamib/hmi_off)` or
 `mode off (firmware guard: /ifs/lsd.jxe 58125000 bytes, built for 58131096)`. No log at all
 after an MMI start means the jar is not loaded (not in `jars/`). Other lines: the row and the
-page being built (`submenu row added to screen 600003 ...`, `submenu screen 600068 built: ...`),
+page being built (`submenu row added to screen 600003 at index N (host auxheat: event 600153 ->
+state 600166 -> screen 600140) ...`, `submenu screen 600140 built (host auxheat, state 600166,
+event 600153): 1 stock rows (AuxHeaterProgrammingWidgetController) and 1 stock widgets
+(DisclaimerController) removed, ...`, `submenu breadcrumbs: 601836 (stock 602339) visible ...`),
 `submenu shown` / `submenu hidden`, checkbox presses (`toggle send_location=0`,
 `settings.conf send_location=0`), pop-ups (`popup shown id=...`, `popup skipped (...)`), the
 subscriptions (`gps subscribed: DSINavigation ATTR 28 ...`, `gps released (ignition off) ...`,
@@ -206,7 +258,7 @@ to the card with the coordinates hidden.
 From the lightest to the complete one; each applies at the next MMI start.
 
 1. **Single features**, same jar: `popups=off`, `gps=off`, `extra=off`, `engine=off`,
-   `cursor=off` or `row_style=checkbox` in `hmi.conf` (SSH).
+   `cursor=off`, `host=adblue` (the 0.9 page) or `row_style=checkbox` in `hmi.conf` (SSH).
 2. **Stock Car menu, jar stays**: the SD card's `hmi_off` action (`hmi_on` undoes it), or by SSH
    `touch /mnt/ota/app/hamib/hmi_off`, or `mode=off` in `hmi.conf`. Without a PC: a file
    `hamib_hmi_off` in the root of an SD card or USB stick that is inserted before the MMI
@@ -274,8 +326,8 @@ STOCK_JAR=/path/to/lsd.jar sh hmi_module/build.sh
 5. SHA-256 of the jar and of each class.
 
 Output: `hmi_module/build/HamibMenu.jar` (git-ignored), `HamibMenu.jar.sha256`,
-`linkage_audit.txt`. The same sources give the same bytes: module 0.9 is `cksum`
-`2386373678 149385` (as the SD installer's `status` action shows it), SHA-256 `321ce9cb...f149`
+`linkage_audit.txt`. The same sources give the same bytes: module 1.0 is `cksum`
+`2761691080 152228` (as the SD installer's `status` action shows it), SHA-256 `67942723...db50`
 (in full in `HamibMenu.jar.sha256` and in the release notes). Then
 `sh sd_installer/make_sd.sh` puts the jar on the card ([DEVELOPMENT.md](../docs/DEVELOPMENT.md#building-the-sd-card-folder)).
 
@@ -295,11 +347,12 @@ It compiles `src/` against `stubs_k3346.py` (interoperability stubs: the names, 
 modifiers of the stock members the module calls, with empty bodies written here), scans the
 bytecode for what J9 cannot run and the DSI listeners for anything but copying numbers, and runs
 the tests in `tests/`: the file logic (`settings.conf`, status texts, messages, switches,
-firmware guard), the real Activator in 25 switch scenarios (each in a fresh JVM, with
+firmware guard, `host`), the real Activator in 30 switch scenarios (each in a fresh JVM, with
 `/ifs/lsd.jxe`, the off files and `hmi.conf` created in the container, also with the module's
-classes deleted from the class path), and the row, the page, the focus cursor, the pop-ups, the
-subscriptions and the engine sampler's windows against stand-ins of the stock widgets and DSI
-services.
+classes deleted from the class path), and the row, the page on both hosts (stand-ins of the stock
+screens 600140 and 600068), the focus cursor, the pop-ups, the subscriptions and the engine
+sampler's windows against stand-ins of the stock widgets and DSI services. The BACK path belongs
+to the state machine of another bundle and is not modelled there.
 
 ## Layout
 

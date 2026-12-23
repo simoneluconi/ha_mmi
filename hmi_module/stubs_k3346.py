@@ -416,6 +416,10 @@ public abstract class AbstractWidget implements de.audi.atip.hmi.view.HMIView {
     public boolean testOnScreen = true;
     public void setColorIndices(int[] c) { testColorIndices = c; }
     public boolean isOnScreen() { return testOnScreen; }
+    // 1.0: setBounds is declared here (and overridden in AbstractWidgetController) in K3346;
+    // testBounds: test hook, not in the real class
+    public int[] testBounds;
+    public void setBounds(int x, int y, int w, int h) { testBounds = new int[] {x, y, w, h}; }
 }""",
     "de/esolutions/hmi/widgets/audi/base/widgets/IRenderer.java": """
 package de.esolutions.hmi.widgets.audi.base.widgets;
@@ -560,25 +564,27 @@ public class LabelModel extends HMIModel {
     }
     public boolean connected() { return testRefs > 0; }
 }""",
-    # 0.7: like the real add(w, role) (javap -c): role 1 is stored as the focus cursor, then add(w);
-    # getChildOfRole(1) returns it. testFocused / testCursorHidden: test hooks for the focus state
+    # 0.7: like the real add(w, role) (javap -c): the widget is stored for its role (1 focus
+    # cursor, 3 scrollbar, 4 background = glass plate, ...), then add(w); getChildOfRole(role)
+    # returns it (1.0: roles 3 and 4 too). testFocused / testCursorHidden: test hooks
     "de/esolutions/hmi/widgets/audi/evo/widgets/menu/MenuController.java": """
 package de.esolutions.hmi.widgets.audi.evo.widgets.menu;
 public class MenuController extends de.esolutions.hmi.widgets.audi.base.widgets.AbstractWidgetController {
-    private de.esolutions.hmi.widgets.audi.base.AbstractWidget focusCursor;
+    private final de.esolutions.hmi.widgets.audi.base.AbstractWidget[] roles =
+        new de.esolutions.hmi.widgets.audi.base.AbstractWidget[15];
     public MenuItemIndex testFocused;
     public boolean testCursorHidden;
     public int testRoleAdds;
     public void addWithPosition(de.esolutions.hmi.widgets.audi.base.AbstractWidget w, int pos) { }
     public void add(de.esolutions.hmi.widgets.audi.base.AbstractWidget w, int role) {
         testRoleAdds++;
-        if (role == 1) {
-            focusCursor = w;
+        if (role >= 1 && role < roles.length) {
+            roles[role] = w;
         }
         add(w);
     }
     public de.esolutions.hmi.widgets.audi.base.AbstractWidget getChildOfRole(int role) {
-        return role == 1 ? focusCursor : null;
+        return role >= 1 && role < roles.length ? roles[role] : null;
     }
     public boolean hasFocusedItem() { return testFocused != null; }
     public MenuItemIndex getFocusedIndex() { return testFocused; }
@@ -601,11 +607,9 @@ public interface CursorRenderer extends de.esolutions.hmi.widgets.audi.base.widg
 package de.esolutions.hmi.widgets.audi.evo.widgets;
 public class CursorController extends de.esolutions.hmi.widgets.audi.base.widgets.AbstractWidgetController {
     public CursorRenderer testRenderer;
-    public int[] testBounds;
     public CursorController() { }
     public void setRenderer(CursorRenderer r) { testRenderer = r; }
     public de.esolutions.hmi.widgets.audi.base.widgets.IRenderer getRenderer() { return testRenderer; }
-    public void setBounds(int x, int y, int w, int h) { testBounds = new int[] {x, y, w, h}; }
 }""",
     "de/esolutions/hmi/widgets/audi/evo/widgets/FocusCursorController.java": """
 package de.esolutions.hmi.widgets.audi.evo.widgets;

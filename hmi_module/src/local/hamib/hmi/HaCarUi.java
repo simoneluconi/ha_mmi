@@ -20,12 +20,19 @@
  *   (events 1741/1742, HK_RETURN and the screen's virtual back button) goes back to the state
  *   that opened it, by the machine's history. A screen id is shown only if a state shows it,
  *   and states cannot be added without changing the generated tables of the CarSM bundle.
- *   So the page REUSES the stock transition of the AdBlue row of 600003: event 600019
- *   (CAR_SERVICE_MAIN_ADBLUE) -> state 600044 -> screen 600068 (CarScreenBag4.
- *   cARSERVICECLEANDIESEL), whose stock row is hidden by the coding on this car. Our row fires
- *   600019; for screen 600068 the factory takes the stock-built screen (ScreenWidgetEVO, title
- *   bar, list with glass plate and scrollbar, back button) and replaces the AdBlue content with
- *   our rows. Every other screen id goes to the stock factory unchanged.
+ *   So the page REUSES a stock event / state / screen of a function the car does not have (the
+ *   "host", hmi.conf "host=", see HOST_EVENTS): our row fires the host's event, and for the
+ *   host's screen the factory takes the stock-built screen (ScreenWidgetEVO, title bar, list with
+ *   glass plate and scrollbar) and replaces its content with our rows. Every other screen id goes
+ *   to the stock factory unchanged.
+ *     auxheat (1.0, the default) the parking-heater timer 2 page: event 600153
+ *             (RD_CAR_AUXHEAT_PROGRAM_TIMER2) -> state 600166 -> screen 600140 (CarScreenBag2.
+ *             cAROPTAUXHEATTIMER2MAIN). The car has no parking heater: its only stock entry, a
+ *             row of the Car options drawer, shows only on the parking-heater page and only with
+ *             the parking-heater menu entry available.
+ *     adblue  (0.4 .. 0.9) the AdBlue page: event 600019 (CAR_SERVICE_MAIN_ADBLUE) -> state
+ *             600044 -> screen 600068 (CarScreenBag4.cARSERVICECLEANDIESEL), whose stock row is
+ *             hidden by the coding on this car (the car has AdBlue, the coding could show it).
  *
  * The focus cursor (0.7; javap -c of CarScreenBag4 cARSERVICEMAIN / cARSERVICEINFOMAIN /
  * cARSERVICECLEANDIESEL / cARSERVICEOIL, MenuController.add(w, role) / getChildOfRole,
@@ -168,8 +175,8 @@ import de.esolutions.hmi.widgets.audi.evo.widgets.menu.MenuItemController;
 import de.esolutions.hmi.widgets.audi.evo.widgets.menu.MenuItemIndex;
 
 public final class HaCarUi implements Runnable {
-    static final String VERSION = "hmi 0.9 (K3346)";
-    static final String MENU_VERSION = "0.9";
+    static final String VERSION = "hmi 1.0 (K3346)";
+    static final String MENU_VERSION = "1.0";
     static final int MODE_OFF = HamibFiles.MODE_OFF, MODE_PROBE = HamibFiles.MODE_PROBE, MODE_ON = HamibFiles.MODE_ON;
 
     /* Models (Car module 6, index = id % 100000; the stock Car models end at 602332). */
@@ -205,32 +212,80 @@ public final class HaCarUi implements Runnable {
     static final int WIDGET_ID = 1;
 
     /*
-     * The stock transition the submenu reuses (CarSMM tables): in state 600004 (screen
-     * 600003) event 600019 -> transition 600107 (no guard) -> state 600044, screen 600068; BACK
-     * (1741/1742) in 600044 -> state 600049 with history -> 600004 / screen 600003.
+     * 1.0: the stock host of the page (hmi.conf "host", HamibFiles.host; CarSMM tables, javap -c
+     * of CarSMMInit*, CarSMM.checkGuard*, CarSMMActions, CarScreenFactory, CarScreenBag1/2/4).
+     * Our entry row in state 600004 (screen 600003) fires HOST_EVENTS[host]; the state machine
+     * finds the transition in 600004 or one of its superstates (600049, 600050, 600051, 600084,
+     * root 600000) and shows the screen of the target state.
+     *   auxheat event 600153 RD_CAR_AUXHEAT_PROGRAM_TIMER2: root transition 600334 (no guard; its
+     *           action is only addScreenAnimation(8)) -> state 600166 in the options layer
+     *           600153 (enter: pushDrawerIDs(0, 0), setScreenMode(2); exit: pop, mode 1) ->
+     *           screen 600140. BACK: 1741 in 600153 -> transition 600284 (no guard, animation
+     *           128) -> 600084, whose init transition 600111 enters it with its DEEP history;
+     *           1742 -> root 600110 -> 600084 with history. Both end in 600004 / screen 600003,
+     *           as the stock options pages return to the page under them.
+     *   adblue  event 600019 -> transition 600107 (no guard) -> state 600044, screen 600068; BACK
+     *           (1741/1742) in 600044 -> state 600049 with history -> 600004 / screen 600003.
      */
     static final int SUBMENU_PARENT = 600003;
-    static final int HOST_EVENT = 600019;
-    static final int HOST_SCREEN = 600068;
+    static final int HOST_AUXHEAT = HamibFiles.HOST_AUXHEAT, HOST_ADBLUE = HamibFiles.HOST_ADBLUE;
+    static final int[] HOST_EVENTS = new int[] {600153, 600019};
+    static final int[] HOST_STATES = new int[] {600166, 600044};
+    static final int[] HOST_SCREENS = new int[] {600140, 600068};
+    /* the host of this run (loadConfig); the offline tests set it directly */
+    static volatile int host = HOST_AUXHEAT;
     /* widgetID of the entry row: not used by any row of 600003 (18, 14, 33, 20, 11, 26, 40). */
     static final int ENTRY_WIDGET_ID = 61;
     /* setBitmaps of every stock menu row (CarScreenBag4: {39, 39, 39, 39}). */
     static final int[] ROW_BITMAPS = new int[] {39, 39, 39, 39};
-    /* Widgets of the stock 600068 main area that are not list rows, by model id: AdBlue level
-     * bar (600684, with its stub 600685), its three labels (601222..601224), the disclaimer
-     * (601045 = AdBlue MER visibility). Removed, and their screen views dropped. */
-    static final int[] HOST_REMOVE_MODELS = new int[] {600684, 601222, 601223, 601224, 601045};
-    static final int[] HOST_DROP_VIEWS = new int[] {600684, 600685, 601222, 601223, 601224, 601045};
     /*
-     * The breadcrumbs of 600068 (CarScreenBag4: TitleBarWidget.addBreadcrumb of the labels with
-     * texts 601836 and 604318) are set visible by the stock condition 601056
-     * (CarScreenFactory.executeConditioncARSERVICECLEANDIESELScreen: slot 0 = 601836 visible iff
-     * component condition 601820, slot 1 = 604318 visible iff ChoiceModel 601056 == 600044, i.e.
-     * the page was reached by a search jump). 0.4 dropped every condition, so both stayed visible
-     * ("Serv. & contr.Ricerca"). 0.5 keeps condition 601056 with these two labels, found by text id.
+     * Widgets of the host screen's main area that are not list rows, by model id; removed, and
+     * the views of HOST_DROP_VIEWS dropped. The list rows (MenuItemController, also the
+     * parking-heater AuxHeaterProgrammingWidgetController) and an IconController of the list go
+     * as well.
+     *   auxheat the disclaimer (DisclaimerController 600731); views 600729 (the timer widget
+     *           AuxHeaterProgrammingWidgetController, a list row) and 600731
+     *   adblue  AdBlue level bar (600684, with its stub 600685), its three labels (601222..601224),
+     *           the disclaimer (601045 = AdBlue MER visibility)
      */
+    static final int[][] HOST_REMOVE_MODELS = new int[][] {{600731}, {600684, 601222, 601223, 601224, 601045}};
+    static final int[][] HOST_DROP_VIEWS = new int[][] {{600729, 600731}, {600684, 600685, 601222, 601223, 601224, 601045}};
+    /*
+     * The breadcrumbs of the host screens (TitleBarWidget.addBreadcrumb, labels found by text id):
+     *   auxheat one label, text 602339 (the parking-heater menu); no condition on the screen.
+     *           1.0 gives it text 601836 ("Serv. & contr.", the breadcrumb of the 600003 pages).
+     *   adblue  601836 and 604318 are set visible by the stock condition 601056
+     *           (CarScreenFactory.executeConditioncARSERVICECLEANDIESELScreen: slot 0 = 601836
+     *           visible iff component condition 601820, slot 1 = 604318 visible iff ChoiceModel
+     *           601056 == 600044, i.e. the page was reached by a search jump). 0.4 dropped every
+     *           condition, so both stayed visible ("Serv. & contr.Ricerca"). 0.5 keeps condition
+     *           601056 with these two labels.
+     */
+    static final int[][] HOST_CRUMBS = new int[][] {{602339}, {601836, 604318}};
     static final int CRUMB_CONDITION = 601056;
-    static final int[] CRUMB_TEXTS = new int[] {601836, 604318};
+    static final int CRUMB_SERVICE = 601836;
+    /*
+     * auxheat: the list of 600140 is laid out for the timer widget (glass plate 0/0/900/100,
+     * scrollbar 605/12/5/302, MenuLayout scrollbar mode 0 = the bounds are used as they are).
+     * 1.0 gives them the bounds of the 600068 list (CarScreenBag4: glass plate 0/0/100/100,
+     * scrollbar 933/12/5/302), so that our full-width rows look as on 0.9. MenuController roles
+     * (getChildOfRole): 3 = scrollbar, 4 = background (glass plate).
+     */
+    static final int ROLE_SCROLLBAR = 3, ROLE_GLASS = 4;
+    static final int[] LIST_SCROLLBAR_BOUNDS = new int[] {933, 12, 5, 302};
+    static final int[] LIST_GLASS_BOUNDS = new int[] {0, 0, 100, 100};
+
+    static int hostEvent() {
+        return HOST_EVENTS[host];
+    }
+
+    static int hostScreen() {
+        return HOST_SCREENS[host];
+    }
+
+    static String hostName() {
+        return HamibFiles.HOST_NAMES[host];
+    }
 
     /*
      * 0.7 focus cursor, as CarScreenBag4 builds it for the lists of 600003 and 600053 (javap -c):
@@ -314,6 +369,7 @@ public final class HaCarUi implements Runnable {
     /* The last page built (HMI thread only): its screen and breadcrumb labels, for the checks. */
     private static AbstractScreenWidget pageScreen;
     private static LabelController[] pageCrumbs;
+    private static int[] pageCrumbIds;                        // their stock text ids (HOST_CRUMBS)
     /* 0.7: the last page's list and whether its cursor is ours (HMI thread only), for the focus log */
     private static MenuController pageMenu;
     private static String pageCursor = "none";
@@ -433,6 +489,7 @@ public final class HaCarUi implements Runnable {
             targetDrawer = t[1];
             boolean wantSub = HamibFiles.rowStyle(conf) == HamibFiles.ROW_SUBMENU;
             submenu = wantSub && targetScreen == SUBMENU_PARENT;
+            host = HamibFiles.host(conf);
             popupsOn = m == MODE_ON && HamibFiles.featureOn(conf, "popups");
             gpsOn = m == MODE_ON && HamibFiles.featureOn(conf, "gps");
             extraOn = m == MODE_ON && HamibFiles.featureOn(conf, "extra");
@@ -460,6 +517,9 @@ public final class HaCarUi implements Runnable {
                 }
                 if (submenu) {
                     sb.append(", cursor ").append(cursorOn ? "on" : "off (hmi.conf)");
+                    sb.append(", host ").append(hostName()).append(" (").append(HamibFiles.hostWhy(conf))
+                            .append("): event ").append(hostEvent()).append(" -> state ").append(HOST_STATES[host])
+                            .append(" -> screen ").append(hostScreen());
                 }
             }
             HaLog.w(sb.toString());
@@ -596,7 +656,7 @@ public final class HaCarUi implements Runnable {
                         } else {
                             addRowToScreen(this, s, terminal);
                         }
-                    } else if (submenu && id == HOST_SCREEN) {
+                    } else if (submenu && id == hostScreen()) {
                         int built = buildPage(s, terminal);
                         if (built < 0) {
                             return super.createScreen(id, terminal);   // a change failed: fresh stock screen
@@ -1052,13 +1112,13 @@ public final class HaCarUi implements Runnable {
     /**
      * The entry row of the submenu in 600003: like the stock submenu rows of that list
      * (CarScreenBag4.cARSERVICEMAIN), without a model (so MenuItemBuilder gives it the
-     * StateMachineKeyHandler) and with the AdBlue row's event.
+     * StateMachineKeyHandler) and with the event of the host (1.0: hmi.conf host=).
      */
     static HaRow newEntryRow(MenuItemController ref, int terminal) {
         HaRow item = new HaRow(ROLE_ENTRY, "entry");
         setRenderer(item, ref, terminal);
         item.setBitmaps(ROW_BITMAPS);
-        item.setEvent(HOST_EVENT);
+        item.setEvent(hostEvent());
         item.setLabelId(TEXT_HA_LABEL);
         item.setGlassplateInsetsBottom(6);
         item.setGlassplateInsetsTop(7);
@@ -1166,7 +1226,8 @@ public final class HaCarUi implements Runnable {
     private static void logAdded(Factory f, String what, int id, int pos, MenuItemController ref, MenuController menu) {
         StringBuffer sb = new StringBuffer(256).append(what).append(id).append(" at index ").append(pos);
         if (submenu) {
-            sb.append(" (event ").append(HOST_EVENT).append(" -> screen ").append(HOST_SCREEN).append(')');
+            sb.append(" (host ").append(hostName()).append(": event ").append(hostEvent()).append(" -> state ")
+                    .append(HOST_STATES[host]).append(" -> screen ").append(hostScreen()).append(')');
         }
         if (ref != null) {
             sb.append(", fonts of [").append(ref.getType()).append(' ').append(ref.getLabelId()).append('/')
@@ -1183,22 +1244,28 @@ public final class HaCarUi implements Runnable {
     // ------------------------------------------------------------------ the page (submenu)
 
     /**
-     * Screen 600068 for row_style=submenu (HMI thread, from createScreen): the stock-built
-     * screen s with its AdBlue content replaced by our rows. Checks first, changes after.
-     * Returns 1 = built; 0 = a check failed and s is untouched (the stock AdBlue page is shown);
-     * -1 = a change threw (the caller returns a fresh stock screen). Our rows, in this order:
-     * Attivo, 6 status rows, 3 option checkboxes, 3 message rows, the position row (0.6).
+     * The host screen for row_style=submenu (HMI thread, from createScreen; 600140 for host
+     * auxheat, 600068 for adblue): the stock-built screen s with its content replaced by our
+     * rows. Checks first, changes after. Returns 1 = built; 0 = a check failed and s is untouched
+     * (the stock page is shown); -1 = a change threw (the caller returns a fresh stock screen).
+     * Our rows, in this order: Attivo, 6 status rows, 3 option checkboxes, 3 message rows, the
+     * position row (0.6).
      */
     static int buildPage(Screen s, int terminal) {
+        final int h = host;
+        final int hostId = HOST_SCREENS[h];
+        final String hostLabel = HamibFiles.HOST_NAMES[h];
         if (!(s instanceof AbstractScreenWidget)) {
-            HaLog.w("submenu screen 600068 not built (no screen widget): stock screen kept");
+            HaLog.w(new StringBuffer(96).append("submenu screen ").append(hostId).append(" not built (host ")
+                    .append(hostLabel).append(", no screen widget): stock screen kept").toString());
             return 0;
         }
         AbstractScreenWidget screen = (AbstractScreenWidget) s;
         MenuController menu = findMenu(screen);
         Object mainArea = screen.getMainArea();
-        if (screen.getID() != HOST_SCREEN || menu == null || !(mainArea instanceof AbstractWidgetController)) {
-            HaLog.w(new StringBuffer(96).append("submenu screen 600068 not built (screen id ").append(screen.getID())
+        if (screen.getID() != hostId || menu == null || !(mainArea instanceof AbstractWidgetController)) {
+            HaLog.w(new StringBuffer(112).append("submenu screen ").append(hostId).append(" not built (host ")
+                    .append(hostLabel).append(", screen id ").append(screen.getID())
                     .append(menu == null ? ", no menu list" : "").append("): stock screen kept").toString());
             return 0;
         }
@@ -1229,7 +1296,7 @@ public final class HaCarUi implements Runnable {
         List kids = main.getChildren();
         for (int i = 0; kids != null && i < kids.size(); i++) {
             Object c = kids.get(i);
-            if (c instanceof AbstractWidget && contains(HOST_REMOVE_MODELS, ((AbstractWidget) c).getModelID())) {
+            if (c instanceof AbstractWidget && contains(HOST_REMOVE_MODELS[h], ((AbstractWidget) c).getModelID())) {
                 removeWidgets.addElement(c);
             } else if (c != null) {
                 kept.append(' ').append(shortName(c));
@@ -1237,8 +1304,15 @@ public final class HaCarUi implements Runnable {
         }
         TitleBarWidget bar = findTitleBar(screen);
         LabelController title = titleLabel(bar);
-        LabelController[] crumbs = crumbLabels(bar);
-        boolean keepCrumbs = crumbs[0] != null || crumbs[1] != null;
+        int[] crumbTexts = HOST_CRUMBS[h];
+        LabelController[] crumbs = crumbLabels(bar, crumbTexts);
+        // adblue: condition 601056 decides which breadcrumb shows; auxheat: no condition, its
+        // one breadcrumb gets the text of the 600003 pages
+        boolean keepCrumbs = h == HOST_ADBLUE && (crumbs[0] != null || crumbs[1] != null);
+        int[] stockConds = screen.getConditionIDs();
+        // auxheat: the list's scrollbar and glass plate get the geometry of the 600068 list
+        AbstractWidget scrollbar = h == HOST_AUXHEAT ? menu.getChildOfRole(ROLE_SCROLLBAR) : null;
+        AbstractWidget glass = h == HOST_AUXHEAT ? menu.getChildOfRole(ROLE_GLASS) : null;
         MenuItemController ref = refRow(menu, 32);
         HaRow[] rows = new HaRow[PAGE_ROWS];
         int o = 0;
@@ -1256,7 +1330,8 @@ public final class HaCarUi implements Runnable {
         }
         rows[o++] = newPageText(ref, terminal, MODEL_POS, TEXT_POS, "location", POS_IDX);    // 0.6, last row
         // 0.7: the stock 600068 list has no focus cursor (role 1): without it MenuLayout draws no
-        // frame on the focused row. A new one as in 600003 / 600053, unless the list has one.
+        // frame on the focused row. A new one as in 600003 / 600053, unless the list has one
+        // (1.0: the 600140 list has its own, built as ours: it stays).
         AbstractWidget stockCursor = menu.getChildOfRole(CURSOR_ROLE);
         FocusCursorController cursor = cursorOn && stockCursor == null ? newFocusCursor() : null;
         // --- changes
@@ -1279,16 +1354,17 @@ public final class HaCarUi implements Runnable {
             for (int i = 0; i < rows.length; i++) {
                 menu.add(rows[i]);
             }
-            // condition 600686 (AdBlue rows / bar / labels, by index and cast) and the text
-            // replacements index the removed widgets: dropped. Condition 601056 touches only the
-            // two breadcrumb labels (null-checked slots): kept, so the stock decides which one shows.
+            // adblue: condition 600686 (AdBlue rows / bar / labels, by index and cast) and the
+            // text replacements index the removed widgets: dropped. Condition 601056 touches only
+            // the two breadcrumb labels (null-checked slots): kept, so the stock decides which one
+            // shows. auxheat: the stock screen has no condition and no replacement.
             if (keepCrumbs) {
                 screen.setConditionWidgets(new int[] {CRUMB_CONDITION}, new AbstractWidget[][] {{crumbs[0], crumbs[1]}});
             } else {
                 screen.setConditionWidgets(new int[0], new AbstractWidget[0][]);
             }
             screen.setReplacementWidgets(new int[0], new HMIView[0][]);
-            dropViews(screen, HOST_DROP_VIEWS);
+            dropViews(screen, HOST_DROP_VIEWS[h]);
             // the checkbox rows are the views of their ChoiceModels (LuKa, as in 0.3/0.4); every
             // text model id gets an EMPTY view list BEFORE the rows are configured, so that
             // setupScreenViews appends the row's label to it (the label, not the row: a
@@ -1305,8 +1381,21 @@ public final class HaCarUi implements Runnable {
             if (title != null) {
                 title.setTextIds(new int[] {TEXT_HA_LABEL});
             }
+            if (h == HOST_AUXHEAT) {
+                if (crumbs[0] != null) {
+                    crumbs[0].setTextIds(new int[] {CRUMB_SERVICE});
+                }
+                if (scrollbar != null) {
+                    scrollbar.setBounds(LIST_SCROLLBAR_BOUNDS[0], LIST_SCROLLBAR_BOUNDS[1], LIST_SCROLLBAR_BOUNDS[2],
+                            LIST_SCROLLBAR_BOUNDS[3]);
+                }
+                if (glass != null) {
+                    glass.setBounds(LIST_GLASS_BOUNDS[0], LIST_GLASS_BOUNDS[1], LIST_GLASS_BOUNDS[2], LIST_GLASS_BOUNDS[3]);
+                }
+            }
         } catch (Throwable t) {
-            HaLog.w("submenu screen 600068 failed (fresh stock screen returned): ", t);
+            HaLog.w(new StringBuffer(96).append("submenu screen ").append(hostId).append(" failed (host ").append(hostLabel)
+                    .append(", fresh stock screen returned): ").toString(), t);
             return -1;
         }
         for (int i = 0; i < rows.length; i++) {
@@ -1317,19 +1406,35 @@ public final class HaCarUi implements Runnable {
         }
         pageScreen = screen;
         pageCrumbs = crumbs;
+        pageCrumbIds = crumbTexts;
         pageMenu = menu;
         pageCursor = cursor != null ? "ours" : stockCursor != null ? "stock" : "none";
         int hidden = applyRowVisibility(subTexts, false);
-        StringBuffer sb = new StringBuffer(320).append("submenu screen 600068 built: ").append(stockRows.size())
-                .append(" stock rows and ").append(removeWidgets.size()).append(" stock widgets removed, ")
+        StringBuffer sb = new StringBuffer(400).append("submenu screen ").append(hostId).append(" built (host ")
+                .append(hostLabel).append(", state ").append(HOST_STATES[h]).append(", event ").append(HOST_EVENTS[h])
+                .append("): ").append(stockRows.size()).append(" stock rows (").append(kinds(stockRows)).append(") and ")
+                .append(removeWidgets.size()).append(" stock widgets (").append(kinds(removeWidgets)).append(") removed, ")
                 .append(rows.length).append(" rows added, title ").append(title != null ? "set" : "NOT FOUND")
                 .append(", decorations").append(deco.length() == 0 ? " none" : deco.toString())
                 .append(", removed").append(gone.length() == 0 ? " none" : gone.toString())
-                .append(", main area").append(kept.length() == 0 ? " none" : kept.toString())
-                .append(", breadcrumb condition ").append(CRUMB_CONDITION)
-                .append(keepCrumbs ? " kept (" : " NOT kept (").append(crumbs[0] != null ? "601836" : "601836 missing")
-                .append(", ").append(crumbs[1] != null ? "604318" : "604318 missing").append(')')
-                .append(", views ").append(screen.getViewIDs() == null ? 0 : screen.getViewIDs().length)
+                .append(", main area").append(kept.length() == 0 ? " none" : kept.toString());
+        if (h == HOST_ADBLUE) {
+            sb.append(", breadcrumb condition ").append(CRUMB_CONDITION)
+                    .append(keepCrumbs ? " kept (" : " NOT kept (").append(crumbs[0] != null ? "601836" : "601836 missing")
+                    .append(", ").append(crumbs[1] != null ? "604318" : "604318 missing").append(')');
+        } else {
+            sb.append(", breadcrumb ").append(crumbTexts[0]).append(crumbs[0] != null ? " -> " : " missing, not ")
+                    .append(CRUMB_SERVICE).append(", stock conditions ");
+            if (stockConds == null || stockConds.length == 0) {
+                sb.append("none");
+            } else {
+                sb.append(stockConds.length).append(" dropped");
+            }
+            sb.append(", list geometry as 600068: scrollbar ")
+                    .append(scrollbar != null ? boundsText(LIST_SCROLLBAR_BOUNDS) : "missing").append(", glass plate ")
+                    .append(glass != null ? boundsText(LIST_GLASS_BOUNDS) : "missing");
+        }
+        sb.append(", views ").append(screen.getViewIDs() == null ? 0 : screen.getViewIDs().length)
                 .append(", empty message rows hidden ").append(hidden).append(", focus cursor ");
         if (cursor != null) {
             sb.append("added (FocusCursorController, role ").append(CURSOR_ROLE).append(')');
@@ -1379,6 +1484,25 @@ public final class HaCarUi implements Runnable {
         return n.substring(n.lastIndexOf('.') + 1);
     }
 
+    /** The distinct short class names of the widgets in v, "/"-separated, in order; "-" if none. */
+    static String kinds(Vector v) {
+        StringBuffer sb = new StringBuffer(64);
+        Vector seen = new Vector();
+        for (int i = 0; i < v.size(); i++) {
+            String n = shortName(v.elementAt(i));
+            if (!seen.contains(n)) {
+                seen.addElement(n);
+                sb.append(sb.length() == 0 ? "" : "/").append(n);
+            }
+        }
+        return sb.length() == 0 ? "-" : sb.toString();
+    }
+
+    static String boundsText(int[] b) {
+        return new StringBuffer(24).append(b[0]).append('/').append(b[1]).append('/').append(b[2]).append('/')
+                .append(b[3]).toString();
+    }
+
     /** The TitleBarWidget in a screen's title area, or null. */
     static TitleBarWidget findTitleBar(AbstractScreenWidget screen) {
         Object area = screen.getTitleArea();
@@ -1405,9 +1529,12 @@ public final class HaCarUi implements Runnable {
         return titleLabel(findTitleBar(screen));
     }
 
-    /** The breadcrumb labels with texts CRUMB_TEXTS[0], [1] (the slots of condition 601056); null if absent. */
-    static LabelController[] crumbLabels(TitleBarWidget bar) {
-        LabelController[] out = new LabelController[CRUMB_TEXTS.length];
+    /**
+     * The breadcrumb labels with the text ids texts[0], [1], ... (HOST_CRUMBS of the host; for
+     * adblue the slots of condition 601056); null where absent.
+     */
+    static LabelController[] crumbLabels(TitleBarWidget bar, int[] texts) {
+        LabelController[] out = new LabelController[texts.length];
         List b = bar == null ? null : bar.getBreadcrumbWidgets();
         for (int i = 0; b != null && i < b.size(); i++) {
             if (!(b.get(i) instanceof LabelController)) {
@@ -1415,8 +1542,8 @@ public final class HaCarUi implements Runnable {
             }
             LabelController l = (LabelController) b.get(i);
             int[] ids = l.getTextIds();
-            for (int k = 0; ids != null && ids.length > 0 && k < CRUMB_TEXTS.length; k++) {
-                if (ids[0] == CRUMB_TEXTS[k] && out[k] == null) {
+            for (int k = 0; ids != null && ids.length > 0 && k < texts.length; k++) {
+                if (ids[0] == texts[k] && out[k] == null) {
                     out[k] = l;
                 }
             }
@@ -2262,9 +2389,14 @@ public final class HaCarUi implements Runnable {
         }
         if (first) {
             LabelController[] c = pageCrumbs;
+            int[] stock = pageCrumbIds;
             StringBuffer sb = new StringBuffer(160).append("submenu breadcrumbs:");
-            for (int k = 0; c != null && k < c.length; k++) {
-                sb.append(k == 0 ? " " : " | ").append(CRUMB_TEXTS[k]);
+            for (int k = 0; c != null && stock != null && k < c.length && k < stock.length; k++) {
+                int[] now = c[k] == null ? null : c[k].getTextIds();
+                sb.append(k == 0 ? " " : " | ").append(now != null && now.length > 0 ? now[0] : stock[k]);
+                if (now != null && now.length > 0 && now[0] != stock[k]) {
+                    sb.append(" (stock ").append(stock[k]).append(')');
+                }
                 if (c[k] == null) {
                     sb.append(" missing");
                 } else {

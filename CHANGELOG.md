@@ -6,6 +6,23 @@ versions of its three parts: the daemon `hamib`, the Home Assistant integration 
 
 ## Unreleased
 
+- **HMI module 1.0: the page moves to a stock page this car can never show.** Up to 0.9 the
+  Home Assistant page borrowed the AdBlue page (screen 600068): the car has AdBlue, and a coding
+  change (the AdBlue display) would have made the stock AdBlue row open the Home Assistant page.
+  1.0 borrows the timer 2 page of the parking heater instead (event 600153 -> state 600166 ->
+  screen 600140, `CarScreenBag2.cAROPTAUXHEATTIMER2MAIN`): the car has no fuel-fired parking
+  heater, the only stock way in is a row of the Car options drawer shown only on the
+  parking-heater page, the transition has no guard, and BACK returns to *Servicing & checks*
+  through the stock deep history. The module removes the timer widget and the disclaimer, keeps
+  the page's own focus cursor, sets the title, gives the breadcrumb the *Serv. & contr.* text
+  and the list the scrollbar and glass plate bounds of the AdBlue list. New `hmi.conf` key
+  `host=auto|auxheat|adblue` (default `auto` = `auxheat`, also for an existing `hmi.conf`);
+  `host=adblue` is the 0.9 page; `row_style=checkbox` is unchanged and uses no host. The start
+  line and the `submenu row added ...` / `submenu screen ... built (host ...)` lines name the
+  host, its event, state and screen. Hybrid, e-tron and timer pages were checked and rejected
+  (wrong BACK, guarded, or screens of another bundle): see
+  [hmi_module/README.md](hmi_module/README.md#host-page). `check.sh` tests both hosts and the
+  new switch scenarios.
 - **Notify entity** (ha_mmi 0.2.4): one `notify` entity per car, "Message" (it: "Messaggio"),
   e.g. `notify.audi_a4_message`, so the car is a target of Home Assistant's
   `notify.send_message` action and of the UI's notify actions. It queues the same `message`

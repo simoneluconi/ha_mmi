@@ -47,6 +47,16 @@
 #      stopped thresholds with hysteresis, unknown after 3 empty windows, the prompt write, the
 #      view option gate, release on ignition off and asyncException, the page shown,
 #      engine_period, engine=off); the switch scenarios engine=off and engine_period.
+#  10. 1.0 (host of the page): HamibFilesTest (hmi.conf host=auto|auxheat|adblue|<unknown>);
+#      submenuAuxheat inside HaCarUiTest (the default host auxheat: the entry row fires 600153,
+#      screen 600140 rebuilt from a stand-in of CarScreenBag2.cAROPTAUXHEATTIMER2MAIN, every other
+#      id delegated to the stock factory, 600068 included and untouched; the timer row
+#      AuxHeaterProgrammingWidgetController and the disclaimer 600731 removed with their views,
+#      the stock cursor kept, breadcrumb 602339 -> 601836, scrollbar and glass plate with the
+#      600068 bounds, the rows live while shown; host=adblue and row_style=checkbox leave 600140
+#      stock; not buildable / failing change; cursor=off; the log lines name the host); the switch
+#      scenarios host=auto / auxheat / adblue / unknown and checkbox + host. The BACK path (CarSMM
+#      tables of another bundle) is not modelled by the stubs.
 # Runs javac/java in a public JDK image (default eclipse-temurin:21-jdk; any JDK 11+ image
 # whose javac accepts --release 8 works, set JDK_IMAGE to use another one), as root (to create
 # /ifs and /mnt/ota in the throw-away container) and with --network none. Needs Docker and a
@@ -149,7 +159,7 @@ sw() {
 }
 CP=cls:scls
 rm -rf /ifs /mnt/ota/app/hamib /fs/sda0
-sw stock stock "start, hmi 0.9 (K3346), mode off (firmware guard: /ifs/lsd.jxe -1 bytes, built for 58131096)"
+sw stock stock "start, hmi 1.0 (K3346), mode off (firmware guard: /ifs/lsd.jxe -1 bytes, built for 58131096)"
 mkdir -p /ifs /mnt/ota/app/hamib /fs/sda0
 truncate -s 58131095 /ifs/lsd.jxe
 sw stock stock "mode off (firmware guard: /ifs/lsd.jxe 58131095 bytes, built for 58131096)"
@@ -157,7 +167,7 @@ printf "mode=on\n" > /mnt/ota/app/hamib/hmi.conf
 sw stock stock "mode off (firmware guard: /ifs/lsd.jxe 58131095 bytes, built for 58131096)"
 rm /mnt/ota/app/hamib/hmi.conf
 truncate -s 58131096 /ifs/lsd.jxe
-sw stock ours "start, hmi 0.9 (K3346), mode probe (default, hmi.conf mode=none)"
+sw stock ours "start, hmi 1.0 (K3346), mode probe (default, hmi.conf mode=none)"
 touch /mnt/ota/app/hamib/hmi_off
 printf "mode=on\n" > /mnt/ota/app/hamib/hmi.conf
 sw stock stock "mode off (off file /mnt/ota/app/hamib/hmi_off)"
@@ -172,7 +182,19 @@ sw stock ours "mode probe (hmi.conf)"
 printf "mode=on\ntarget_screen=600123\n" > /mnt/ota/app/hamib/hmi.conf
 sw ours ours "mode on (hmi.conf), target_screen 600123, target_drawer -1, row_style checkbox (submenu needs target_screen 600003)"
 printf "mode=on\n" > /mnt/ota/app/hamib/hmi.conf
-sw ours ours "mode on (hmi.conf), target_screen 600003, target_drawer -1, row_style submenu, popups on, gps on, extra on, engine on, cursor on"
+sw ours ours "mode on (hmi.conf), target_screen 600003, target_drawer -1, row_style submenu, popups on, gps on, extra on, engine on, cursor on, host auxheat (auto): event 600153 -> state 600166 -> screen 600140"
+# 1.0: hmi.conf host= (auto / auxheat = the parking-heater timer 2 page, adblue = the 0.4..0.9 host)
+printf "mode=on\nhost=auto\n" > /mnt/ota/app/hamib/hmi.conf
+sw ours ours "cursor on, host auxheat (auto): event 600153 -> state 600166 -> screen 600140"
+printf "mode=on\nhost=auxheat\n" > /mnt/ota/app/hamib/hmi.conf
+sw ours ours "cursor on, host auxheat (hmi.conf): event 600153 -> state 600166 -> screen 600140"
+printf "mode=on\nhost=adblue\n" > /mnt/ota/app/hamib/hmi.conf
+sw ours ours "cursor on, host adblue (hmi.conf): event 600019 -> state 600044 -> screen 600068"
+printf "mode=on\nhost=hybrid\n" > /mnt/ota/app/hamib/hmi.conf
+sw ours ours "cursor on, host auxheat (auto, hmi.conf host=hybrid unknown): event 600153 -> state 600166 -> screen 600140"
+printf "mode=on\nrow_style=checkbox\nhost=adblue\n" > /mnt/ota/app/hamib/hmi.conf
+sw ours ours "target_screen 600003, target_drawer -1, row_style checkbox, popups on, gps on, extra on, engine on
+"
 printf "mode=on\ncursor=off\n" > /mnt/ota/app/hamib/hmi.conf
 sw ours ours "row_style submenu, popups on, gps on, extra on, engine on, cursor off (hmi.conf)"
 printf "mode=on\nextra=off\n" > /mnt/ota/app/hamib/hmi.conf

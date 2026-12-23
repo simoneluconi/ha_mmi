@@ -90,6 +90,9 @@ public class HaCarUiTest {
         before = checks;
         HaEngineUi.run();
         System.out.println("0.9 engine sampler: " + (checks - before) + " checks, " + fails + " failed in total");
+        before = checks;
+        submenuAuxheat();
+        System.out.println("1.0 host auxheat (screen 600140): " + (checks - before) + " checks, " + fails + " failed in total");
         System.exit(fails == 0 ? 0 : 1);
     }
 
@@ -473,6 +476,8 @@ public class HaCarUiTest {
         HaCarUi.targetScreen = 600003;
         HaCarUi.targetDrawer = -1;
         HaCarUi.submenu = true;
+        // 0.4 .. 0.9 host (hmi.conf host=adblue); the 1.0 default host auxheat: submenuAuxheat()
+        HaCarUi.host = HaCarUi.HOST_ADBLUE;
         Fw fw = new Fw();
         HaCarUi.framework = fw;
         HaLog.deferred = true;
@@ -724,7 +729,7 @@ public class HaCarUiTest {
         ok("status row 3", "Connessione: HA aperta, dati auto collegati".equals(t[2]), t[2]);
         ok("status row 4", "Quadro: acceso".equals(t[3]), t[3]);
         ok("status row 5", "Tunnel SSH: aperto".equals(t[4]), t[4]);
-        ok("status row 6", "Versione: demone 0.3.3, menu 0.9".equals(t[5]), t[5]);
+        ok("status row 6", "Versione: demone 0.3.3, menu 1.0".equals(t[5]), t[5]);
         ok("message 1 = newest", t[6] != null && t[6].startsWith("Messaggio, 14 min fa: Quarto 😀"), t[6]);
         ok("message 2", t[7] != null && t[7].startsWith("Messaggio, 15 min fa: Terzo è ok"), t[7]);
         ok("message 3", t[8] != null && t[8].startsWith("Messaggio, 17 min fa: Secondo"), t[8]);
@@ -873,8 +878,10 @@ public class HaCarUiTest {
 
         HaCarUi.step();
         String log = log();
-        ok("log: entry row", log.indexOf("submenu row added to screen 600003 at index 2 (event 600019 -> screen 600068)") >= 0, log);
-        ok("log: page built", log.indexOf("submenu screen 600068 built: 7 stock rows and 5 stock widgets removed, "
+        ok("log: entry row", log.indexOf("submenu row added to screen 600003 at index 2 (host adblue: event 600019 "
+                + "-> state 600044 -> screen 600068)") >= 0, log);
+        ok("log: page built", log.indexOf("submenu screen 600068 built (host adblue, state 600044, event 600019): "
+                + "7 stock rows (HaCarUiTest$Item) and 5 stock widgets (HaCarUiTest$W) removed, "
                 + "14 rows added, title set, decorations HaCarUiTest$W HaCarUiTest$W, removed HaCarUiTest$Icon, "
                 + "main area HaCarUiTest$Menu HaCarUiTest$W, breadcrumb condition 601056 kept (601836, 604318), views 15, "
                 + "empty message rows hidden 2, focus cursor added (FocusCursorController, role 1), rows focusable 14/14\n") >= 0, log);
@@ -902,8 +909,9 @@ public class HaCarUiTest {
                 && log.indexOf("submenu row 12 message3: type 32, model 602932, text 609532") >= 0
                 && log.indexOf("submenu row 13 location: type 32, model 602926, text 609526") >= 0, log);
         ok("log: our text ids free", log.indexOf("submenu texts: stock text none for all our ids (609500..609540)") >= 0, log);
-        ok("log: not built / failed", log.indexOf("submenu screen 600068 not built (screen id 600068, no menu list)") >= 0
-                && log.indexOf("submenu screen 600068 failed (fresh stock screen returned)") >= 0, log);
+        ok("log: not built / failed", log.indexOf("submenu screen 600068 not built (host adblue, screen id 600068, "
+                + "no menu list)") >= 0 && log.indexOf("submenu screen 600068 failed (host adblue, fresh stock screen returned)") >= 0,
+                log);
         ok("log: entry shown / hidden", log.indexOf("submenu row shown, type 4") >= 0 && log.indexOf("submenu row hidden") >= 0, log);
         ok("log: page shown / hidden", log.indexOf("submenu shown") >= 0 && log.indexOf("submenu hidden") >= 0
                 && log.indexOf("submenu row status1 shown, type 32") >= 0, log);
@@ -937,6 +945,245 @@ public class HaCarUiTest {
                 log2);
     }
 
+    // ------------------------------------------------------------------ 1.0: host auxheat (600140)
+
+    /**
+     * Screen 600140 as CarScreenBag2.cAROPTAUXHEATTIMER2MAIN builds it (structure only, read with
+     * javap -c): list with glass plate (role 4, 0/0/900/100), focus cursor (role 1), scrollbar
+     * (role 3, 605/12/5/302) and the timer row (AuxHeaterProgrammingWidgetController, a
+     * MenuItemController of type 1026, model 600729); main area: the list and a
+     * DisclaimerController (600731); title 602134, one breadcrumb 602339; views 138, 600729,
+     * 600731; no condition, no replacement. other = glass, cursor, scrollbar, timer row, disclaimer.
+     */
+    static Built auxHeatScreen(Menu menu, LabelController title, AbstractWidget[] other) {
+        W glass = new W("GlassplateController", -1);
+        glass.setBounds(0, 0, 900, 100);
+        FocusCursorController cursor = new FocusCursorController();
+        cursor.setBounds(0, 0, 100, 100);
+        W scroll = new W("ScrollbarController", -1);
+        scroll.setBounds(605, 12, 5, 302);
+        menu.add(glass, 4);
+        menu.add(cursor, 1);
+        menu.add(scroll, 3);
+        Item timer = new Item(1026, 602135, 600729, 600396, "Timer 2");
+        timer.setGlassplateInsetsTop(7);
+        timer.setGlassplateInsetsBottom(6);
+        menu.add(timer);
+        W disc = new W("DisclaimerController", 600731);
+        TitleBarWidget tb = new TitleBarWidget();
+        title.setTextIds(new int[] {602134});
+        tb.testTitles.add(title);
+        LabelController c0 = crumb(602339, "Standheizung");
+        tb.testCrumbs.add(c0);
+        Built s = new Built(600140, new Box(new AbstractWidget[] {menu, disc}), new Box(new AbstractWidget[] {tb}));
+        s.crumbs = new LabelController[] {c0};
+        W status = new W("StatusBarStubController", 138);
+        s.setViews(new int[] {138, 600729, 600731}, new HMIView[][] {{status}, {timer}, {disc}});
+        other[0] = glass;
+        other[1] = cursor;
+        other[2] = scroll;
+        other[3] = timer;
+        other[4] = disc;
+        return s;
+    }
+
+    static void submenuAuxheat() throws Exception {
+        HaCarUi.mode = HaCarUi.MODE_ON;
+        HaCarUi.targetScreen = 600003;
+        HaCarUi.targetDrawer = -1;
+        HaCarUi.submenu = true;
+        HaCarUi.cursorOn = true;
+        HaCarUi.popupsOn = false;
+        HaCarUi.gpsOn = false;
+        HaCarUi.extraOn = false;
+        HaCarUi.engineOn = false;
+        HaCarUi.host = HaCarUi.HOST_AUXHEAT;
+        Fw fw = new Fw();
+        HaCarUi.framework = fw;
+        HaLog.deferred = true;
+        AbstractScreenFactory.testLanguage = 4;
+        ok("auxheat: event 600153 -> state 600166 -> screen 600140", HaCarUi.hostEvent() == 600153
+                && HaCarUi.HOST_STATES[HaCarUi.host] == 600166 && HaCarUi.hostScreen() == 600140
+                && "auxheat".equals(HaCarUi.hostName()), HaCarUi.hostEvent() + " " + HaCarUi.hostScreen());
+        ok("auxheat: the default host of hmi.conf", HamibFiles.host(null) == HaCarUi.HOST_AUXHEAT
+                && HamibFiles.host("mode=on\nrow_style=submenu\n") == HaCarUi.HOST_AUXHEAT, "default");
+
+        // every screen id except 600140 is the stock object, the AdBlue page 600068 included
+        CarScreenFactory.testScreens.clear();
+        Menu m3 = new Menu();
+        m3.rows.addElement(new Item(4, 600918, -1, 600131, "Livello olio"));
+        TestScreen s3 = new TestScreen(new Main(m3));
+        for (int id = 600000; id <= 600300; id++) {
+            CarScreenFactory.testScreens.put(new Integer(id), id == 600003 ? (Object) s3 : new Built(id, null, null));
+        }
+        Menu adm = new Menu();
+        Built adblue = adBlueScreen(adm, new LabelController(), new W[3]);
+        CarScreenFactory.testScreens.put(new Integer(600068), adblue);
+        String adBefore = rowsOf(adm);
+        Menu pm = new Menu();
+        LabelController title = new LabelController();
+        AbstractWidget[] other = new AbstractWidget[5];
+        Built page = auxHeatScreen(pm, title, other);
+        CarScreenFactory.testScreens.put(new Integer(600140), page);
+        HMIView statusView = page.findViews(138)[0];
+        HaCarUi.Factory f = new HaCarUi.Factory(fw);
+        int same = 0, diff = 0;
+        String diffIds = "";
+        int[] extra = {599999, 600301, 600999, 601000, 602000, 2500140};
+        for (int id = 600000; id <= 600300 + extra.length; id++) {
+            int sid = id <= 600300 ? id : extra[id - 600301];
+            Screen want = (Screen) CarScreenFactory.testScreens.get(new Integer(sid));
+            Screen got = f.createScreen(sid, 0);
+            if (sid == 600140) {
+                continue;
+            }
+            if (got == want) {
+                same++;
+            } else {
+                diff++;
+                diffIds += " " + sid;
+            }
+        }
+        ok("auxheat delegation: every other id is the stock screen (600068 too)", diff == 0 && same == 300 + extra.length,
+                same + " same, " + diff + " different:" + diffIds);
+        ok("auxheat: the AdBlue page 600068 stays stock, untouched (rows, widgets, conditions, views)",
+                adBefore.equals(rowsOf(adm)) && pageRows(adm).length == 0 && adblue.main.kids.size() == 7
+                        && adblue.getConditionIDs().length == 2 && adblue.findViews(600684) != null, rowsOf(adm));
+        HaCarUi.HaRow[] entry = pageRows(m3);
+        ok("auxheat entry row: one, submenu, event 600153, no model", entry.length == 1 && m3.rows.elementAt(1) == entry[0]
+                && entry[0].getType() == 4 && entry[0].getEvent() == 600153 && entry[0].getModelID() == -1
+                && entry[0].getLabelId() == 609500 && entry[0].getWidgetID() == 61, rowsOf(m3));
+
+        // the page: timer row and disclaimer out, stock cursor kept, our 14 rows in, title, breadcrumb, views, geometry
+        HaCarUi.HaRow[] rows = pageRows(pm);
+        ok("auxheat page: glass plate, stock cursor and scrollbar kept, timer row gone, 14 rows",
+                ("{GlassplateController}{FocusCursorController}{ScrollbarController}"
+                        + "[8 602900 609510][32 602920 609520][32 602921 609521][32 602922 609522][32 602923 609523]"
+                        + "[32 602924 609524][32 602925 609525][8 602901 609511][8 602902 609512][8 602903 609513]"
+                        + "[32 602930 609530][32 602931 609531][32 602932 609532][32 602926 609526]").equals(rowsOf(pm)),
+                rowsOf(pm));
+        ok("auxheat page: the timer widget is gone", pm.rows.indexOf(other[3]) < 0, rowsOf(pm));
+        ok("auxheat page: the stock cursor stays in role 1, none added", pm.getChildOfRole(1) == other[1]
+                && pm.testRoleAdds == 3 && java.util.Arrays.equals(other[1].testBounds, new int[] {0, 0, 100, 100}),
+                "" + pm.getChildOfRole(1));
+        ok("auxheat page: main area keeps only the list (disclaimer 600731 gone)", page.main.kids.size() == 1
+                && page.main.kids.elementAt(0) == pm, page.main.kids.toString());
+        ok("auxheat page: title 609500", java.util.Arrays.equals(title.getTextIds(), new int[] {609500}),
+                java.util.Arrays.toString(title.getTextIds()));
+        ok("auxheat page: breadcrumb 602339 -> 601836 (the 600003 pages' breadcrumb)",
+                java.util.Arrays.equals(page.crumbs[0].getTextIds(), new int[] {601836}),
+                java.util.Arrays.toString(page.crumbs[0].getTextIds()));
+        ok("auxheat page: no condition, no replacement", page.getConditionIDs().length == 0
+                && page.testConditionWidgets.length == 0 && page.getReplacementIDs().length == 0, "conditions");
+        ok("auxheat page: views = status bar + our models, the timer and disclaimer views dropped",
+                java.util.Arrays.equals(page.getViewIDs(), new int[] {138, 602900, 602901, 602902, 602903,
+                        602920, 602921, 602922, 602923, 602924, 602925, 602926, 602930, 602931, 602932})
+                && page.findViews(600729) == null && page.findViews(600731) == null
+                && page.findViews(138)[0] == statusView && page.findViews(602900)[0] == rows[0]
+                && page.findViews(602920).length == 0, java.util.Arrays.toString(page.getViewIDs()));
+        ok("auxheat page: list geometry of 600068 (scrollbar 933/12/5/302, glass plate 0/0/100/100)",
+                java.util.Arrays.equals(other[2].testBounds, new int[] {933, 12, 5, 302})
+                        && java.util.Arrays.equals(other[0].testBounds, new int[] {0, 0, 100, 100}),
+                java.util.Arrays.toString(other[2].testBounds) + " " + java.util.Arrays.toString(other[0].testBounds));
+        ok("auxheat page: text rows with the stock text-row insets 7/6", rows[1].getGlassplateInsetsTop() == 7
+                && rows[1].getGlassplateInsetsBottom() == 6 && !rows[1].testInfoLineEnabled, "insets");
+        boolean allFocusable = true, roles = true;
+        for (int i = 0; i < rows.length; i++) {
+            allFocusable = allFocusable && rows[i].isFocusable();
+            roles = roles && rows[i].role == HaCarUi.ROLE_SUB;
+        }
+        ok("auxheat page: rows focusable and polled, Attivo first after the decorations", allFocusable && roles
+                && rows[0].getModelID() == 602900 && pm.rows.indexOf(rows[0]) == 3, "rows");
+
+        // shown: the labels follow their models (stock path stand-in), 2 s rounds; hidden: no timer
+        for (int i = 0; i < rows.length; i++) {
+            rows[i].afterConnected();
+        }
+        ok("auxheat shown: counted", HaCarUi.subShown == 14, "" + HaCarUi.subShown);
+        LabelController[] labels = new LabelController[rows.length];
+        for (int i = 0; i < rows.length; i++) {
+            if (rows[i].textIdx >= 0) {
+                labels[i] = configureTextRow(page, rows[i], HaCarUi.TEXT_MODELS[rows[i].textIdx]);
+            }
+        }
+        long w = HaCarUi.step();
+        dispatch(page);
+        HaCarUi.step();
+        dispatch(page);
+        w = HaCarUi.step();
+        dispatch(page);
+        ok("auxheat shown: 2 s rounds", w == 2000L, "wait " + w);
+        ok("auxheat shown: labels show the model texts", labels[1].getText() != null
+                && labels[1].getText().equals(HaCarUi.TEXT_MODELS[0].getText())
+                && labels[13].getText().equals(HaCarUi.TEXT_MODELS[9].getText())
+                && page.findViews(602920).length == 1 && page.findViews(602920)[0] == labels[1], labels[1].getText());
+        for (int i = 0; i < rows.length; i++) {
+            rows[i].disconnecting();
+        }
+        w = HaCarUi.step();
+        ok("auxheat hidden: no timer", HaCarUi.subShown == 0 && w == 0L, "wait " + w);
+
+        // host=adblue: 600140 stays stock, the entry row fires 600019 again
+        HaCarUi.host = HaCarUi.HOST_ADBLUE;
+        Menu pm2 = new Menu();
+        Built p2 = auxHeatScreen(pm2, new LabelController(), new AbstractWidget[5]);
+        CarScreenFactory.testScreens.put(new Integer(600140), p2);
+        String b2 = rowsOf(pm2);
+        ok("host=adblue: 600140 stock and untouched", f.createScreen(600140, 0) == p2 && b2.equals(rowsOf(pm2))
+                && p2.main.kids.size() == 2 && p2.findViews(600729) != null, rowsOf(pm2));
+        Menu m3c = new Menu();
+        m3c.rows.addElement(new Item(4, 600918, -1, 600131, "Livello olio"));
+        CarScreenFactory.testScreens.put(new Integer(600003), new TestScreen(new Main(m3c)));
+        f.createScreen(600003, 0);
+        ok("host=adblue: entry row event 600019", pageRows(m3c).length == 1 && pageRows(m3c)[0].getEvent() == 600019,
+                rowsOf(m3c));
+        HaCarUi.host = HaCarUi.HOST_AUXHEAT;
+        // row_style=checkbox: 600140 and 600068 stock
+        HaCarUi.submenu = false;
+        Menu pm3 = new Menu();
+        Built p3 = auxHeatScreen(pm3, new LabelController(), new AbstractWidget[5]);
+        CarScreenFactory.testScreens.put(new Integer(600140), p3);
+        String b3 = rowsOf(pm3);
+        ok("checkbox style: 600140 stock", f.createScreen(600140, 0) == p3 && b3.equals(rowsOf(pm3)), rowsOf(pm3));
+        ok("checkbox style: 600068 stock", f.createScreen(600068, 0) == adblue && adBefore.equals(rowsOf(adm)), rowsOf(adm));
+        HaCarUi.submenu = true;
+        // not buildable: stock kept; a failing change: a fresh stock screen
+        Built noMenu = new Built(600140, new Box(new AbstractWidget[0]), null);
+        CarScreenFactory.testScreens.put(new Integer(600140), noMenu);
+        ok("auxheat no menu list: stock kept", f.createScreen(600140, 0) == noMenu, "not stock");
+        Built failing = new Failing(auxHeatScreen(new Menu(), new LabelController(), new AbstractWidget[5]), 600140);
+        CarScreenFactory.testScreens.put(new Integer(600140), failing);
+        int calls = CarScreenFactory.testCalls;
+        Screen got = f.createScreen(600140, 0);
+        ok("auxheat failing change: stock factory asked again", CarScreenFactory.testCalls == calls + 2 && got == failing,
+                (CarScreenFactory.testCalls - calls) + " calls");
+        // cursor=off: nothing added; the stock page's own cursor stays
+        HaCarUi.cursorOn = false;
+        Menu pm4 = new Menu();
+        AbstractWidget[] o4 = new AbstractWidget[5];
+        CarScreenFactory.testScreens.put(new Integer(600140), auxHeatScreen(pm4, new LabelController(), o4));
+        f.createScreen(600140, 0);
+        ok("auxheat cursor=off: the stock cursor stays, none added", pm4.getChildOfRole(1) == o4[1] && pm4.testRoleAdds == 3
+                && pageRows(pm4).length == 14, rowsOf(pm4));
+        HaCarUi.cursorOn = true;
+
+        HaCarUi.step();
+        String log = log();
+        ok("auxheat log: entry row names host, event, state, screen", log.indexOf("submenu row added to screen 600003 "
+                + "at index 1 (host auxheat: event 600153 -> state 600166 -> screen 600140)") >= 0, log);
+        ok("auxheat log: page built names the host", log.indexOf("submenu screen 600140 built (host auxheat, state 600166, "
+                + "event 600153): 1 stock rows (HaCarUiTest$Item) and 1 stock widgets (HaCarUiTest$W) removed, 14 rows added, "
+                + "title set, decorations HaCarUiTest$W FocusCursorController HaCarUiTest$W, removed none, "
+                + "main area HaCarUiTest$Menu, breadcrumb 602339 -> 601836, stock conditions none, list geometry as 600068: "
+                + "scrollbar 933/12/5/302, glass plate 0/0/100/100, views 15, empty message rows hidden ") >= 0
+                && log.indexOf(", focus cursor stock kept (FocusCursorController), rows focusable 14/14\n") >= 0, log);
+        ok("auxheat log: breadcrumb", log.indexOf("submenu breadcrumbs: 601836 (stock 602339) visible \"Standheizung\"") >= 0,
+                log);
+        ok("auxheat log: not built / failed", log.indexOf("submenu screen 600140 not built (host auxheat, screen id 600140, "
+                + "no menu list): stock screen kept") >= 0
+                && log.indexOf("submenu screen 600140 failed (host auxheat, fresh stock screen returned)") >= 0, log);
+    }
+
     static int count(String s, String what) {
         int n = 0;
         for (int i = s.indexOf(what); i >= 0; i = s.indexOf(what, i + 1)) {
@@ -945,10 +1192,14 @@ public class HaCarUiTest {
         return n;
     }
 
-    /** A stock-built 600068 whose screen refuses one of our changes. */
+    /** A stock-built 600068 (or another host screen) whose screen refuses one of our changes. */
     static final class Failing extends Built {
         Failing(Built b) {
             super(600068, b.main, b.title);
+        }
+
+        Failing(Built b, int id) {
+            super(id, b.main, b.title);
         }
 
         public void setConditionWidgets(int[] a, AbstractWidget[][] b) {

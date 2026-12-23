@@ -169,7 +169,7 @@ card (the unit keeps its own copy); keep it if you want to re-run `install` late
       backup: lsd.sh.pre_hamib
       added at line 7
    5/5 HMI module (Home Assistant menu in the car)
-      installed: jars/HamibMenu.jar (cksum 2386373678 149385)
+      installed: jars/HamibMenu.jar (cksum 2761691080 152228)
       hmi.conf written: mode=on row_style=submenu
    ALL OK. Now restart the MMI: both rocker switches up + press the rotary knob.
    ```
@@ -213,7 +213,7 @@ If nothing arrives, run the **status** action:
    and its last 40 lines, positions hidden), the daemon's status file `/tmp/hamib_status`, the
    last 80 log lines of `/tmp/hamib.log` and the network state. The car token is never written
    there. The console also prints a `hmi module: ...` line and, when the module has run since
-   the MMI start, `hmi log: start, hmi 0.9 (K3346), mode on ...`.
+   the MMI start, `hmi log: start, hmi 1.0 (K3346), mode on ...`.
 
 The **check** action sends one test push to Home Assistant from the car and writes the answer
 to `ha_mmi/check.txt`. Then see [TROUBLESHOOTING.md](TROUBLESHOOTING.md).

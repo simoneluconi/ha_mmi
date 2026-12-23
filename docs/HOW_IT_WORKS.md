@@ -133,8 +133,8 @@ Installed by the SD installer on K3346 only.
  └─────────────────────────────────────────────┘
 ```
 
-- The page and the pop-ups reuse stock screens and widgets (the hidden AdBlue page of
-  *Servicing & checks*, a pop-up of hybrid cars); no state of the HMI's state machine is added.
+- The page and the pop-ups reuse stock screens and widgets (the timer page of a parking heater
+  the car does not have, a pop-up of hybrid cars); no state of the HMI's state machine is added.
 - The subscriptions are plain DSI notifications (`setNotification`), made only with the
   ignition on and the daemon enabled, and released at ignition off. The module sends nothing
   to the car and makes no power-management call.

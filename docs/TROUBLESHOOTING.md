@@ -121,7 +121,8 @@ start. Then:
 | no pop-ups | *Show pop-ups* is off on the page, the ignition is off, `popups=off` in `hmi.conf`, or a more important pop-up or screen held it back (the log says `popup skipped (...)` with the reason) |
 | no position in Home Assistant | *Send location* is off, the daemon is disabled, the ignition is off, or `gps=off`; the page's *Location* row and the log (`gps subscribed ...`, `gps released (...)`) say which |
 | `engine_running` stays unknown or never changes | the module is older than 0.9 (`hmi log: start, hmi 0.8`), `engine=off` or `extra=off` in `hmi.conf` (`engine off (...)` in the start line), the daemon is disabled or the ignition off. In `/tmp/hamib_hmi.log`: `engine: view option engineSpeed 0 (not existing), not sampled` = the car does not offer the engine speed; `engine: window 1: 0 updates ...` and `engine: unknown (...)` = no valid engine speed arrives in the windows on this car (`engine=off` stops the sampling) |
-| the stock *Clean Diesel (AdBlue)* row opens the Home Assistant page | your car's coding shows that row; set `row_style=checkbox` in `hmi.conf` ([HMI_MODULE.md](HMI_MODULE.md#switches)) |
+| the stock *Clean Diesel (AdBlue)* row opens the Home Assistant page | `host=adblue` in `hmi.conf` (or a module older than 1.0) and your car's coding shows that row; remove `host=adblue` (1.0 uses the parking-heater timer page) or set `row_style=checkbox` ([HMI_MODULE.md](HMI_MODULE.md#switches)) |
+| a parking-heater timer row of the Car options opens the Home Assistant page | your car has a parking heater: set `row_style=checkbox` in `hmi.conf` |
 
 **The MMI screen stays black or the HMI restarts in a loop after installing the module.**
 The green menu belongs to the HMI, so the SD card cannot run. Restart the MMI once more (both

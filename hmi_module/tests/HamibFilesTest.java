@@ -23,6 +23,10 @@ public class HamibFilesTest {
         return t[0] + " " + t[1];
     }
 
+    static String host(String conf) {
+        return HamibFiles.host(conf) + " " + HamibFiles.hostWhy(conf);
+    }
+
     static void writeText(File f, String text) throws Exception {
         java.io.FileOutputStream o = new java.io.FileOutputStream(f);
         o.write(text.getBytes("ISO-8859-1"));
@@ -113,6 +117,18 @@ public class HamibFilesTest {
         eq("targets: screen off", "-1 600042", targets("target_screen=-1\ntarget_drawer=600042\n"));
         eq("targets: typo = none", "-1 -1", targets("target_screen=60000x\n"));
         eq("targets: negative drawer = none", "600003 -1", targets("target_drawer=-5\n"));
+
+        // 1.0: hmi.conf host of the page (0 = auxheat, 1 = adblue) and the reason for the start line
+        eq("host: no file = auxheat (auto)", "0 auto", host(null));
+        eq("host: no key = auxheat (auto)", "0 auto", host("mode=on\nrow_style=submenu\n"));
+        eq("host: auto", "0 auto", host("mode=on\nhost=auto\n"));
+        eq("host: auxheat", "0 hmi.conf", host("mode=on\nhost = auxheat\n"));
+        eq("host: adblue (the 0.4..0.9 host)", "1 hmi.conf", host("mode=on\nhost=adblue\n"));
+        eq("host: unknown = auxheat", "0 auto, hmi.conf host=AdBlue unknown", host("host=AdBlue\n"));
+        eq("host: long unknown value cut", "0 auto, hmi.conf host=abcdefghijklmnopqrstuvwx unknown",
+                host("host=abcdefghijklmnopqrstuvwxyz0123\n"));
+        eq("host: names", "auxheat adblue", HamibFiles.HOST_NAMES[HamibFiles.HOST_AUXHEAT] + " "
+                + HamibFiles.HOST_NAMES[HamibFiles.HOST_ADBLUE]);
 
         // HMI language index -> English texts (I18NTarget.LANGUAGE_INDEX_*)
         eq("lang it", Boolean.FALSE, Boolean.valueOf(HamibFiles.isEnglishLanguage(4)));

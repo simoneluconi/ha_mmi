@@ -13,7 +13,8 @@
  *   messages.log   /mnt/ota/app/hamib/messages.log   "<uptime_s> <id> <text>" per HA message,
  *                  newest last, UTF-8; only its last 8 KB are read (readTail).
  *   hmi.conf       /mnt/ota/app/hamib/hmi.conf       this module's own switches (mode, target,
- *                  row_style; 0.6: popups=off, gps=off; 0.7: cursor=off; 0.8: extra=off).
+ *                  row_style; 0.6: popups=off, gps=off; 0.7: cursor=off; 0.8: extra=off;
+ *                  0.9: engine=off, engine_period; 1.0: host).
  *   location       /tmp/hamib_location               0.6: the car position for the daemon, one
  *                  line (locationLine), written by HaGps on our worker thread.
  *   extra          /tmp/hamib_extra                  0.8: values of the extra DSI subscriptions,
@@ -255,6 +256,38 @@ public final class HamibFiles {
      */
     public static int rowStyle(String confText) {
         return "checkbox".equals(parse(confText).get("row_style")) ? ROW_CHECKBOX : ROW_SUBMENU;
+    }
+
+    /*
+     * 1.0: hmi.conf "host", the stock screen that hosts the "Home Assistant" page of
+     * row_style=submenu (HaCarUi: event, state and screen of each host):
+     *   auxheat  the parking-heater timer 2 page (screen 600140); the default, also for "auto",
+     *            no key or an unknown value
+     *   adblue   the AdBlue page (screen 600068), the host of 0.4 .. 0.9
+     */
+    public static final int HOST_AUXHEAT = 0, HOST_ADBLUE = 1;
+    public static final String[] HOST_NAMES = new String[] {"auxheat", "adblue"};
+
+    public static int host(String confText) {
+        return "adblue".equals(parse(confText).get("host")) ? HOST_ADBLUE : HOST_AUXHEAT;
+    }
+
+    /**
+     * Why host(confText) chose its host, for the start line: "auto" (no key, "auto"), "hmi.conf"
+     * ("auxheat", "adblue") or "auto, hmi.conf host=<value> unknown".
+     */
+    public static String hostWhy(String confText) {
+        String v = (String) parse(confText).get("host");
+        if (v == null || "auto".equals(v)) {
+            return "auto";
+        }
+        for (int i = 0; i < HOST_NAMES.length; i++) {
+            if (HOST_NAMES[i].equals(v)) {
+                return "hmi.conf";
+            }
+        }
+        return new StringBuffer(64).append("auto, hmi.conf host=").append(v.length() > 24 ? v.substring(0, 24) : v)
+                .append(" unknown").toString();
     }
 
     /**

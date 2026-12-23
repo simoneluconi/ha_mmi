@@ -1,6 +1,6 @@
 # The HMI module: Home Assistant in the car's own menu
 
-The HMI module (`HamibMenu.jar`, version 0.9) is the part of the bridge that lives inside the
+The HMI module (`HamibMenu.jar`, version 1.0) is the part of the bridge that lives inside the
 MMI's own user interface. It adds a **"Home Assistant" page** to the Car menu, shows **messages
 from Home Assistant as pop-ups**, and gives the daemon the car's **GPS position**, the
 **AdBlue** data and whether the **engine is running**, which the stock HMI does not provide. The SD installer installs it with the
@@ -26,6 +26,16 @@ with the sub-menu arrow.
 (The menu names are the car's own; the exact English wording can differ slightly between
 language packs.) Pressing it opens the page **Home Assistant**; BACK returns to the list. The
 rotary knob moves the usual red frame over the rows.
+
+**Which stock page it borrows:** the MMI shows only pages that its own state machine knows, so
+the module borrows the page of a function this car does not have and fills it with its own
+rows. From 1.0 that is the **timer 2 page of the parking heater** (screen 600140): the car has
+no fuel-fired parking heater, so the MMI never opens that page by itself, whatever the coding;
+BACK from it returns to *Servicing & checks* like from any sub-page. Up to 0.9 it was the
+**AdBlue page** (screen 600068), which a coding change could make reachable from the stock
+AdBlue row, because the car does have AdBlue. `host=adblue` in `hmi.conf` brings the 0.9 page
+back. The evidence for the choice is in
+[hmi_module/README.md](../hmi_module/README.md#host-page).
 
 The page, top to bottom (the module's own texts are English on an English HMI, Italian
 otherwise):
@@ -79,7 +89,7 @@ The console then shows one of:
 
 ```
 5/5 HMI module (Home Assistant menu in the car)
-   installed: jars/HamibMenu.jar (cksum 2386373678 149385)
+   installed: jars/HamibMenu.jar (cksum 2761691080 152228)
    hmi.conf written: mode=on row_style=submenu
 ```
 
@@ -103,8 +113,8 @@ hmi_module=no
 **Check:** the `status` action prints, for example,
 
 ```
-hmi module: yes (cksum 2386373678 149385), firmware K3346: yes, hmi.conf: mode=on row_style=submenu
-hmi log: start, hmi 0.9 (K3346), mode on (hmi.conf), target_screen 600003, ...
+hmi module: yes (cksum 2761691080 152228), firmware K3346: yes, hmi.conf: mode=on row_style=submenu
+hmi log: start, hmi 1.0 (K3346), mode on (hmi.conf), target_screen 600003, ...
 ```
 
 The second line is the first line of the module's log since the MMI start: it says what the
@@ -121,14 +131,15 @@ hidden).
 | `hmi_off` action (SD card) | stock Car menu, the module does nothing; the jar stays installed | next MMI start |
 | `hmi_on` action (SD card) | undoes `hmi_off` (and writes the default `hmi.conf` if there is none) | next MMI start |
 | empty file `hamib_hmi_off` in the root of an SD card or USB stick | stock Car menu while it is inserted at the MMI start (only if the medium is mounted in time; prefer `hmi_off`) | next MMI start |
-| `hmi.conf` (SSH) | single features: `popups=off`, `gps=off`, `extra=off`, `engine=off` (no engine sampling, no `engine_running`), `engine_period=<2..60>` (seconds between two engine samples, default 4), `cursor=off`, `row_style=checkbox` (a single checkbox row instead of the page), `mode=off` | next MMI start |
+| `hmi.conf` (SSH) | single features: `popups=off`, `gps=off`, `extra=off`, `engine=off` (no engine sampling, no `engine_running`), `engine_period=<2..60>` (seconds between two engine samples, default 4), `cursor=off`, `host=adblue` (the page on the AdBlue page, as up to 0.9; default `host=auto` = the parking-heater timer page), `row_style=checkbox` (a single checkbox row instead of the page), `mode=off` | next MMI start |
 | `uninstall` action | removes the bridge and moves the jar out of the HMI's class path | next MMI start |
 
 All `hmi.conf` keys: [hmi_module/README.md](../hmi_module/README.md#switches).
 
-`row_style=checkbox` is also the setting for a car whose coding shows the stock *Clean Diesel
-(AdBlue)* row in *Servicing & checks*: the page reuses that row's stock transition, so on such a
-car the stock row would open the Home Assistant page too.
+With `host=adblue` the page reuses the stock transition of the *Clean Diesel (AdBlue)* row of
+*Servicing & checks*: on a car whose coding shows that row, it would open the Home Assistant page
+too. The default host (the parking-heater timer page) has no such row on a car without a
+parking heater. On a car that has a parking heater, use `row_style=checkbox`.
 
 ## Rollback
 
